@@ -40,6 +40,26 @@ pub const IDENTITY_FILE: &str = "identity.pk8";
 /// 信任表。
 pub const TRUST_FILE: &str = "trusted.json";
 
+/// 支持 PAIR 帧的**最低对端版本**。
+///
+/// 为什么必须有这一条（这不是理论风险）：PAIR 帧插在"版本判定之后、限速帧之前"，
+/// 而 307/309 的手机在那个位置读的是 **i32 限速值** —— 它会拿 PAIR_HELLO 的头 4 字节
+/// 当限速值用，然后整条连接的语义就歪了。所以"能不能发 PAIR"只能由**版本**决定，
+/// 不能由开关决定，更不能"先发一个试试对方的反应"（那正是把 4 字节当限速值的原因）。
+///
+/// 手机端也实现 PAIR 之后，两端把这个数一起升到 319；在此之前本机保持 309，
+/// 于是"开关开着 + 309 对端"= 完全按老协议走（日志会写一行）。
+pub const PAIR_MIN_VERSION: i32 = 319;
+
+/// 对端版本是否支持 PAIR。
+///
+/// 电脑侧在 S1 里只有两种情形：版本严格相等（= 知道对方就是本机这个版本），
+/// 或者版本不等（此时 session 已经报错返回，走不到这里）。所以这里拿到的
+/// 就是**对端的真实版本**，不需要另发一个"能力查询"帧。
+pub fn peer_supports_pairing(peer_version: i32) -> bool {
+    peer_version >= PAIR_MIN_VERSION
+}
+
 /// 用户是否显式要求"配对一台新手机"。
 ///
 /// 默认 false：自动重连、无线回退、发现流程拿到的陌生设备一律 PE_UNKNOWN_DEVICE 拒绝。
@@ -122,13 +142,18 @@ pub fn gate() -> Gate {
 ///
 /// `restore` 是 session 自己的握手预算（HANDSHAKE_TIMEOUT，15s）：握手成功之后必须还给它，
 /// 否则后面读限速帧/网卡清单就会用 2s 甚至 180s 的预算 —— 一个"看起来偶尔超时"的怪毛病。
-pub fn intercept_control_handshake<H: Handshaker>(io: &mut H, restore: Duration) -> io::Result<()> {
-    intercept_at(io, gate(), restore, &pairing_dir())
+pub fn intercept_control_handshake<H: Handshaker>(
+    io: &mut H,
+    peer_version: i32,
+    restore: Duration,
+) -> io::Result<()> {
+    intercept_at(io, gate(), peer_version, restore, &pairing_dir())
 }
 
 fn intercept_at<H: Handshaker>(
     io: &mut H,
     gate: Gate,
+    peer_version: i32,
     restore: Duration,
     dir: &Path,
 ) -> io::Result<()> {
@@ -136,6 +161,17 @@ fn intercept_at<H: Handshaker>(
     // 这里必须**立刻**返回：不 create_dir、不读身份/信任表、不改超时、不写一个字节。
     // 3.7.1 的字节流不允许因为"多了个功能"而多出任何东西。
     if !gate.enabled {
+        return Ok(());
+    }
+    // ---- 能力门禁：版本说了算，开关不算 ----
+    //
+    // 对端不认识 PAIR 时，"发一帧试试"会直接把它毁掉（它会把这 4 字节当限速值）。
+    // 所以这里只看版本，不看开关、也不看是否已配对：老对端一律按明文老协议走。
+    if !peer_supports_pairing(peer_version) {
+        crate::log::info(&format!(
+            "对端协议 {}，不支持配对（需 {} 以上），本次按明文连接",
+            peer_version, PAIR_MIN_VERSION
+        ));
         return Ok(());
     }
     match run(io, gate, restore, dir) {
@@ -290,7 +326,8 @@ mod tests {
     #[test]
     fn off_switch_touches_nothing() {
         let mut io = Recorder::default();
-        intercept_at(&mut io, Gate::OFF, Duration::from_secs(15), &temp_dir("off")).unwrap();
+        intercept_at(&mut io, Gate::OFF, PAIR_MIN_VERSION, Duration::from_secs(15), &temp_dir("off"))
+            .unwrap();
         assert!(io.written.is_empty(), "开关关时写了字节：{:?}", io.written);
         assert!(io.timeouts.is_empty(), "开关关时改了超时：{:?}", io.timeouts);
         assert!(!io.drained, "开关关时不该有关连接的动作");
@@ -429,7 +466,7 @@ mod tests {
             mode: Mode::ConnectOnly,
         };
         // restore 故意给 50ms：下面用"150ms 后才到的字节读不到"来证明它真的生效了。
-        intercept_at(&mut sock, gate, Duration::from_millis(50), &dir).unwrap();
+        intercept_at(&mut sock, gate, PAIR_MIN_VERSION, Duration::from_millis(50), &dir).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
 
         // 立刻读：手机还在睡（150ms 后才发），50ms 的预算必须把它读成超时。
@@ -502,6 +539,7 @@ mod tests {
                 enabled: true,
                 mode: Mode::ConnectOnly,
             },
+            PAIR_MIN_VERSION,
             Duration::from_secs(15),
             &dir,
         )
@@ -534,5 +572,50 @@ mod tests {
         // 文件权限之外的可见事实：两个文件名都在约定的位置。
         assert!(dir.join(IDENTITY_FILE).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+    // ---- 能力门禁：版本说了算，开关不算 ----
+
+    /// 对端 309（3.7.1）：**即使开关打开、即使已配对**，也必须一个 PAIR 字节都不发。
+    ///
+    /// 这条钉的是一个"必然发生"的故障，不是理论风险：PAIR 帧插在"版本之后、限速帧之前"，
+    /// 而 307/309 的手机在同一个位置读 i32 限速值 —— 它会把 PAIR_HELLO 的头 4 字节当限速值，
+    /// 后续整条连接的语义全歪，而且两边都不报错。
+    #[test]
+    fn old_peer_never_gets_pair_frames() {
+        let dir = temp_dir("old-peer");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        // 先把它配进信任表：确保挡住它的是**版本**，不是"设备不认识"。
+        let mut trust = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+        trust.add(*phone.fingerprint(), "Pixel-309", 1);
+        trust.save().unwrap();
+
+        let mut io = Recorder::default();
+        intercept_at(
+            &mut io,
+            Gate {
+                enabled: true,
+                mode: Mode::ConnectOnly,
+            },
+            crate::proto::VERSION_CODE, // 现在就是 309：本版与 3.7.1 完全一致
+            Duration::from_secs(15),
+            &dir,
+        )
+        .unwrap();
+        assert!(io.written.is_empty(), "对端 309 收到了 PAIR 字节：{:?}", io.written);
+        assert!(io.timeouts.is_empty(), "对端 309 的超时被改了：{:?}", io.timeouts);
+        assert!(!io.drained, "对端 309 不该有关连接的动作");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。
+    #[test]
+    fn capability_boundary_is_four_nineteen() {
+        assert!(!peer_supports_pairing(307));
+        assert!(!peer_supports_pairing(309));
+        assert!(!peer_supports_pairing(318));
+        assert!(peer_supports_pairing(319));
+        assert!(peer_supports_pairing(400));
+        assert_eq!(PAIR_MIN_VERSION, 319);
     }
 }

@@ -259,7 +259,16 @@ impl Session {
         // 失败时它已经写完 ABORT 并礼让关闭（L21：带着未读数据 close 会发 RST，
         // 把"我拒绝了你"变成"连接被重置"，手机会按断线 3 秒重连）。
         // 成功后它把读/写超时还给 HANDSHAKE_TIMEOUT，下面那几帧仍按老预算跑。
-        crate::pairing::wire::intercept_control_handshake(&mut reader, HANDSHAKE_TIMEOUT)?;
+        //
+        // 上面那个 bool 是 true（版本匹配），而版本判定是**严格相等**而不是 >=，
+        // 所以此刻对端版本就是本机版本 —— "能不能发 PAIR"这个能力判定只需要这一个数：
+        // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
+        let peer_version = proto::VERSION_CODE;
+        crate::pairing::wire::intercept_control_handshake(
+            &mut reader,
+            peer_version,
+            HANDSHAKE_TIMEOUT,
+        )?;
         // ---- 307：双端限速协商 ----
         //
         // 位置刻意选在「版本匹配」之后：版本不匹配时这一对帧不交换，
