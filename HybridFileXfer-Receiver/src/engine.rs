@@ -30,6 +30,15 @@ pub enum EngineState {
     Connected(Vec<String>),
     /// 出错了，仍在重试
     Retrying(String),
+    /// 手机明确拒了（没配对 / 被吊销 / 用户拒绝 / SAS 不符）：**这一轮不再自动重试**。
+    ///
+    /// 为什么必须和 Retrying 分开：这两种失败对用户的含义完全相反 ——
+    /// Retrying 是「等它自己好」（网络暂时不通、手机还没起服务），界面上转个圈等着就行；
+    /// Blocked 是「等一万年也不会好」，得人去手机上配对。混在 Retrying 里的后果是
+    /// 每 3 秒被拒一次、日志刷屏、界面一直转，用户看不出该做什么。
+    /// 判定依据只有 io::ErrorKind::PermissionDenied（见 pairing::wire::to_io_error），
+    /// 超时/连接被拒/网络不可达都**不**属于这一类，照旧重试。
+    Blocked(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -169,6 +178,8 @@ enum Attempt {
     Retry,
     /// 绑定过的设备已经从 adb 列表里消失（拔线/换机）→ 结束这台设备的会话
     Gone,
+    /// 手机拒绝连接（没配对）：这一轮到此为止，别再按节拍重连
+    Blocked,
 }
 
 struct AdbCycle {
@@ -416,6 +427,24 @@ impl AdbCycle {
                     return Attempt::Ran;
                 }
                 Err(e) => {
+                    // 被手机明确拒了（没配对/被吊销）：再试一万次也是同一句话，
+                    // 3000ms 那圈重试立刻退出，把话留给界面（日志留技术版，含 PE 码）。
+                    if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        log::warn(&format!(
+                            "{} {}: {}",
+                            tr(
+                                "无线连接被手机拒绝（未配对）",
+                                "phone refused the wireless link (not paired)"
+                            ),
+                            device.serial,
+                            e
+                        ));
+                        on_state(EngineState::Blocked(tr(
+                            "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
+                            "this phone is not paired with this computer; the wireless link was refused and will not be retried",
+                        ).to_string()));
+                        return Attempt::Blocked;
+                    }
                     last_error = Some(e.to_string());
                     if Instant::now() >= deadline
                         || !sleep_unless_stopped(stop, Duration::from_millis(250))
@@ -487,11 +516,20 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
                     on_state(EngineState::Stopped);
                     break;
                 }
+                Attempt::Blocked => {
+                    // 手机明确拒绝（没配对）：**结束这一轮**，别再 3 秒一次重连。
+                    // 注意不发 Stopped：那会把界面上那句「还没配对」顶掉，用户又只剩
+                    // 一个「已停止」看不懂。界面这句话由 AdbCycle::attempt 里发过。
+                    break;
+                }
             }
         }
 
-        if !options.pinned && try_discovery(&discovery, options, stop, on_state) {
-            continue;
+        match try_discovery(&discovery, options, stop, on_state) {
+            DiscoveryAttempt::Ran => continue,
+            // 局域网那边同样可能被拒：一样不再重试，别把 800ms 的节拍当心跳
+            DiscoveryAttempt::Blocked => break,
+            DiscoveryAttempt::NoPeer => {}
         }
         if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
             break;
@@ -506,8 +544,11 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
     ));
     let discovery = Discovery::shared(DISCOVERY_PORT);
     while !stop.load(Ordering::Relaxed) {
-        if try_discovery(&discovery, options, stop, on_state) {
-            continue;
+        match try_discovery(&discovery, options, stop, on_state) {
+            DiscoveryAttempt::Ran => continue,
+            // 被手机拒了（没配对）：广播再发现同一台也只是再被拒一次
+            DiscoveryAttempt::Blocked => break,
+            DiscoveryAttempt::NoPeer => {}
         }
         if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
             break;
@@ -515,15 +556,25 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
     }
 }
 
-/// 用发现的手机连一次，返回 true 表示跑过一轮会话。
+/// 用发现的手机连一次的结果。
+///
+/// 为什么要三种而不是 bool：被手机拒绝（没配对）和「这次没连上」对调用方的要求
+/// 完全不同 —— 前者必须停掉发现循环（再发现同一台也只会被再拒一次），
+/// 后者照旧按 800ms 节拍继续找。
+enum DiscoveryAttempt {
+    NoPeer,
+    Ran,
+    Blocked,
+}
+
 fn try_discovery(
     discovery: &Discovery,
     options: &EngineOptions,
     stop: &Arc<AtomicBool>,
     on_state: &StateSink,
-) -> bool {
+) -> DiscoveryAttempt {
     let Some(peer) = discovery.best() else {
-        return false;
+        return DiscoveryAttempt::NoPeer;
     };
     let message = format!(
         "{} {}:{}（{}）",
@@ -545,12 +596,28 @@ fn try_discovery(
                     "the phone stopped the server; tap Start on the phone to reconnect",
                 ).to_string()));
             }
-            true
+            DiscoveryAttempt::Ran
         }
         Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                log::warn(&format!(
+                    "{} {}: {}",
+                    tr(
+                        "无线连接被手机拒绝（未配对）",
+                        "phone refused the wireless link (not paired)"
+                    ),
+                    peer.ip,
+                    e
+                ));
+                on_state(EngineState::Blocked(tr(
+                    "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
+                    "this phone is not paired with this computer; the wireless link was refused and will not be retried",
+                ).to_string()));
+                return DiscoveryAttempt::Blocked;
+            }
             log::debug(&format!("connect to discovered peer: {}", e));
             sleep_unless_stopped(stop, Duration::from_millis(1000));
-            false
+            DiscoveryAttempt::NoPeer
         }
     }
 }
@@ -577,6 +644,24 @@ fn run_ip(ip: IpAddr, options: &EngineOptions, stop: &Arc<AtomicBool>, on_state:
                 }
             }
             Err(e) => {
+                // 手机明确拒绝（没配对/被吊销）：3 秒一拍的自动重连到此为止。
+                // 日志留技术版（io::Error 里带着 PE 码），界面只给人话。
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    log::warn(&format!(
+                        "{} {}: {}",
+                        tr(
+                            "无线连接被手机拒绝（未配对）",
+                            "phone refused the wireless link (not paired)"
+                        ),
+                        ip,
+                        e
+                    ));
+                    on_state(EngineState::Blocked(tr(
+                        "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
+                        "this phone is not paired with this computer; the wireless link was refused and will not be retried",
+                    ).to_string()));
+                    break;
+                }
                 if last_warn.elapsed() >= Duration::from_secs(10) {
                     let message = format!(
                         "{} {}: {}",

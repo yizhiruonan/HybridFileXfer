@@ -1004,6 +1004,8 @@ fn device_status_text(state: &EngineState) -> String {
         EngineState::Waiting(_) => "正在连接…".to_string(),
         // 协议版本不匹配那种：一直连不上、还在重试。行照样列出、照样能点（用户自己决定）
         EngineState::Retrying(_) => "连不上 · 重试中".to_string(),
+        // 未配对：重试一万次也不会变，标签必须和「重试中」区分开
+        EngineState::Blocked(_) => "未配对 · 不会自动重试".to_string(),
         EngineState::Stopped => "已断开".to_string(),
     }
 }
@@ -2932,6 +2934,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                 retrying = Some(format!("{who}：{reason}"));
                             }
                         }
+                        // 未配对也走「重试中」那一路显示（都是「没连上 + 一句原因」），
+                        // 原因里已经写明「不会自动重试」，用户不会一直等它自己好
+                        EngineState::Blocked(reason) => {
+                            if retrying.is_none() {
+                                let who = s
+                                    .device_names
+                                    .get(device)
+                                    .cloned()
+                                    .unwrap_or_else(|| device.clone());
+                                retrying = Some(format!("{who}：{reason}"));
+                            }
+                        }
                         EngineState::Stopped => {}
                     }
                 }
@@ -3008,6 +3022,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ),
                         EngineState::Waiting(reason) => ("等待连接", reason.clone()),
                         EngineState::Retrying(reason) => ("重试中", reason.clone()),
+                        EngineState::Blocked(reason) => ("未配对", reason.clone()),
                         EngineState::Stopped => ("已停止", String::new()),
                     };
                     let progress = hfx_receiver::receiver::progress_for(serial);
