@@ -1,11 +1,93 @@
 // 多轨快传 · 电脑接收器（Slint / fluent 样式，紧凑版）
-import { Button, LineEdit, CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
+import { Button, LineEdit, CheckBox, ComboBox, ScrollView, Palette } from "std-widgets.slint";
+
+// ---------------- 主题（明暗） ----------------
+//
+// 为什么要有这个 global：以前整个 ui/app.slint 里写死了 250 多处色值，浅色深色只能改代码。
+// 现在所有色值都从这里取，只有一根轴：mode = 0 跟随系统 / 1 浅色 / 2 深色（设置卡里的三档，
+// 存 config.ini，所以冷启动第一帧就是对的）。
+//
+// **浅色支的值是逐字照搬改造前的色值**（每行第二个参数）：老用户升级后看到同一张界面，
+// 不是"调得差不多"，是同一批数字。深色支取 WinUI 3 / Fluent 深色 token（和 Slint fluent 主题
+// 的 styling.slint 里的值对得上），不自己调色。
+// 跟随系统靠 Palette.color-scheme —— winit 后端会把它填成系统当前明暗（winitwindowadapter.rs:655），
+// 零依赖，系统换主题时实时跟着变。
+export global HfxTheme {
+    in-out property <int> mode: 0;
+
+    // 系统现在是不是深色（跟随系统时用它）
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <bool> dark: mode == 1 ? false : (mode == 2 ? true : system-dark);
+
+    out property <color> text: dark ? #FFFFFF : #000000;
+    out property <color> text-dim: dark ? #FFFFFF : #1A1A1A;
+    out property <color> text-deep: dark ? #FFFFFF : #1F1F1F;
+    out property <color> text-2: dark ? #C7C7C7 : #616161;
+    out property <color> text-2b: dark ? #C7C7C7 : #444444;
+    out property <color> text-2c: dark ? #C7C7C7 : #4A4A4A;
+    out property <color> text-3: dark ? #A6A6A6 : #8A8A8A;
+    out property <color> text-3b: dark ? #A6A6A6 : #9A9A9A;
+    out property <color> text-3c: dark ? #A6A6A6 : #9AA4AE;
+    out property <color> border-strong: dark ? #4A4A4A : #BCBCBC;
+    out property <color> border-strong-2: dark ? #4A4A4A : #D0D0D0;
+    out property <color> border-strong-3: dark ? #4A4A4A : #D7D7D7;
+    out property <color> border-strong-4: dark ? #4A4A4A : #C8C8C8;
+    out property <color> border-strong-5: dark ? #4A4A4A : #C6C6C6;
+    out property <color> border: dark ? #3A3A3A : #E3E3E3;
+    out property <color> border-2: dark ? #3A3A3A : #E5E5E5;
+    out property <color> track: dark ? #3D3D3D : #E6E6E6;
+    out property <color> track-2: dark ? #3D3D3D : #E8E8E8;
+    out property <color> divider-soft: dark ? #383838 : #EDEDED;
+    out property <color> sunken: dark ? #333333 : #EFEFEF;
+    out property <color> sunken-2: dark ? #303030 : #F2F2F2;
+    out property <color> sunken-3: dark ? #202020 : #F3F3F3;
+    out property <color> hover-2: dark ? #383838 : #F0F0F0;
+    out property <color> hover-surface: dark ? #333333 : #F5F5F5;
+    out property <color> page: dark ? #202020 : #F5F5F5;
+    out property <color> page-2: dark ? #242424 : #F7F7F7;
+    out property <color> surface: dark ? #2C2C2C : #FFFFFF;
+    out property <color> surface-alt: dark ? #2A2A2A : #FAFAFA;
+    out property <color> accent: dark ? #60CDFF : #005FB8;
+    out property <color> accent-2: dark ? #60CDFF : #0067C0;
+    out property <color> accent-3: dark ? #89DFFF : #1A6FC4;
+    out property <color> success: dark ? #6CCB5F : #0F7B0F;
+    out property <color> success-2: dark ? #5CB84F : #0E6E0E;
+    out property <color> success-bright: dark ? #6CCB5F : #06B025;
+    out property <color> success-soft: dark ? #1E3A1A : #CDEFD3;
+    out property <color> success-mid: dark ? #3E6B36 : #8EDD7B;
+    out property <color> success-mid-2: dark ? #4A7C40 : #A7E591;
+    out property <color> warning: dark ? #FCE100 : #9D5D00;
+    out property <color> danger: dark ? #FF99A4 : #C42B1C;
+    out property <color> disabled-fill: dark ? #333333 : #E6E9ED;
+
+    // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #60CDFF，白字会糊，
+    // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字（= 现状）。
+    out property <color> on-accent: dark ? #000000 : #FFFFFF;
+
+    // 让 Slint **自带控件**（输入框 / 下拉 / 复选框 / 滚动条）也进入同一档明暗。
+    //
+    // 为什么要这一步：自带控件的外观读的是 Palette.color-scheme（由后端按系统明暗填）。
+    // 应用强制深色而系统是浅色时，页面和卡片已经是深的，输入框和下拉却还是浅灰 ——
+    // 深色下像几块白补丁（实测过）。Palette.color-scheme 是 in-out 的
+    // （见 fluent/style-base.slint:34），覆盖它就等于告诉内置控件"现在是深色"；
+    // 写 unknown 表示"别管，跟我系统走"，正好对应"跟随系统"这一档。
+    public function sync-palette() {
+        Palette.color-scheme = mode == 1 ? ColorScheme.light : (mode == 2 ? ColorScheme.dark : ColorScheme.unknown);
+    }
+    // global 里没有 init 回调（Slint 限制），所以启动时由 Rust 显式调一次 sync-palette()，
+    // 之后每次 mode 变化靠下面这个 changed。
+    changed mode => { sync-palette(); }
+
+    // 用户在下拉里换了明暗：Rust 侧负责写回 config.ini（界面不重建，只重绑颜色）
+    callback appearance-changed(int);
+}
 
 component Card inherits Rectangle {
-    background: #FFFFFF;
+    background: HfxTheme.surface;
     border-radius: 10px;
     border-width: 1px;
-    border-color: #E5E5E5;
+    border-color: HfxTheme.border-2;
     drop-shadow-blur: 8px;
     drop-shadow-offset-y: 2px;
     drop-shadow-color: #10182810;
@@ -13,20 +95,20 @@ component Card inherits Rectangle {
 
 component Divider inherits Rectangle {
     height: 1px;
-    background: #EDEDED;
+    background: HfxTheme.divider-soft;
 }
 
 component ProgressBar inherits Rectangle {
     in property <float> value: 0;
     height: 6px;
     border-radius: 3px;
-    background: #E8E8E8;
+    background: HfxTheme.track-2;
 
     Rectangle {
         width: parent.width * Math.max(0.0, Math.min(1.0, root.value));
         height: parent.height;
         border-radius: 3px;
-        background: #005FB8;
+        background: HfxTheme.accent;
     }
 }
 
@@ -38,13 +120,13 @@ component PrimaryButton inherits Rectangle {
     width: 108px;
     height: 32px;
     border-radius: 4px;
-    background: !enabled ? #E6E9ED : (ta.has-hover ? #1A6FC4 : #005FB8);
+    background: !enabled ? HfxTheme.disabled-fill : (ta.has-hover ? HfxTheme.accent-3 : HfxTheme.accent);
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: enabled ? #FFFFFF : #9AA4AE;
+        color: enabled ? HfxTheme.on-accent : HfxTheme.text-3c;
         font-size: 13px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -64,14 +146,14 @@ component SecondaryButton inherits Rectangle {
     height: 32px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: #D7D7D7;
-    background: ta.has-hover ? #F5F5F5 : #FFFFFF;
+    border-color: HfxTheme.border-strong-3;
+    background: ta.has-hover ? HfxTheme.hover-surface : HfxTheme.surface;
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: #1A1A1A;
+        color: HfxTheme.text-dim;
         font-size: 13px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -95,7 +177,7 @@ component SecondaryButton inherits Rectangle {
 //   * 次按钮底色 #FAFAFA、边框 #D0D0D0 = Windows 11 ContentDialog 的实测值（用户给的）；
 //   * hover #F5F5F5 是从 #FAFAFA 往下压一档，和按钮自己的常态拉开明度差
 //     （原生按钮的 hover 就是这么来的，压的是明度，不动色相）；
-//   * 默认那颗 #F0F0F0 / hover #E8E8E8：比次按钮再深一档，配合加粗字，一眼看出它是默认项。
+//   * 默认那颗 HfxTheme.hover-2 / hover #E8E8E8：比次按钮再深一档，配合加粗字，一眼看出它是默认项。
 component AskButton inherits Rectangle {
     in property <string> label;
     // true = 默认按钮（灰底深一档 + 加粗），false = 普通按钮
@@ -105,17 +187,17 @@ component AskButton inherits Rectangle {
     height: 32px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: #D0D0D0;
+    border-color: HfxTheme.border-strong-2;
     background: root.primary
-        ? (ta.has-hover ? #E8E8E8 : #F0F0F0)
-        : (ta.has-hover ? #F5F5F5 : #FAFAFA);
+        ? (ta.has-hover ? HfxTheme.track-2 : HfxTheme.hover-2)
+        : (ta.has-hover ? HfxTheme.hover-surface : HfxTheme.surface-alt);
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
         // #000000 = 参考图 docs/explorer-copy-dialog.png 文字的最暗像素（(60,141)、(46,50)）
-        color: #000000;
+        color: HfxTheme.text;
         font-size: 13px;
         font-weight: root.primary ? 600 : 400;
         horizontal-alignment: center;
@@ -233,11 +315,11 @@ export component CancelAskWindow inherits Window {
         height: 100%;
         // 底色 #FFFFFF = 参考图 docs/explorer-copy-dialog.png 客户区 (5,60) 取的，
         // 原生对话框就是纯白，不用再压（原来的 #FFFFFF 本来就对，保留并注明出处）
-        background: #FFFFFF;
+        background: HfxTheme.surface;
         border-width: 1px;
         // #D0D0D0 = Windows 11 控件的细描边（用户给的 ContentDialog 值），原来是 #C8C8C8；
         // 压淡一档是为了和「浅灰底按钮」同一套灰度，别让边框抢眼
-        border-color: #D0D0D0;
+        border-color: HfxTheme.border-strong-2;
 
         VerticalLayout {
             padding: 16px;
@@ -248,14 +330,14 @@ export component CancelAskWindow inherits Window {
                 font-size: 15px;
                 font-weight: 600;
                 // #000000 = 参考图正文文字的最暗像素（(60,141)、(46,50)），原来是 #1A1A1A
-                color: #000000;
+                color: HfxTheme.text;
             }
             Text {
                 text: root.sending
                     ? "手机上已经收到的部分怎么处理？（选好之后就停，这几秒传输先照常跑）"
                     : "已经收到的部分怎么处理？（选好之后就停，这几秒传输先照常跑）";
                 font-size: 12px;
-                color: #616161;
+                color: HfxTheme.text-2;
                 wrap: word-wrap;
             }
             Text {
@@ -263,7 +345,7 @@ export component CancelAskWindow inherits Window {
                     ? "保留进度：手机留着已收到的部分，下次接着传；不保留：让手机删掉。"
                     : "保留进度：留半截文件和续传记录，下次接着传；不保留：删掉。";
                 font-size: 12px;
-                color: #8A8A8A;
+                color: HfxTheme.text-3;
                 wrap: word-wrap;
             }
             Rectangle { vertical-stretch: 1; }
@@ -313,7 +395,7 @@ export component AppWindow inherits Window {
     // 464 是逐个像素试出来的：463 还差一点、右侧挂滚动条，464 刚好放下。
     // 打开就是完整的，往下拖也不会裁按钮（再矮才出滚动条）。
     min-height: 435px;
-    background: #F3F3F3;
+    background: HfxTheme.sunken-3;
 
     in-out property <string> status-title: "未开始接收";
     in-out property <string> status-sub: "点「开始接收」等待手机连接";
@@ -409,7 +491,7 @@ export component AppWindow inherits Window {
     callback cancel-dismiss();
     callback open-dir();
 
-    private property <color> status-color: root.status-kind == 2 ? #0F7B0F : root.status-kind == 3 ? #9D5D00 : #8A8A8A;
+    private property <color> status-color: root.status-kind == 2 ? HfxTheme.success : root.status-kind == 3 ? HfxTheme.warning : HfxTheme.text-3;
     private property <string> status-text: root.status-kind == 2 ? "已连接" : root.status-kind == 3 ? "重试中" : root.status-kind == 1 ? "等待中" : "未启动";
 
     ScrollView {
@@ -432,7 +514,7 @@ export component AppWindow inherits Window {
                     width: 40px;
                     height: 40px;
                     border-radius: 20px;
-                    background: #F3F3F3;
+                    background: HfxTheme.sunken-3;
 
                     // 已连接用对勾（与手机端一致），其它状态用手机图标
                     Image {
@@ -458,11 +540,11 @@ export component AppWindow inherits Window {
                 VerticalLayout {
                     alignment: center;
                     spacing: 2px;
-                    Text { text: root.status-title; font-size: 17px; font-weight: 600; color: #1A1A1A; }
+                    Text { text: root.status-title; font-size: 17px; font-weight: 600; color: HfxTheme.text-dim; }
                     Text {
                         text: root.devices-expanded ? root.status-sub-full : root.status-sub;
                         font-size: 11px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         // 收起时单行省略；展开后换行显示完整通道列表
                         wrap: root.devices-expanded ? word-wrap : no-wrap;
                         overflow: root.devices-expanded ? clip : elide;
@@ -482,7 +564,7 @@ export component AppWindow inherits Window {
                 if root.has-devices : Text {
                     text: root.devices-expanded ? "收起" : "展开";
                     font-size: 11px;
-                    color: #8A8A8A;
+                    color: HfxTheme.text-3;
                     vertical-alignment: center;
                 }
             }
@@ -496,7 +578,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: root.notice-text;
                     font-size: 12px;
-                    color: #0F7B0F;
+                    color: HfxTheme.success;
                     wrap: word-wrap;
                 }
             }
@@ -513,7 +595,7 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 height: 46px;
                                 border-radius: 10px;
-                                background: #F7F7F7;
+                                background: HfxTheme.page-2;
                                 VerticalLayout {
                                     padding-left: 10px;
                                     padding-right: 10px;
@@ -523,13 +605,13 @@ export component AppWindow inherits Window {
                                         text: p.left.name;
                                         font-size: 12px;
                                         font-weight: 600;
-                                        color: #1A1A1A;
+                                        color: HfxTheme.text-dim;
                                         overflow: elide;
                                     }
                                     Text {
                                         text: p.left.state + "  ·  " + p.left.rate;
                                         font-size: 11px;
-                                        color: #616161;
+                                        color: HfxTheme.text-2;
                                         overflow: elide;
                                     }
                                 }
@@ -538,7 +620,7 @@ export component AppWindow inherits Window {
                         horizontal-stretch: 1;
                         height: 46px;
                         border-radius: 10px;
-                        background: #F7F7F7;
+                        background: HfxTheme.page-2;
                         VerticalLayout {
                             padding-left: 10px;
                             padding-right: 10px;
@@ -548,13 +630,13 @@ export component AppWindow inherits Window {
                                 text: p.right.name;
                                 font-size: 12px;
                                 font-weight: 600;
-                                color: #1A1A1A;
+                                color: HfxTheme.text-dim;
                                 overflow: elide;
                             }
                             Text {
                                 text: p.right.state + "  ·  " + p.right.rate;
                                 font-size: 11px;
-                                color: #616161;
+                                color: HfxTheme.text-2;
                                 overflow: elide;
                             }
                         }
@@ -590,7 +672,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: "有文件要推送，选择接收的设备：";
                     font-size: 12px;
-                    color: #1A1A1A;
+                    color: HfxTheme.text-dim;
                 }
                 for d[i] in root.devices : HorizontalLayout {
                     height: 26px;
@@ -598,7 +680,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: d.name;
                         font-size: 12px;
-                        color: #1A1A1A;
+                        color: HfxTheme.text-dim;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                     }
@@ -626,7 +708,7 @@ export component AppWindow inherits Window {
                 spacing: 6px;
 
                 // 接收文件夹：标签在上，输入框自适应
-                Text { text: "接收文件夹"; font-size: 11px; color: #8A8A8A; }
+                Text { text: "接收文件夹"; font-size: 11px; color: HfxTheme.text-3; }
                 HorizontalLayout {
                     height: 30px;
                     vertical-stretch: 0;
@@ -642,6 +724,30 @@ export component AppWindow inherits Window {
 
                 Divider { }
 
+                // 明暗：跟随系统 / 浅色 / 深色。
+                // 用户要的是 WinUI 3 的浅色/暗色主题，电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
+                // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的底色和描边，
+                // 自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
+                VerticalLayout {
+                    spacing: 3px;
+                    Text { text: "主题"; font-size: 11px; color: HfxTheme.text-3; }
+                    ComboBox {
+                        model: ["跟随系统", "浅色", "深色"];
+                        // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
+                        // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0 写回全局，
+                        // 把 Rust 刚设好的 2（深色）覆盖掉 —— 表现就是"配置存了深色，界面还是浅色"。
+                        current-index: HfxTheme.mode;
+                        // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
+                        // 对不回的值一律当"跟随系统"，免得以后改文案时出现越界。
+                        selected(text) => {
+                            HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
+                            HfxTheme.appearance-changed(HfxTheme.mode);
+                        }
+                    }
+                }
+
+                Divider { }
+
                 // 端口 / 连接方式
                 HorizontalLayout {
                     spacing: 14px;
@@ -650,7 +756,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         width: 110px;
                         spacing: 3px;
-                        Text { text: "端口"; font-size: 11px; color: #8A8A8A; }
+                        Text { text: "端口"; font-size: 11px; color: HfxTheme.text-3; }
                         // fluent 样式的 LineEdit 自带 `min-width: 160px`：放进 110px 宽的栏里
                         // 它不会缩，而是往右溢出 51px —— 被后面的「连接方式」下拉框压住，
                         // 看起来就是「端口输入框的底板和连接方式重叠了」。这里显式覆盖掉
@@ -661,7 +767,7 @@ export component AppWindow inherits Window {
                     VerticalLayout {
                         horizontal-stretch: 1;
                         spacing: 3px;
-                        Text { text: "连接方式"; font-size: 11px; color: #8A8A8A; }
+                        Text { text: "连接方式"; font-size: 11px; color: HfxTheme.text-3; }
                         ComboBox {
                             model: ["自动发现（USB / 局域网）", "指定 IP"];
                             current-index <=> root.mode-index;
@@ -706,7 +812,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: "限速";
                         font-size: 12px;
-                        color: #444444;
+                        color: HfxTheme.text-2b;
                         vertical-alignment: center;
                     }
                     // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
@@ -742,7 +848,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
                         font-size: 11px;
-                        color: #8A8A8A;
+                        color: HfxTheme.text-3;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
@@ -752,7 +858,7 @@ export component AppWindow inherits Window {
                 if root.message != "" : Text {
                     text: root.message;
                     font-size: 11px;
-                    color: #9D5D00;
+                    color: HfxTheme.warning;
                 }
 
                 // 有新版才出现的一行
@@ -764,12 +870,12 @@ export component AppWindow inherits Window {
                         width: 8px;
                         height: 8px;
                         border-radius: 4px;
-                        background: #005FB8;
+                        background: HfxTheme.accent;
                     }
                     Text {
                         text: root.update-text;
                         font-size: 12px;
-                        color: #005FB8;
+                        color: HfxTheme.accent;
                         vertical-alignment: center;
                         horizontal-stretch: 1;
                     }
@@ -782,19 +888,19 @@ export component AppWindow inherits Window {
                 if root.update-state == 3 : Text {
                     text: root.update-text;
                     font-size: 12px;
-                    color: #005FB8;
+                    color: HfxTheme.accent;
                 }
 
                 if root.update-state == 4 : Text {
                     text: root.update-text;
                     font-size: 11px;
-                    color: #9D5D00;
+                    color: HfxTheme.warning;
                 }
 
                 if root.update-state == 5 : Text {
                     text: root.update-text;
                     font-size: 11px;
-                    color: #0F7B0F;
+                    color: HfxTheme.success;
                     overflow: elide;
                 }
 
@@ -851,7 +957,7 @@ export component AppWindow inherits Window {
 //   * 文字 #000000 —— 主文案 (46,50) 一带、明细行「详细信息」(60,141) 一带的最暗
 //     像素都是纯黑（图上那些彩色点是 ClearType 的次像素红蓝边，不是字色）。
 //     原来是 #1A1A1A，按图改成 #000000。
-//   * 三角 ▼ 最暗 #1F1F1F（(31,141..147) 那条细线），本质上还是黑，和文字同色。
+//   * 三角 ▼ 最暗 HfxTheme.text-deep（(31,141..147) 那条细线），本质上还是黑，和文字同色。
 //   * ✕ 图标 (409..416, 64..82) 最暗 #000000；⏸ 同样 #000000。
 //   * 「详细信息」那一行：三角墨迹 x=31..41、文字 x=51..98（4 个字 48px → 12px 字），
 //     墨迹 y=139..149；配 22px 的行高正好是 y=133..155 这个框（行内居中），
@@ -927,7 +1033,7 @@ component XferOperation inherits Rectangle {
                 font-size: 14px;
                 // #000000 = 参考图主文案「正在将…」那一行的最暗像素（(46,50) 一带，纯黑），
                 // 原来是 #1A1A1A（比原生浅一档）
-                color: #000000;
+                color: HfxTheme.text;
                 height: 20px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -949,7 +1055,7 @@ component XferOperation inherits Rectangle {
                     font-weight: 600;
                     // #000000 = 参考图「已完成 8%」大字的最暗像素（(28..120, 66..79) 里的纯黑）；
                     // 失败那一行的红 #C42B1C 没动（参考图里没有失败态可采，沿用现值）
-                    color: root.op.failed ? #C42B1C : #000000;
+                    color: root.op.failed ? HfxTheme.danger : HfxTheme.text;
                     vertical-alignment: center;
                 }
                 // 排队中这一块还没开始传，没有百分比可言：写「0%」看着像传了但卡住，
@@ -965,7 +1071,7 @@ component XferOperation inherits Rectangle {
                     // 和旁边 12px 的明细、右边 12px 的按钮字不齐。13 是三档里最小的一档，
                     // 再小（12 与明细同号）就看不出它是这一块的主语了。
                     font-size: 13px;
-                    color: #616161;
+                    color: HfxTheme.text-2;
                     vertical-alignment: center;
                 }
                 Text {
@@ -973,7 +1079,7 @@ component XferOperation inherits Rectangle {
                     // #616161 = 沿用现值：参考图里没有次级灰字（正文全是黑的），
                     // 这已经是中性灰（R=G=B），不存在「太鲜艳」的问题
                     font-size: 12px;
-                    color: #616161;
+                    color: HfxTheme.text-2;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
@@ -984,7 +1090,7 @@ component XferOperation inherits Rectangle {
                     width: root.op.paused ? 36px : 30px;
                     height: 28px;
                     border-radius: 4px;
-                    background: pause-ta.has-hover ? #F0F0F0 : transparent;
+                    background: pause-ta.has-hover ? HfxTheme.hover-2 : transparent;
                     // 排队中的块没有在跑，暂停 / 继续对它没有意义（点了也只会暂停别的块）
                     visible: !root.op.done && !root.op.waiting;
 
@@ -996,7 +1102,7 @@ component XferOperation inherits Rectangle {
                         y: 8px;
                         width: 3px;
                         height: 12px;
-                        background: #000000;
+                        background: HfxTheme.text;
                     }
                     Rectangle {
                         visible: !root.op.paused;
@@ -1004,13 +1110,13 @@ component XferOperation inherits Rectangle {
                         y: 8px;
                         width: 3px;
                         height: 12px;
-                        background: #000000;
+                        background: HfxTheme.text;
                     }
                     Text {
                         visible: root.op.paused;
                         text: "继续";
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -1031,7 +1137,7 @@ component XferOperation inherits Rectangle {
                     width: 30px;
                     height: 28px;
                     border-radius: 4px;
-                    background: cancel-ta.has-hover ? #F0F0F0 : transparent;
+                    background: cancel-ta.has-hover ? HfxTheme.hover-2 : transparent;
                     // 失败时也要留着这颗 ✕：它是把「接收失败」这个窗口关掉的唯一按钮
                     // 排队中的块也不给 ✕：取消是**这一轮传输**的事（control.rs 里是进程级
                     // 标志），从一块还没开始的块上点取消，停掉的是正在传的那一块 —— 骗人。
@@ -1042,7 +1148,7 @@ component XferOperation inherits Rectangle {
                         text: "×";
                         font-size: 18px;
                         // #000000 = 参考图右上角 ✕ 图标 (409..416, 64..82) 的最暗像素，原来是 #1A1A1A
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -1069,7 +1175,7 @@ component XferOperation inherits Rectangle {
             if root.op.failed : Text {
                 text: root.op.fail-text;
                 font-size: 12px;
-                color: #C42B1C;
+                color: HfxTheme.danger;
                 height: 20px;
                 width: 100%;
                 vertical-alignment: center;
@@ -1108,9 +1214,9 @@ component XferOperation inherits Rectangle {
                 // 不是这个画法的问题，是切分点算错了（未知归属在中间一分为二，见 §6.1c）。
                 bar := Rectangle {
                     height: 15px;
-                    background: #E6E6E6;
+                    background: HfxTheme.track;
                     border-width: 1px;
-                    border-color: #BCBCBC;
+                    border-color: HfxTheme.border-strong;
                     border-radius: 0px;
                     clip: true;
 
@@ -1131,7 +1237,7 @@ component XferOperation inherits Rectangle {
                             height: 100%;
                             // 暂停 → 深琥珀 #9D5D00（参考图 native-paused.png 整条 (200,97) 都是它；
                             // 这一轮补上：以前暂停时条子还是绿的，和原生的「暂停色」差着一档）
-                            background: root.op.paused ? #9D5D00 : #0F7B0F;
+                            background: root.op.paused ? HfxTheme.warning : HfxTheme.success;
                             clip: true;
 
                             // 流光：**一道光扫整条**，不是每截各扫各的。
@@ -1165,7 +1271,7 @@ component XferOperation inherits Rectangle {
                         x: 1px + (bar.width - 2px) * seg.x;
                         width: 1px;
                         height: bar.height - 2px;
-                        background: #F2F2F2;
+                        background: HfxTheme.sunken-2;
                     }
                 }
             }
@@ -1184,7 +1290,7 @@ component XferOperation inherits Rectangle {
         // ---- 分隔线：贯穿整窗（参考图就是整窗宽，不带内边距）----
         // #E3E3E3 = 参考图 (10,122)/(200,122)/(440,122)，整行 447 个像素全是这个值。
         // 颜色本来就是对的（不是深灰），扎眼是上面那个 0 间距造成的，所以这里只保留原色。
-        Rectangle { height: 1px; background: #E3E3E3; }
+        Rectangle { height: 1px; background: HfxTheme.border; }
 
         // ---- 下半：详情（展开时）+「详细信息 / 简略信息」开关行 ----
         // 顺序照原生 native-details.png：分隔线 → 名称 / 剩余时间 / 剩余项目 → 大聚合条
@@ -1215,7 +1321,7 @@ component XferOperation inherits Rectangle {
                 Text {
                     text: "名称：" + root.op.file-name;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1225,7 +1331,7 @@ component XferOperation inherits Rectangle {
                     // 算不出来时 Rust 传「正在计算...」（原生的写法就是这个）
                     text: "剩余时间：" + root.op.eta-text;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1234,7 +1340,7 @@ component XferOperation inherits Rectangle {
                 Text {
                     text: "剩余项目：" + root.op.remain-text;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1266,7 +1372,7 @@ component XferOperation inherits Rectangle {
                     height: 80px;
                     // 外框用「底色 + 内嵌两块」画，不用 border-width —— 后者对子元素的坐标系
                     // 是内缩还是原点是 Slint 的实现细节，直接摆坐标最稳。
-                    background: #BCBCBC;
+                    background: HfxTheme.border-strong;
                     clip: true;
 
                     // 内侧 1px #E6E6E6（顶和底；左右两边也被这一层盖住）
@@ -1275,7 +1381,7 @@ component XferOperation inherits Rectangle {
                         y: 1px;
                         width: parent.width - 2px;
                         height: parent.height - 2px;
-                        background: #E6E6E6;
+                        background: HfxTheme.track;
                     }
 
                     // ---- 图表主体 76px（贴完原生实测的 463x302 复制对话框）----
@@ -1294,7 +1400,7 @@ component XferOperation inherits Rectangle {
                         y: 2px;
                         width: parent.width - 4px;
                         height: 76px;
-                        background: #FFFFFF;
+                        background: HfxTheme.surface;
                         clip: true;
 
                         // ---- 已完成区：浅绿底 ----
@@ -1303,7 +1409,7 @@ component XferOperation inherits Rectangle {
                             y: 0px;
                             width: body.width * root.op.fill;
                             height: 100%;
-                            background: #A7E591;
+                            background: HfxTheme.success-mid-2;
                         }
 
                         // ---- 已完成区：网格 + 速度面积（整块裁到已完成区间）----
@@ -1319,12 +1425,12 @@ component XferOperation inherits Rectangle {
                                 y: 0px;
                                 width: 1px;
                                 height: 100%;
-                                background: #8EDD7B;
+                                background: HfxTheme.success-mid;
                             }
-                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: #8EDD7B; }
+                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
 
                             // 面积画在网格之上（原生曲线区内网格是被盖住的）
                             // fit 必须写 fill（= 拉伸）：Path 默认的 contain 会「等比缩放 + 居中」，
@@ -1341,7 +1447,7 @@ component XferOperation inherits Rectangle {
                                 viewbox-height: 76;
                                 commands: root.op.curve-path;
                                 // 暂停 → 面积换琥珀 #9D5D00（网格、黑线不变）
-                                fill: root.op.paused ? #9D5D00 : #06B025;
+                                fill: root.op.paused ? HfxTheme.warning : HfxTheme.success-bright;
                             }
                         }
 
@@ -1360,13 +1466,13 @@ component XferOperation inherits Rectangle {
                                 y: 0px;
                                 width: 1px;
                                 height: 100%;
-                                background: #CDEFD3;
+                                background: HfxTheme.success-soft;
                                 visible: (body.width * (i + 1) / 10) > (body.width * root.op.fill);
                             }
-                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: #CDEFD3; }
+                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
                         }
 
                         // ---- 黑线：整条横贯（未完成区里也有），压在其它所有东西之上 ----
@@ -1377,7 +1483,7 @@ component XferOperation inherits Rectangle {
                             y: root.op.guide-y * 1px;
                             width: 100%;
                             height: 1px;
-                            background: #000000;
+                            background: HfxTheme.text;
                         }
 
                         // ---- 「速度: xx MB/秒」：底边恒在黑线上方 6px，靠右留 6px ----
@@ -1385,7 +1491,7 @@ component XferOperation inherits Rectangle {
                         Text {
                             text: root.op.speed-text;
                             font-size: 12px;
-                            color: #000000;
+                            color: HfxTheme.text;
                             x: 0px;
                             // 字底 = 黑线上方 6px（原生 4 帧实测都是 6px）：
                             // 12px 字在 18px 高的盒子里垂直居中，盒子底 = y + 18，
@@ -1415,7 +1521,7 @@ component XferOperation inherits Rectangle {
                     Text {
                         text: row.name;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 110px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1423,7 +1529,7 @@ component XferOperation inherits Rectangle {
                     Text {
                         text: row.amount;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1432,7 +1538,7 @@ component XferOperation inherits Rectangle {
                         // 「9.2 MB/s」/「已完成」/「0 KB/s」（Rust 那边按状态给）
                         text: row.rate;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 78px;
                         horizontal-alignment: right;
                         vertical-alignment: center;
@@ -1442,7 +1548,7 @@ component XferOperation inherits Rectangle {
                         text: row.percent + "%";
                         font-size: 12px;
                         // #616161 = 次级灰（和收起态 detail-text 同一个灰，中性、不艳）
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         width: 44px;
                         horizontal-alignment: right;
                         vertical-alignment: center;
@@ -1452,7 +1558,7 @@ component XferOperation inherits Rectangle {
                 if root.op.rows.length == 0 : Text {
                     text: "这一轮还没有分通道数据";
                     font-size: 12px;
-                    color: #8A8A8A;
+                    color: HfxTheme.text-3;
                     height: 22px;
                     vertical-alignment: center;
                 }
@@ -1547,7 +1653,7 @@ export component TransferWindow inherits Window {
     private property <float> content-h: Math.min(root.raw-content-h, root.cap-h);
     // 确认框现在是独立窗口，不再需要把高度撑到 216 —— 传“细节”让位给它自己的窗口
     preferred-height: root.content-h * 1px;
-    background: #FFFFFF;
+    background: HfxTheme.surface;
 
     // ---- 纵向堆叠的操作块（一块 = 一条传输任务）----
     // Rust 每帧按任务组装，块在窗口里的上下顺序就是任务在这个数组里的顺序；
@@ -1665,7 +1771,7 @@ export component TransferWindow inherits Window {
                 // 从客户区顶到窗底只有 y=250 这一行是 #E3E3E3，位置正好在「∧ 简略信息」上面
                 // （y=250 线 → 文字墨迹 266..278）。收起态那条线（y=122）在这个位置之外，
                 // 所以这里是展开态独有的 1px。content-h / transfer_window_height() 里记成 +1。
-                if root.details : Rectangle { height: 1px; background: #E3E3E3; }
+                if root.details : Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 10px; }
 
                 // ---- 开关行（整行可点，和资源管理器一样，不用非得点到字上）----
@@ -1679,7 +1785,7 @@ export component TransferWindow inherits Window {
 
                     // ---- 箭头：V 形，用 Path 画（不再用 ▼/▲ 字形）----
                     // 量测（native-paused.png）：箭头墨迹 x=31..41（11px 宽）、y=141..147（7px 高），
-                    // 最暗 #1F1F1F（12px 细笔画抗锯齿后还是黑），像 1px 圆头的两笔斜线；
+                    // 最暗 HfxTheme.text-deep（12px 细笔画抗锯齿后还是黑），像 1px 圆头的两笔斜线；
                     // 行框是 y=133..155（22px），墨迹上下各留 8px → 7px 高摆在 y=7 正好居中。
                     // 左边：26px 内边距 + 4px = 30，ink 从 31 起（形状自己留 1px）；
                     // 文字 ink 从 51 起 → 文字框 x=24（26+24=50，字形自带 1px 左留白）。
@@ -1703,7 +1809,7 @@ export component TransferWindow inherits Window {
                         commands: root.details
                             ? "M 1 5 L 6 0.5 L 11 5"
                             : "M 1 0.5 L 6 5 L 11 0.5";
-                        stroke: #1F1F1F;
+                        stroke: HfxTheme.text-deep;
                         stroke-width: 1px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -1715,7 +1821,7 @@ export component TransferWindow inherits Window {
                         x: 24px;
                         text: root.details ? "简略信息" : "详细信息";
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         height: 100%;
                         vertical-alignment: center;
                     }
@@ -1775,7 +1881,7 @@ export struct PushDevice {
     selected: bool,
 }
 
-// 小窗里的「文字按钮」：无底无边，hover 才出浅灰 #F0F0F0（Win11 内容对话框里的链接按钮）
+// 小窗里的「文字按钮」：无底无边，hover 才出浅灰 HfxTheme.hover-2（Win11 内容对话框里的链接按钮）
 component PushTextButton inherits Rectangle {
     in property <string> label;
     callback clicked;
@@ -1783,13 +1889,13 @@ component PushTextButton inherits Rectangle {
     width: 60px;
     height: 32px;
     border-radius: 4px;
-    background: ta.has-hover ? #F0F0F0 : transparent;
+    background: ta.has-hover ? HfxTheme.hover-2 : transparent;
 
     Text {
         width: 100%;
         height: 100%;
         text: root.label;
-        color: #000000;
+        color: HfxTheme.text;
         font-size: 13px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -1805,7 +1911,7 @@ component PushTextButton inherits Rectangle {
 
 // 手机图标：竖长圆角框 + 底部一条听筒线，Path 画（不用 emoji / 字体符号）
 component PhoneGlyph inherits Rectangle {
-    in property <color> tint: #1F1F1F;
+    in property <color> tint: HfxTheme.text-deep;
 
     width: 20px;
     height: 26px;
@@ -1828,7 +1934,7 @@ component PhoneGlyph inherits Rectangle {
 
 // 成功那个勾：Path 画（✓ U+2713 在 YaHei 里没有，会变豆腐块）
 component CheckGlyph inherits Rectangle {
-    in property <color> tint: #0F7B0F;
+    in property <color> tint: HfxTheme.success;
 
     width: 20px;
     height: 20px;
@@ -1855,7 +1961,7 @@ export component PushWindow inherits Window {
     default-font-family: "Segoe UI, Microsoft YaHei UI";
     default-font-size: 13px;
     preferred-width: 420px;
-    background: #FFFFFF;
+    background: HfxTheme.surface;
 
     // 0 = 选设备 / 1 = 发送中 / 2 = 已发送（failed 时为失败）
     in-out property <int> step: 0;
@@ -1914,7 +2020,7 @@ export component PushWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #FFFFFF;
+        background: HfxTheme.surface;
 
         VerticalLayout {
             spacing: 0px;
@@ -1941,7 +2047,7 @@ export component PushWindow inherits Window {
                         text: "发送到手机";
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -1952,21 +2058,21 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 6px; }
 
                 // ---- 设备列表：每台一行 56px ----
                 for d[i] in root.devices : Rectangle {
                     height: 56px;
                     // hover 时整行浅灰；点「发送」那颗也算在整行里（同一块高亮）
-                    background: (row-ta.has-hover || send-ta.has-hover) ? #F5F5F5 : transparent;
+                    background: (row-ta.has-hover || send-ta.has-hover) ? HfxTheme.hover-surface : transparent;
 
                     // 勾选框（18x18，圆角 3）：Path 画勾，不用 ✓ 字形
                     Rectangle {
@@ -1976,15 +2082,15 @@ export component PushWindow inherits Window {
                         height: 18px;
                         border-radius: 3px;
                         border-width: 1px;
-                        border-color: d.selected ? #0F7B0F : #C6C6C6;
-                        background: d.selected ? #0F7B0F : #FFFFFF;
+                        border-color: d.selected ? HfxTheme.success : HfxTheme.border-strong-5;
+                        background: d.selected ? HfxTheme.success : HfxTheme.surface;
 
                         if d.selected : CheckGlyph {
                             x: 3px;
                             y: 3px;
                             width: 12px;
                             height: 12px;
-                            tint: #FFFFFF;
+                            tint: HfxTheme.on-accent;
                         }
                     }
 
@@ -1995,7 +2101,7 @@ export component PushWindow inherits Window {
                         width: 32px;
                         height: 32px;
                         border-radius: 16px;
-                        background: #EFEFEF;
+                        background: HfxTheme.sunken;
 
                         Text {
                             width: 100%;
@@ -2003,7 +2109,7 @@ export component PushWindow inherits Window {
                             text: d.avatar;
                             font-size: 14px;
                             font-weight: 600;
-                            color: #4A4A4A;
+                            color: HfxTheme.text-2c;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2017,7 +2123,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: d.name;
                         font-size: 14px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2029,7 +2135,7 @@ export component PushWindow inherits Window {
                         height: 16px;
                         text: d.status;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2042,15 +2148,15 @@ export component PushWindow inherits Window {
                         height: 30px;
                         border-radius: 4px;
                         border-width: 1px;
-                        border-color: #D7D7D7;
-                        background: send-ta.has-hover ? #F0F0F0 : #FFFFFF;
+                        border-color: HfxTheme.border-strong-3;
+                        background: send-ta.has-hover ? HfxTheme.hover-2 : HfxTheme.surface;
 
                         Text {
                             width: 100%;
                             height: 100%;
                             text: "发送";
                             font-size: 12px;
-                            color: #000000;
+                            color: HfxTheme.text;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2083,7 +2189,7 @@ export component PushWindow inherits Window {
                         height: 44px;
                         text: "还没有手机连接，插上数据线或连同一个 Wi-Fi 就自动出现";
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         wrap: word-wrap;
                         vertical-alignment: center;
                     }
@@ -2110,15 +2216,15 @@ export component PushWindow inherits Window {
                         height: 32px;
                         border-radius: 4px;
                         background: root.chosen-count > 0
-                            ? (send-all-ta.has-hover ? #0E6E0E : #0F7B0F)
-                            : #EDEDED;
+                            ? (send-all-ta.has-hover ? HfxTheme.success-2 : HfxTheme.success)
+                            : HfxTheme.divider-soft;
 
                         Text {
                             width: 100%;
                             height: 100%;
                             text: root.send-label;
                             font-size: 12px;
-                            color: root.chosen-count > 0 ? #FFFFFF : #9A9A9A;
+                            color: root.chosen-count > 0 ? HfxTheme.on-accent : HfxTheme.text-3b;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2165,7 +2271,7 @@ export component PushWindow inherits Window {
                         text: "正在发送到 " + root.target-name;
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2176,14 +2282,14 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 14px; }
 
                 // 当前文件名（多文件时 Rust 那边拼「xxx（第 1 / 3 个文件）」）
@@ -2191,7 +2297,7 @@ export component PushWindow inherits Window {
                     height: 20px;
                     text: root.file-name;
                     font-size: 13px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -2202,9 +2308,9 @@ export component PushWindow inherits Window {
                 // 轨道 #E6E6E6、填充 #0F7B0F、流光 100px 宽的光带（WPF 的 GlowRect 就是 100px）
                 bar := Rectangle {
                     height: 15px;
-                    background: #E6E6E6;
+                    background: HfxTheme.track;
                     border-width: 1px;
-                    border-color: #BCBCBC;
+                    border-color: HfxTheme.border-strong;
                     border-radius: 0px;
                     clip: true;
 
@@ -2215,7 +2321,7 @@ export component PushWindow inherits Window {
                         // 「进度从中间往两边涨」，传输窗口那边已经踩过一次）
                         width: Math.max(0px, (bar.width - 2px) * Math.max(0.0, Math.min(1.0, root.fill)));
                         height: bar.height - 2px;
-                        background: #0F7B0F;
+                        background: HfxTheme.success;
                         clip: true;
 
                         // 流光：亮带位置用整条坐标算，被这一段 clip 住
@@ -2238,7 +2344,7 @@ export component PushWindow inherits Window {
                         y: 1px;
                         width: bar.width - 2px;
                         height: bar.height - 2px;
-                        background: #0F7B0F;
+                        background: HfxTheme.success;
                         clip: true;
 
                         Rectangle {
@@ -2269,7 +2375,7 @@ export component PushWindow inherits Window {
                         text: root.percent-text;
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                     }
                     Text {
@@ -2279,7 +2385,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.progress-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2315,8 +2421,8 @@ export component PushWindow inherits Window {
 
                     // 成功画勾（20 高，居中 y=10）；失败画个红色的手机；
                     // 取消画个灰色的手机（是"停下来了"，不是"出错了"）
-                    if root.failed : PhoneGlyph { x: 0px; y: 7px; tint: #C42B1C; }
-                    if root.cancelled : PhoneGlyph { x: 0px; y: 7px; tint: #8A8A8A; }
+                    if root.failed : PhoneGlyph { x: 0px; y: 7px; tint: HfxTheme.danger; }
+                    if root.cancelled : PhoneGlyph { x: 0px; y: 7px; tint: HfxTheme.text-3; }
                     if !root.failed && !root.cancelled : CheckGlyph { x: 0px; y: 10px; }
                     Text {
                         x: 32px;
@@ -2326,7 +2432,7 @@ export component PushWindow inherits Window {
                         text: root.failed ? "发送失败" : root.cancelled ? "已取消发送" : ("已发送到 " + root.target-name);
                         font-size: 15px;
                         font-weight: 600;
-                        color: root.failed ? #C42B1C : root.cancelled ? #616161 : #000000;
+                        color: root.failed ? HfxTheme.danger : root.cancelled ? HfxTheme.text-2 : HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2337,14 +2443,14 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 14px; }
 
                 // 取消：说明已经发出去了多少（灰字，不是错误原因）
@@ -2357,7 +2463,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.fail-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2386,7 +2492,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.fail-text;
                         font-size: 12px;
-                        color: #C42B1C;
+                        color: HfxTheme.danger;
                         vertical-alignment: center;
                         overflow: elide;
                     }

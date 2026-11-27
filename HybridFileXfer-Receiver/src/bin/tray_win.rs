@@ -31,6 +31,27 @@ extern "system" {
         pv_attribute: *mut std::ffi::c_void,
         cb_attribute: u32,
     ) -> i32;
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// 让 Windows 自己画的**标题栏**也进深色。
+///
+/// 为什么需要：标题栏（含最小化/关闭按钮）是 DWM 画的，既不归 Slint 管，也读不到我们的
+/// HfxTheme —— 应用强制深色而系统是浅色时，会得到"深色界面 + 一条白标题栏"。
+/// DWMWA_USE_IMMERSIVE_DARK_MODE = 20（Win10 20H1 之前是 19），两个都试一下。
+pub fn set_titlebar_dark(hwnd: HwndVal, dark: bool) {
+    let value: i32 = if dark { 1 } else { 0 };
+    let ptr = &value as *const i32 as *const std::ffi::c_void;
+    unsafe {
+        if DwmSetWindowAttribute(hwnd as HWND, 20, ptr, 4) != 0 {
+            DwmSetWindowAttribute(hwnd as HWND, 19, ptr, 4);
+        }
+    }
 }
 
 // windows-sys 0.59 没有导出 RegisterClassW，自己声明

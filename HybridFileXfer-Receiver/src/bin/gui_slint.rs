@@ -31,6 +31,14 @@ mod tray_win;
 const WINDOW_TITLE: &str = "多轨快传";
 /// 传输窗口标题（"正在传输" / "已完成" / "接收失败" 会变，所以只在需要时按它找主窗口）
 #[allow(dead_code)]
+/// 刷新「标题栏明暗」的函数：启动时注册，用户换主题时再调一次。
+/// 用 thread_local 而不是 static：Slint 的回调都在 UI 线程，Rc 就够；
+/// 塞进 static 还得加锁，反而更容易在回调里自锁。
+thread_local! {
+    static TITLEBAR_APPLY: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 const TRANSFER_TITLE: &str = "正在传输";
 /// 取消确认框的窗口标题（app.slint 里 CancelAskWindow 的 title，两边要一致）
 const ASK_TITLE: &str = "取消接收";
@@ -2245,6 +2253,35 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_tray(state.lock().unwrap().config.minimize_to_tray);
     ui.set_sendto(state.lock().unwrap().config.sendto);
     ui.set_speed_limit_text(state.lock().unwrap().config.speed_limit_mb.to_string().into());
+    // 明暗：必须在窗口显示前写进 HfxTheme。
+    // 第一帧就按用户上次选的画 —— 晚一步的话会先白一帧再跳深色，就是"冷启动闪白"。
+    // Slint 没有单独的"启动窗口背景"，根 Rectangle 就是第一帧，所以布局前设好就不闪。
+    {
+        let theme = ui.global::<HfxTheme>();
+        theme.set_mode(state.lock().unwrap().config.theme_mode as i32);
+        // 让 Slint 自带控件（输入框 / 下拉）也进入同一档明暗；global 没有 init 回调，只能这里喊一声
+        theme.invoke_sync_palette();
+    }
+    // 标题栏是 DWM 画的，Slint 管不到；不特意告诉它"用深色"，就会是"深色界面 + 白标题栏"。
+    // 刚 show 的时候 hwnd 可能还没建好，所以先延时补一次。
+    {
+        let weak = ui.as_weak();
+        let apply = move || {
+            if let Some(ui) = weak.upgrade() {
+                let dark = ui.global::<HfxTheme>().get_dark();
+                if let Some(hwnd) = tray_win::find_window_titled(WINDOW_TITLE) {
+                    tray_win::set_titlebar_dark(hwnd, dark);
+                }
+            }
+        };
+        let apply = std::rc::Rc::new(apply);
+        apply();
+        slint::Timer::single_shot(std::time::Duration::from_millis(500), {
+            let apply = apply.clone();
+            move || apply()
+        });
+        TITLEBAR_APPLY.with(|slot| *slot.borrow_mut() = Some(apply));
+    }
     ui.set_status_kind(0);
     // 之前勾选过就确保快捷方式还在（换电脑/程序挪位置后路径会变）
     if state.lock().unwrap().config.sendto {
@@ -2658,6 +2695,27 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 hfx_receiver::sendto::remove();
             }
+        });
+    }
+    {
+        // 用户在下拉里换了明暗：界面立刻重绑颜色（HfxTheme 是全局的，
+        // 主窗口、传输窗口、取消确认框、发送小窗一起变），这里只负责存盘。
+        let st = Arc::clone(&state);
+        ui.global::<HfxTheme>().on_appearance_changed(move |mode| {
+            let mut s = st.lock().unwrap();
+            s.config.theme_mode = mode.clamp(0, 2) as u8;
+            let path = s.config_path.clone();
+            let config = s.config.clone();
+            drop(s);
+            if let Err(e) = config.save(&path) {
+                log::warn(&format!("保存外观设置失败: {e}"));
+            }
+            // 用户换了明暗：标题栏跟着一起变（DWM 画的那一条不归 Slint 管）
+            TITLEBAR_APPLY.with(|slot| {
+                if let Some(f) = slot.borrow().as_ref() {
+                    f();
+                }
+            });
         });
     }
     {

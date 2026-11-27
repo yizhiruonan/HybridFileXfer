@@ -46,6 +46,8 @@ pub struct Config {
     /// None = 还没摆过 / 用户没拖过，第一次出现时自己贴到工作区右下角。
     /// 两个坐标都必须有：文件被手改坏、只剩半行时当作没存过。
     pub xfer_win_pos: Option<(i32, i32)>,
+    /// 界面明暗：0 跟随系统 / 1 浅色 / 2 深色（和手机端一个说法，存文件所以冷启动不闪）
+    pub theme_mode: u8,
 }
 
 impl Default for Config {
@@ -64,6 +66,8 @@ impl Default for Config {
             // 默认关闭：这个开关是新协议的"安全绳"，不许默认打开。
             secure_pairing: false,
             xfer_win_pos: None,
+            // 默认跟随系统：老用户升级后看到的就是系统该有的样子，不用重新选一遍
+            theme_mode: 0,
         }
     }
 }
@@ -162,6 +166,13 @@ impl Config {
                 "secure_pairing" | "pairing" => {
                     cfg.secure_pairing = !(value == "0" || value.eq_ignore_ascii_case("false"));
                 }
+                // 明暗 / 风格：越界一律钳回 0，别让一个手改坏的数字把界面弄成空白
+                "theme_mode" | "dark_mode" => {
+                    cfg.theme_mode = match value.parse::<u8>() {
+                        Ok(m) if m <= 2 => m,
+                        _ => 0,
+                    };
+                }
                 "xfer_win_x" => {
                     win_x = value.parse::<i32>().ok();
                 }
@@ -206,7 +217,10 @@ impl Config {
              xfer_win_x = {}\n\
              xfer_win_y = {}\n\
              # 安全配对（1 开启 / 0 关闭）。关闭时与旧版逐字节一致；开启要求两端都支持配对\n\
-             secure_pairing = {}\n",
+             secure_pairing = {}\n\
+             # 界面明暗：0 跟随系统 / 1 浅色 / 2 深色\n\
+             theme_mode = {}\n\
+",
             self.receive_dir.display(),
             self.port,
             self.adb_path
@@ -230,7 +244,8 @@ impl Config {
             self.xfer_win_pos
                 .map(|(_, y)| y.to_string())
                 .unwrap_or_default(),
-            if self.secure_pairing { "1" } else { "0" }
+            if self.secure_pairing { "1" } else { "0" },
+            self.theme_mode
         );
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
