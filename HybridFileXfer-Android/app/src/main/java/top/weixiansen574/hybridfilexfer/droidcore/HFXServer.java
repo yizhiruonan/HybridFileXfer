@@ -461,6 +461,10 @@ public class HFXServer extends HFXService {
             // 原实现在 startServer 的 finally 里用同一个局部变量清理传输通道；搬出来之后
             // 那个变量留在本方法里，所以异常路径上等价地补一次 —— 否则握手中途失败会漏关
             // 已经建立的传输通道（closeConnections 可重复调用，与原来的 finally 等价）。
+            int left = connections == null ? 0 : connections.size();
+            // 这一行是那条「漏关」唯一能被看见的地方：失败本来就少见，漏关几条传输通道的
+            // 现象是「下次连接少几条可用通道」，不记数字就只能靠猜。
+            top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手中途失败，关闭 " + left + " 条传输通道");
             closeConnections(connections);
             throw e;
         }
