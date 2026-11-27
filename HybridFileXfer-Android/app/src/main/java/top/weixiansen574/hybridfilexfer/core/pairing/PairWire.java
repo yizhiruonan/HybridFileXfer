@@ -56,6 +56,14 @@ public final class PairWire {
     public static final int PE_TOO_MANY_ATTEMPTS = 7;
     public static final int PE_BAD_RECORD = 8;
     public static final int PE_VERSION = 9;
+    /**
+     * 忙线：同一时刻只允许一条配对（否则一台机器能被刷出一排对话框）。
+     *
+     * <p><b>为什么复用 7 而不是新开一个码</b>：§5.8 的表 1~9 已经用满，新增 10 必须两端同时
+     * 发布才认；而 7 在电脑侧的含义是「尝试次数过多，请 1 分钟后重试」—— 对用户来说要做的
+     * 事完全一样（等一下重试）。所以线上发 7，手机侧日志里记成「忙线」，不改线协议。
+     */
+    public static final int PE_BUSY = PE_TOO_MANY_ATTEMPTS;
 
     private PairWire() {
     }
