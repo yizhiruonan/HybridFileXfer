@@ -20,6 +20,7 @@ pub mod kdf;
 pub mod message;
 pub mod record;
 pub mod trust;
+pub mod wire;
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
