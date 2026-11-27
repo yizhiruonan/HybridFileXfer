@@ -5,6 +5,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -19,7 +20,8 @@ import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
 import top.weixiansen574.hybridfilexfer.Config
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.HfxDesignTheme
+import top.weixiansen574.hybridfilexfer.compose.design.HfxStyle
 import top.yukonga.miuix.kmp.theme.ThemeController
 
 /**
@@ -139,17 +141,34 @@ internal class SharePanel(context: Context) {
 
     private val owner = Owner().also { it.start() }
 
+    /** 应用 Context：update() 里要按当前主题重读配置，构造参数只在初始化时可见，所以存一份 */
+    private val appContext = context.applicationContext
+
+    /** 面板现在用的明暗档：每次 update() 从 Config 读一遍，换主题后下一帧就重组 */
+    private val themeMode = mutableStateOf(Config.getInstance(appContext).themeMode)
+
+    /** 面板现在用的界面风格（MIUIX / Material 3），同样每次 update() 重新读 */
+    private val uiStyle = mutableStateOf(Config.getInstance(appContext).uiStyle)
+
+    /** 动态取色开关：同样每次 update() 重读，和上面两个保持一致 */
+    private val dynamicColor = mutableStateOf(Config.getInstance(appContext).dynamicColor)
+
     /** 造一个渲染进度面板的 ComposeView，由调用方 addView 到布局里的占位容器 */
     fun view(context: Context): ComposeView {
-        val controller = ThemeController(
-            colorSchemeMode = colorSchemeModeOf(Config.getInstance(context).themeMode),
-        )
         return ComposeView(context).apply {
             setViewTreeLifecycleOwner(owner)
             setViewTreeViewModelStoreOwner(owner)
             setViewTreeSavedStateRegistryOwner(owner)
             setContent {
-                MiuixTheme(controller = controller) {
+                // 控制器按 mode 做 key 建在组合里：设置页换了主题，这块面板下一帧就跟着变
+                val mode = themeMode.value
+                val controller = remember(mode) { ThemeController(colorSchemeMode = HfxTheme.colorSchemeModeOf(mode)) }
+                HfxDesignTheme(
+                    style = if (uiStyle.value == 1) HfxStyle.Material3 else HfxStyle.Miuix,
+                    dark = HfxTheme.isDark(appContext, mode),
+                    controller = controller,
+                    dynamicColor = dynamicColor.value && uiStyle.value == 1,
+                ) {
                     // 和 TransferScreen.kt 里双窗口那段一比一：sending=true / 默认 showFooter /
                     // bare=true（false 会把小窗口撑成满屏黑，见类注释）/
                     // closeWhenIdle=true（准备 / 等连接 / 复制 阶段补一颗「关闭」）。
@@ -285,7 +304,13 @@ internal class SharePanel(context: Context) {
     }
 
     fun update(next: UiState) {
-        runOnMain { state.value = next }
+        runOnMain {
+            state.value = next
+            // 设置页换了主题，正在开着的发送面板也要跟着变（不用关掉重开）
+            themeMode.value = Config.getInstance(appContext).themeMode
+            uiStyle.value = Config.getInstance(appContext).uiStyle
+            dynamicColor.value = Config.getInstance(appContext).dynamicColor
+        }
     }
 
     /** 面板销毁：owner 走到 DESTROYED，状态清干净（只影响这一个面板实例） */

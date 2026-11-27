@@ -40,10 +40,21 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.weixiansen574.hybridfilexfer.NetInterfaces
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.hfxDialogShape
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 /**
  * 「榨干 IO」引导。
@@ -221,7 +232,7 @@ internal fun BoostDialog(
     }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     // 每秒重新探一次网卡：用户从设置页回来，这里自己就更新了
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
@@ -298,7 +309,7 @@ internal fun BoostDialog(
             contentAlignment = Alignment.Center,
         ) {
             Column(
-                modifier = Modifier.width(330.dp).clip(RoundedCornerShape(24.dp))
+                modifier = Modifier.width(330.dp).clip(hfxDialogShape())
                     .background(colorScheme.surfaceContainer).clickable { }
                     .verticalScroll(rememberScrollState())
                     .padding(20.dp),
@@ -462,3 +473,4 @@ internal fun BoostDialog(
         }
     }
 }
+

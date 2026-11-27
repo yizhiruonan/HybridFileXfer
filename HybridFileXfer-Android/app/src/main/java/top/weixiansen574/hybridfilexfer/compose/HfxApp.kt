@@ -71,22 +71,22 @@ import top.weixiansen574.hybridfilexfer.R
 import top.weixiansen574.hybridfilexfer.SendTasks
 import top.weixiansen574.hybridfilexfer.ServerService
 import top.weixiansen574.hybridfilexfer.ShareActivity
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.NavigationBar
-import top.yukonga.miuix.kmp.basic.NavigationBarItem
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
-import top.yukonga.miuix.kmp.preference.SliderPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.HfxStyle
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SliderPreference
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 private const val TAB_HOME = 0
 private const val TAB_CONNECTIONS = 1
@@ -332,6 +332,10 @@ fun HfxApp(
     activity: ComponentActivity,
     themeMode: Int = 0,
     onThemeModeChange: (Int) -> Unit = {},
+    uiStyle: Int = 0,
+    onUiStyleChange: (Int) -> Unit = {},
+    dynamicColor: Boolean = false,
+    onDynamicColorChange: (Boolean) -> Unit = {},
 ) {
     var state by remember { mutableStateOf(readState(activity)) }
     var interfaces by remember { mutableStateOf(listOf<NetInterfaceInfo>()) }
@@ -777,6 +781,10 @@ fun HfxApp(
                         uiScale = uiScale,
                         themeMode = themeMode,
                         onThemeModeChange = onThemeModeChange,
+                        uiStyle = uiStyle,
+                        onUiStyleChange = onUiStyleChange,
+                        dynamicColor = dynamicColor,
+                        onDynamicColorChange = onDynamicColorChange,
                         onScaleChange = ::applyScale,
                         onSliderActiveChange = { sliderActive = it },
                         onAutoConnect = ::setAutoConnect,
@@ -926,7 +934,7 @@ private fun HomePage(
                     enabled = false,
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("正在启动…", color = Color.White)
+                    Text("正在启动…", color = HfxColors.current.onActionPrimary)
                 }
                 serviceBusy == 2 -> Button(
                     onClick = {},
@@ -934,21 +942,21 @@ private fun HomePage(
                     enabled = false,
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("正在停止…", color = Color.White)
+                    Text("正在停止…", color = HfxColors.current.onActionPrimary)
                 }
                 state.state != ServerService.STATE_STOPPED -> Button(
                     onClick = onStop,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("停止服务", color = Color.White)
+                    Text("停止服务", color = HfxColors.current.onActionPrimary)
                 }
                 else -> Button(
                     onClick = onStart,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("启动服务并等待连接", color = Color.White)
+                    Text("启动服务并等待连接", color = HfxColors.current.onActionPrimary)
                 }
             }
         }
@@ -960,7 +968,7 @@ private fun HomePage(
                 Text(
                     "接收文件夹：" + state.homeDir,
                     fontSize = 12.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = HfxColors.current.onSurfaceVariantSummary,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
@@ -1035,7 +1043,7 @@ private fun ConnectionsPage(
                         title,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = HfxColors.current.onSurfaceVariantSummary,
                         modifier = Modifier.padding(start = 6.dp, top = 6.dp),
                     )
                 }
@@ -1075,7 +1083,7 @@ private fun ConnectionsPage(
 /** 「连接」页顶部：现在连着哪几台电脑、各自用了几条通道、正在接收什么 */
 @Composable
 private fun ConnectedComputersCard(state: UiState) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val connected = state.connected
     Card {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
@@ -1204,6 +1212,10 @@ private fun SettingsPage(
     uiScale: Float,
     themeMode: Int,
     onThemeModeChange: (Int) -> Unit,
+    uiStyle: Int,
+    onUiStyleChange: (Int) -> Unit,
+    dynamicColor: Boolean,
+    onDynamicColorChange: (Boolean) -> Unit,
     onScaleChange: (Float) -> Unit,
     onSliderActiveChange: (Boolean) -> Unit,
     onAutoConnect: (Boolean) -> Unit,
@@ -1223,13 +1235,39 @@ private fun SettingsPage(
     ) {
         item {
             Card {
+                // 两个独立维度：风格（长什么样）+ 明暗（跟随系统/浅/深）。
+                // 文案和下标的唯一来源是 HfxTheme / HfxStyle，别在别处再复制一份。
+                OverlayDropdownPreference(
+                    title = "界面风格",
+                    summary = "MIUIX / Material 3",
+                    items = HfxStyle.entries.map { it.label },
+                    selectedIndex = uiStyle.coerceIn(0, HfxStyle.entries.size - 1),
+                    onSelectedIndexChange = onUiStyleChange,
+                )
                 OverlayDropdownPreference(
                     title = "主题",
-                    summary = "选择应用的主题模式",
-                    items = themeModeLabels,
-                    selectedIndex = themeMode.coerceIn(0, themeModeLabels.size - 1),
+                    summary = "跟随系统 / 浅色 / 深色",
+                    items = HfxTheme.modeLabels,
+                    selectedIndex = themeMode.coerceIn(0, HfxTheme.modeLabels.size - 1),
                     onSelectedIndexChange = onThemeModeChange,
                 )
+                // 动态取色（Material You）：只在 Material 3 风格下出现。
+                // MIUIX 分支必须逐像素保持现状 —— 多一行都不行，所以整块是 if 掉的。
+                if (uiStyle == 1) {
+                    val canDynamic = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                    SwitchPreference(
+                        checked = dynamicColor,
+                        onCheckedChange = onDynamicColorChange,
+                        title = "动态取色",
+                        // 不支持就别装支持：没这个系统能力就写清楚，不伪造一套取色
+                        summary = if (canDynamic) {
+                            "取系统壁纸的主色（回到本应用时更新，换壁纸后不会立刻变）"
+                        } else {
+                            "Android 12（API 31）起支持，本机系统版本不支持"
+                        },
+                        enabled = canDynamic,
+                    )
+                }
                 SwitchPreference(
                     checked = state.autoConnect,
                     onCheckedChange = onAutoConnect,
@@ -1374,17 +1412,17 @@ private fun SettingsPage(
                     verticalAlignment = Alignment.Top,
                 ) {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).background(MiuixTheme.colorScheme.primary.copy(alpha = 0.15f)),
+                        modifier = Modifier.size(44.dp).clip(CircleShape).background(HfxColors.current.primary.copy(alpha = 0.15f)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.PhonelinkRing, contentDescription = null, tint = MiuixTheme.colorScheme.primary, modifier = Modifier.size(26.dp))
+                        Icon(Icons.Rounded.PhonelinkRing, contentDescription = null, tint = HfxColors.current.primary, modifier = Modifier.size(26.dp))
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("多轨快传", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text("版本 " + versionName(activity), fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 2.dp))
-                        Text("原项目作者：weixiansen574", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 10.dp))
-                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
+                        Text("版本 " + versionName(activity), fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 2.dp))
+                        Text("原项目作者：weixiansen574", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 10.dp))
+                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
                     }
                 }
             }

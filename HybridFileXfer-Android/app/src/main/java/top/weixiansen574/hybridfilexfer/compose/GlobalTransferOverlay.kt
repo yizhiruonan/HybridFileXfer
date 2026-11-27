@@ -6,6 +6,7 @@ import android.provider.Settings
 import android.view.ContextThemeWrapper
 import android.view.WindowManager
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
@@ -18,9 +19,9 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
-import top.weixiansen574.hybridfilexfer.Config
 import top.weixiansen574.hybridfilexfer.ServerService
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.HfxDesignTheme
+import top.weixiansen574.hybridfilexfer.compose.design.HfxStyle
 import top.yukonga.miuix.kmp.theme.ThemeController
 
 /**
@@ -34,6 +35,14 @@ import top.yukonga.miuix.kmp.theme.ThemeController
  */
 object GlobalTransferOverlay {
     private val state = mutableStateOf(UiState())
+
+    /** 悬浮窗当前用的明暗档：refresh() 每次从 Config 读一遍，换了主题下一拍就重组 */
+    private val themeMode = mutableStateOf(0)
+
+    /** 悬浮窗当前用的界面风格（MIUIX / Material 3），同上 */
+    private val uiStyle = mutableStateOf(0)
+    /** 动态取色开关（只有 M3 风格下才生效），同样每次刷新时重读 */
+    private val dynamicColor = mutableStateOf(false)
     private val sending = mutableStateOf(false)
     private var view: ComposeView? = null
     private var windowManager: WindowManager? = null
@@ -61,6 +70,13 @@ object GlobalTransferOverlay {
     }
 
     fun refresh(context: Context) {
+        // 悬浮窗是常驻的：主题在别处（设置页）被换掉时，这里要**当场跟着变**，
+        // 而不是重建窗口才变（片子里那个"传输中进度窗跟着一起变色"的镜头就靠这一句）。
+        // 读一个 int 比每 50ms 重建 ComposeView 便宜得多。
+        val cfg = top.weixiansen574.hybridfilexfer.Config.getInstance(context)
+        themeMode.value = cfg.themeMode
+        uiStyle.value = cfg.uiStyle
+        dynamicColor.value = cfg.dynamicColor
         // 应用在前台时进度由应用内的弹窗显示，悬浮窗没什么可画的：
         // 先判掉，别每 50ms 去读一遍全量进度状态（这条路以前是 250ms 一次，现在跟着主页的 50ms 走）
         if (ServerService.appVisible) {
@@ -140,11 +156,18 @@ object GlobalTransferOverlay {
             setViewTreeLifecycleOwner(lifecycleOwner)
             setViewTreeViewModelStoreOwner(lifecycleOwner)
             setViewTreeSavedStateRegistryOwner(lifecycleOwner)
-            val controller = ThemeController(
-                colorSchemeMode = colorSchemeModeOf(Config.getInstance(themed).themeMode),
-            )
             setContent {
-                MiuixTheme(controller = controller) {
+                // 控制器建在组合里、按 themeMode 做 key：主题一变就换一份新的，
+                // 正在显示的这张卡片跟着重绘（不用 rebuild 悬浮窗）。
+                val mode = themeMode.value
+                val controller = remember(mode) { ThemeController(colorSchemeMode = HfxTheme.colorSchemeModeOf(mode)) }
+                HfxDesignTheme(
+                    style = if (uiStyle.value == 1) HfxStyle.Material3 else HfxStyle.Miuix,
+                    dark = HfxTheme.isDark(themed, mode),
+                    controller = controller,
+                    // 悬浮窗和主界面用同一套取色，否则开了动态取色后浮窗颜色对不上
+                    dynamicColor = dynamicColor.value && uiStyle.value == 1,
+                ) {
                     ReceiveProgressPanel(
                         state = state.value,
                         onDismiss = { hide() },

@@ -41,10 +41,20 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import top.weixiansen574.hybridfilexfer.ServerService
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 /** 当前应用实际拿到的最高权限：root > shizuku > normal */
 internal fun privilegeTag(state: UiState): String = when {
@@ -68,7 +78,7 @@ internal fun modeLabel(mode: Int): String = when (mode) {
 internal fun SurfaceCard(
     modifier: Modifier = Modifier,
     corner: Dp = 16.dp,
-    color: Color = MiuixTheme.colorScheme.surfaceContainer,
+    color: Color = HfxColors.current.surfaceContainer,
     onClick: (() -> Unit)? = null,
     interactionSource: MutableInteractionSource? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -108,7 +118,7 @@ internal fun SurfaceCard(
 
 @Composable
 internal fun StatusCard(state: UiState, plannedChannels: Int, onClick: () -> Unit) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val connected = state.connected
     // 手机上有些网卡电脑根本连不到（Wi-Fi Direct 的 wlan2、热点网段、蓝牙共享网络），
     // 通道数会永远停在 8/14 让人以为卡住了。连接建立 15 秒还没补齐，就当剩下的不通。
@@ -203,7 +213,7 @@ internal fun StatusCard(state: UiState, plannedChannels: Int, onClick: () -> Uni
 
 @Composable
 internal fun SmallTile(modifier: Modifier = Modifier, label: String, value: String, onClick: (() -> Unit)? = null) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     SurfaceCard(modifier = modifier, corner = 16.dp, color = colorScheme.surfaceContainer, onClick = onClick) {
         Column(Modifier.padding(16.dp)) {
             Text(label, fontSize = 12.sp, color = colorScheme.onSurfaceVariantSummary)
@@ -218,7 +228,7 @@ internal fun ActionText(text: String) {
     Text(
         text = text,
         fontSize = 14.sp,
-        color = MiuixTheme.colorScheme.onSurfaceVariantActions,
+        color = HfxColors.current.onSurfaceVariantActions,
         maxLines = 1,
         overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
     )
@@ -227,7 +237,7 @@ internal fun ActionText(text: String) {
 @Composable
 internal fun InfoRow(label: String, value: String) {
     Column(Modifier.padding(vertical = 6.dp)) {
-        Text(label, fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary)
+        Text(label, fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary)
         Text(
             value,
             fontSize = 15.sp,
@@ -237,3 +247,4 @@ internal fun InfoRow(label: String, value: String) {
         )
     }
 }
+
