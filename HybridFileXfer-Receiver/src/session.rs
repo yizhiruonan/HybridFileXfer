@@ -835,6 +835,10 @@ impl Session {
         // 不存的话「停止」要等传完才生效（手机上会因此凑出两台电脑）。
         self.stop = Some(Arc::clone(stop));
         let mut last_activity = Instant::now();
+        // 空闲时每 30 秒留一行「本端还活着、收发到第几条」：真机上出现过
+        // 「电脑日志停在 `控制帧: 20`、进程还活着、平板也静默」，那时分不出电脑是在
+        // 正常轮询、还是卡在某个写/读里 —— 有这个心跳，最后一条日志就能回答它。
+        let mut idle_note: Option<Instant> = None;
         // 用较短的读超时轮询 stop 标志；手机端每隔几秒会发心跳
         let _ = self
             .reader
@@ -888,17 +892,36 @@ impl Session {
             let id = match self.pending_opcode.take() {
                 Some(id) => {
                     last_activity = Instant::now();
+                    idle_note = None;
                     id
                 }
                 None => match proto::read_i16(&mut self.reader) {
                     Ok(id) => {
                         last_activity = Instant::now();
+                        idle_note = None;
                         id
                     }
                     Err(e) if is_timeout(&e) => {
                         // 手机每 3 秒一次心跳：连着 12 秒一个字都没收到就是断了
                         if last_activity.elapsed() > HEARTBEAT_TIMEOUT {
                             return SessionEnd::Disconnected(describe_read_error(&e));
+                        }
+                        // 空闲心跳：只有「安静超过 5 秒」才记，之后每 30 秒一行。
+                        // 它证明的是「主循环还在转」——和「卡在某个写里」正好相反，
+                        // 而这两种情况在日志上原本一模一样（都只剩最后一条帧）。
+                        let quiet = last_activity.elapsed();
+                        let due = match idle_note {
+                            None => quiet >= Duration::from_secs(5),
+                            Some(at) => at.elapsed() >= Duration::from_secs(30),
+                        };
+                        if due {
+                            idle_note = Some(Instant::now());
+                            log::info(&format!(
+                                "控制通道空闲：{} 秒没有新帧（已收 {} 条记录，已回 {} 条），本端仍在轮询",
+                                quiet.as_secs(),
+                                self.reader.records_read(),
+                                self.writer.records_sent()
+                            ));
                         }
                         continue;
                     }
@@ -916,6 +939,10 @@ impl Session {
                 .set_read_timeout(Some(Duration::from_secs(120)));
             let result = match id {
                 controller::SHUTDOWN => return SessionEnd::Shutdown,
+                // 20 = PING：手机的心跳（它靠「写不出去」发现断线，不需要回帧）。
+                // 这里刻意什么都不做 —— 每 3 秒回一帧只会让两端的帧流更难对账。
+                // 真机排查提示：日志里 `控制帧: 20` 之后若两边都静默，说明心跳已经发出、
+                // 而对面在等一个协议里从来不存在的"回声"。
                 controller::PING => Ok(()),
                 controller::CHECK_PENDING => self.handle_check_pending(),
                 controller::PAUSE_STATE => self.handle_pause_state(),
@@ -1420,7 +1447,17 @@ impl Session {
         // 302：回报带 opcode。手机端传输期间只有一个读循环（发送线程），
         // 裸 bool 会被它当成别的帧读串。
         proto::write_i16(&mut self.writer, controller::PAUSE_REPLY)?;
-        proto::write_bool(&mut self.writer, crate::control::paused())
+        proto::write_bool(&mut self.writer, crate::control::paused())?;
+        // 「回没回」的唯一凭据。手机每 ~250ms 一帧 PAUSE_STATE，电脑必须每帧都回；
+        // 真机上出现过「前 11 次都回了、第 12 次之后平板再也不动」，而电脑这边只剩
+        // 一行 `控制帧: 22`（收到）—— 有这行才能立刻分开「没写」和「写了但对面没收到」。
+        log::debug(&format!(
+            "已回 PAUSE_REPLY（opcode={}，电脑暂停={}，这条通道已写 {} 条记录）",
+            controller::PAUSE_REPLY,
+            crate::control::paused(),
+            self.writer.records_sent()
+        ));
+        Ok(())
     }
 
     /// 303：写一帧结论 `[i16 RESULT][bool ok][i32 n][(i64 size, 32B sha256)*n][utf 错误信息?]`.
@@ -5557,6 +5594,7 @@ mod secure_session_e2e {
 
     #[test]
     fn pairing_on_makes_the_whole_session_encrypted() {
+
         let _serial = rate_serial();
         crate::ratelimit::set_configured_mb(0);
 
@@ -5699,7 +5737,22 @@ mod secure_session_e2e {
             cw.flush().unwrap();
             let _fs = proto::read_i32(&mut cr).unwrap();
             let seen_home = proto::read_utf(&mut cr).unwrap();
-            (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared)
+
+            // 加密控制通道上的**暂停同步往返**：手机发 PAUSE_STATE，电脑必须回 PAUSE_REPLY。
+            //
+            // 真机上「前 11 次都回了、第 12 次之后两边全静默」正是这条不变式被破坏的样子
+            // （平板 `exchangePause` 是同步读回帧的，少一帧它就永远等下去）。
+            // 所以这里把它钉死：读了载荷就必须回帧，一条分支都不许漏。
+            proto::write_i16(&mut cw, crate::proto::controller::PAUSE_STATE).unwrap();
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+            assert_eq!(
+                proto::read_i16(&mut cr).expect("电脑必须回 PAUSE_REPLY：少一帧平板就永远等下去"),
+                crate::proto::controller::PAUSE_REPLY,
+                "PAUSE_STATE 的回帧 opcode 必须是 PAUSE_REPLY"
+            );
+            let pc_paused = proto::read_bool(&mut cr).expect("PAUSE_REPLY 后面跟着电脑的暂停状态");
+            (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared, pc_paused)
         });
 
         // ---- 电脑侧：走生产路径（`enabled()` + `pairing_dir()`）----
@@ -5727,12 +5780,19 @@ mod secure_session_e2e {
             "单测开关改到了全局量 —— 并行用例会被污染"
         );
 
-        let (raw, bind, keys, seen_home, pc_limit, shared) = phone.join().unwrap();
-        assert!(
-            session.is_ok(),
-            "加密会话没跑通（配对开着时 connect 必须成功）：{:?}",
-            session.err()
-        );
+        // 手机发了一帧 PAUSE_STATE，电脑必须当场回 PAUSE_REPLY（走的就是生产路径）。
+        let mut session = session.expect("加密会话没跑通（配对开着时 connect 必须成功）");
+        session
+            .handle_pause_state()
+            .expect("PAUSE_STATE 必须得到应答（读了载荷却不回帧，平板就永远等下去）");
+        // 这一帧把本机暂停态也改了（手机说它暂停了），跑完复位，别污染并行用例。
+        crate::control::set_phone_paused(false);
+        crate::control::pause(false);
+
+        let (raw, bind, keys, seen_home, pc_limit, shared, pc_paused) = phone.join().unwrap();
+        // 回帧里那个 bool 是「电脑自己的暂停态」，它的值取决于全局暂停标志（别的用例也会动），
+        // 这里只要求那一帧**确实到了**（手机侧已经把 opcode 验过），值随它去。
+        let _ = pc_paused;
 
         // ① 手机解出来的明文就是电脑写的东西（说明整条流是同一条记录流，没漏帧）
         assert_eq!(seen_home, home, "接收目录这一帧解出来不对");

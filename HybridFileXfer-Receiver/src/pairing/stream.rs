@@ -105,6 +105,14 @@ impl CtlReader {
         }
     }
 
+    /// 这条通道已经解出多少条记录（明文模式恒为 0：压根没有记录层）。
+    pub fn records_read(&self) -> u64 {
+        match &self.inner {
+            ReaderInner::Plain(_) => 0,
+            ReaderInner::Secure(inner) => inner.records.records_read(),
+        }
+    }
+
     /// 不消费地看一眼「现在能读到几个字节」。
     ///
     /// 明文模式下就是 TcpStream::peek；加密模式下先把一条记录解出来放进缓冲。
@@ -223,6 +231,20 @@ impl CtlWriter {
         }
     }
 
+    /// 这条通道已经写出多少条记录（明文模式恒为 0：压根没有记录层）。
+    ///
+    /// 用途只有一个：日志里「回了第几帧」能和这条通道的记录序号对上，
+    /// 和平板侧「记录层写 序号=N」是同一把尺子。
+    pub fn records_sent(&self) -> u64 {
+        match &self.inner {
+            WriterInner::Plain(_) => 0,
+            WriterInner::Secure { records, .. } => match records.lock() {
+                Ok(guard) => guard.records_sent(),
+                Err(_) => 0,
+            },
+        }
+    }
+
     /// 另一条指向同一连接的写句柄（重建通道时要把写端交出去）。
     pub fn try_clone(&self) -> io::Result<CtlWriter> {
         Ok(match &self.inner {
@@ -244,10 +266,21 @@ impl Write for CtlWriter {
         match &mut self.inner {
             WriterInner::Plain(sock) => sock.write(src),
             WriterInner::Secure { records, .. } => {
-                let mut guard = records.lock().map_err(|_| {
-                    io::Error::new(io::ErrorKind::Other, "record writer poisoned")
-                })?;
-                guard.write(src)
+                let (result, index) = {
+                    let mut guard = records.lock().map_err(|_| {
+                        io::Error::new(io::ErrorKind::Other, "record writer poisoned")
+                    })?;
+                    let result = guard.write(src);
+                    (result, guard.records_sent())
+                };
+                // 写侧留痕：真机上"前 11 次都回了、第 12 次之后平板不动"当时分不出是
+                // "电脑没写"还是"写了但对面没收到"—— 两侧日志各说各话。加密之后一个
+                // `proto::write_*` 调用就是**一条记录**，所以这里的 len 就是那一段明文的
+                // 字节数，`第 K 条记录` 可以和平板侧的记录序号直接对账。
+                if let Ok(n) = &result {
+                    crate::log::debug(&format!("控制通道写：{} 字节 → 第 {} 条记录", n, index));
+                }
+                result
             }
         }
     }
