@@ -37,6 +37,11 @@ import top.weixiansen574.hybridfilexfer.core.WriteFileCall;
 import top.weixiansen574.hybridfilexfer.core.bean.Directory;
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile;
 import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairChannel;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairChannelRegistry;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairException;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairHeader;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairHandshake;
 import top.weixiansen574.hybridfilexfer.droidcore.callback.StartServerCallback;
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
 import top.weixiansen574.nio.DataByteChannel;
@@ -114,6 +119,14 @@ public class HFXServer extends HFXService {
      * 上一轮的残留直接关掉（那是电脑刚为重连发起的传输通道）。
      */
     private volatile ServerListener listener;
+    /**
+     * 本次会话的通道准入表；**null = 配对关着（老路径，逐字节不变）**。
+     *
+     * <p>它是"这次会话要不要加密"的唯一开关：取传输通道、包装、重建、收尾全都只看它。
+     * 之所以让它是 null 而不是一个"什么都不做"的对象：加密路径和非加密路径的字节必须
+     * 完全一样地各走各的，一个假对象迟早会让人以为"已经包过了"。
+     */
+    private volatile PairChannelRegistry recordRegistry;
 
     private final int id = NEXT_ID.getAndIncrement();
     private volatile String displayName = "";
@@ -260,9 +273,22 @@ public class HFXServer extends HFXService {
      *
      * @return true 表示会话已建立（本实例已注册）
      */
+    /** 老入口（经典界面的 StartServerTask 用）：不带配对，行为与 3.7.1 完全一致。 */
     public boolean startServer(ServerListener listener, ServerListener.PendingControl control,
                                List<ServerNetInterface> interfaceList, int localBufferCount,
                                int remoteBufferCount, StartServerCallback callback) throws IOException {
+        return startServer(listener, control, interfaceList, localBufferCount, remoteBufferCount,
+                callback, null);
+    }
+
+    /**
+     * @param pairing 非空 = 本次会话要配对并加密（开关开着且版本够）；
+     *                **null = 一次字节都不变**（老路径），这个参数就是唯一的判定点
+     */
+    public boolean startServer(ServerListener listener, ServerListener.PendingControl control,
+                               List<ServerNetInterface> interfaceList, int localBufferCount,
+                               int remoteBufferCount, StartServerCallback callback, PairSession pairing)
+            throws IOException {
         DataByteChannel ctChannel = new DataByteChannel(control.socket);
         // 控制通道上的读必须有个上限：帧一旦对不上（残留的 PAUSE_REPLY 被当成目录列表长度之类），
         // 以前会永久卡在 readUTF 里，而且握着 controlLock，会话线程连心跳都发不出去 ——
@@ -295,8 +321,28 @@ public class HFXServer extends HFXService {
                 return false;
             }
             ctChannel.writeBoolean(true);//版本正确匹配
+            // ---- 安全配对（PAIR）：位置必须在这里 ----
+            //
+            // 和电脑端 session.rs 的 279-303 行严格对齐：**版本判定之后、限速帧之前**。
+            // 选这个位置的理由也和对端一样：此时手机还没报网卡、电脑还没连任何传输通道，
+            // 失败只让这一次连接失败，不会留下半截会话；而限速帧、网卡清单、通道确认
+            // 全是"配对之后"的流量，少包一帧就是"加密一半"（半加密状态从日志上看不出来）。
+            //
+            // pairing == null 时这里**一行都不执行**：开关关着，连 PairHandshake 都不认识，
+            // 线上字节与 3.7.1 逐字节相同（有 PairRecordGateTest 的对端 309 那组用例守着）。
+            if (pairing != null) {
+                PairHandshake.Result pairResult = pairing.handshake(ctChannel);
+                recordRegistry = pairing.newRegistry(pairResult);
+                // 从这一行起，控制通道的每个字节都要走记录层。
+                // 读方向：手机读电脑写 → c2s 密钥、dir 0；写方向：s2c、dir 1，conn_seq 恒为 0
+                // （控制通道没有 HFXT 报头，也就没有 conn_seq，两端都写死 0）。
+                PairChannel ctrlChannel = recordRegistry.openControl(pairResult.c2s, pairResult.s2c);
+                ctChannel = new DataByteChannel(ctrlChannel.wrap(control.socket));
+                // 换了一条通道就得重设读上限：包装层是新对象，老的 30 秒不会跟过来
+                ctChannel.setReadTimeout(30000);
+                top.weixiansen574.hybridfilexfer.core.HFXLog.d("控制通道已加密（AES-256-GCM，cid=0xFF）");
+            }
             // 版本判定之后的那一半握手搬到 finishHandshake：逻辑一字未改，只是位置变了。
-            // 这样配对（PAIR）才有地方插进去，而不用两条线程抢同一条控制通道。
             Tail tail = finishHandshake(ctChannel, listener, interfaceList,
                     localBufferCount, remoteBufferCount, callback);
             connections = tail.connections;
@@ -392,6 +438,12 @@ public class HFXServer extends HFXService {
             connections = new CopyOnWriteArrayList<>();
             // 握手期间也要开号：先到、但还不该取的那几条连接要能存住（原来只有"重建"才开号）
             listener.wantTransfers(interfaceList.size());
+            if (recordRegistry != null) {
+                // 加密会话还要额外挂一个号：HFXT 报头的 33 字节要**读齐**才交给下面。
+                // 必须在"电脑开始连传输通道"之前挂上（电脑是在下面每轮回 bool 之后才连的），
+                // 否则早到的那条会被当成坏连接关掉，用户看到的是"第一条通道总是等超时"。
+                listener.wantBoundTransfers(interfaceList.size());
+            }
             long transferBudgetEnd = System.currentTimeMillis() + TRANSFER_WAIT_TOTAL_MS;
             for (int i = 0; i < interfaceList.size(); i++) {
                 //对方连接通道是否成功
@@ -414,8 +466,24 @@ public class HFXServer extends HFXService {
                     long left = Math.min(TRANSFER_WAIT_MS,
                             Math.max(budgetLeft / remainingChannels, TRANSFER_MIN_GRACE_MS));
                     // 按网段认人：电脑并行连的，先到的未必就是这一条（否则界面上的名字和速率对不上）
-                    SocketChannel socket = left <= 0 ? null
-                            : listener.takeTransferFor(interfaceList.get(i).address, left);
+                    // 取通道有两种取法，**看 recordRegistry**：
+                    //   有记录层 → takeSecureTransferFor：等的是"读齐 33 字节报头"的连接；
+                    //   没有 → 老的 takeTransferFor（一个字节的语义都没变）。
+                    // 两条路都不许"取不到就退回明文"：取不到就是这条通道失败。
+                    SocketChannel socket = null;
+                    byte[] pairHeader = null;
+                    if (left > 0) {
+                        if (recordRegistry != null) {
+                            ServerListener.SecureTransfer transfer =
+                                    listener.takeSecureTransferFor(interfaceList.get(i).address, left);
+                            if (transfer != null) {
+                                socket = transfer.socket;
+                                pairHeader = transfer.header;
+                            }
+                        } else {
+                            socket = listener.takeTransferFor(interfaceList.get(i).address, left);
+                        }
+                    }
                     if (socket != null) {
                         java.net.SocketAddress remote = null;
                         try {
@@ -439,7 +507,15 @@ public class HFXServer extends HFXService {
                         callback.onAcceptFailed(name);
                         continue;
                     }
-                    connections.add(new TransferConnection(name, new DataByteChannel(socket)));
+                    DataByteChannel transferChannel = acceptTransferChannel(socket, pairHeader, name);
+                    if (transferChannel == null) {
+                        // 配对开着、报头/准入不过：这条通道回绝（不是整次握手失败）。
+                        // **绝不能**在这里退回明文 —— 那就是把"拒绝"变成了"降级"。
+                        ctChannel.writeBoolean(false);
+                        callback.onAcceptFailed(name);
+                        continue;
+                    }
+                    connections.add(new TransferConnection(name, transferChannel));
                     ctChannel.writeBoolean(true);
                     callback.onAccepted(name);
                 } else {
@@ -449,6 +525,9 @@ public class HFXServer extends HFXService {
             }
             // 手头的通道收完了，剩下没主的连接（电脑多连了、或网段对不上）全部关掉
             listener.endWantTransfers();
+            if (recordRegistry != null) {
+                listener.endWantBoundTransfers();
+            }
             if (connections.isEmpty()) {
                 //一条都没连上，本次握手放弃；监听还在，电脑会重连
                 return new Tail(false, connections);
@@ -909,14 +988,76 @@ public class HFXServer extends HFXService {
         return count;
     }
 
-    /** 重建时收下一条新的传输通道 */
-    public synchronized void addRebuiltConnection(String name, SocketChannel socket) throws IOException {
+    /**
+     * 把一条刚取到的传输通道变成可直接用的通道：配对关着时原样包一层，
+     * 配对开着时必须过报头 + 准入表并包上记录层。
+     *
+     * @return null = 这条通道不能用（调用方必须回绝并关掉 socket）
+     */
+    private DataByteChannel acceptTransferChannel(SocketChannel socket, byte[] header, String name)
+            throws IOException {
+        PairChannelRegistry registry = recordRegistry;
+        if (registry == null) {
+            return new DataByteChannel(socket);
+        }
+        if (header == null) {
+            // 有记录层却没有报头：这条连接不可能是本次会话的（电脑端每条加密通道都会先报头）。
+            // 关掉而不是"将就用明文" —— 那等于给了一个强制降级的入口。
+            closeSocketQuietly(socket);
+            top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手：" + name
+                    + " 这条通道在加密会话里没有报头 → 回绝");
+            return null;
+        }
+        try {
+            PairHeader parsed = PairHeader.parse(header);
+            PairChannel channel = registry.open(parsed, name.getBytes(StandardCharsets.UTF_8));
+            return new DataByteChannel(channel.wrap(socket));
+        } catch (PairException e) {
+            // kcommit 对不上 / 盐重复 / conn_seq 不递增 / cid 已在用：报头自称的身份不可信。
+            // 报头只是"这条连接自称是谁"，准入表说了算。
+            closeSocketQuietly(socket);
+            top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手：" + name
+                    + " 的配对报头被拒：" + e.getMessage());
+            return null;
+        }
+    }
+
+    private static void closeSocketQuietly(SocketChannel socket) {
+        try {
+            socket.close();
+        } catch (IOException ignored) {
+        }
+    }
+
+    /** 本次会话是否走记录层（配对关着时为 false）。 */
+    public boolean isRecordLayerActive() {
+        return recordRegistry != null;
+    }
+
+    /**
+     * 重建时收下一条新的传输通道。
+     *
+     * @param header 配对开着时必须是那条通道的 33 字节 HFXT 报头；配对关着时传 null
+     * @return false = 这条通道不能用（调用方按"没收到"处理，回 ACK false）
+     *
+     * <p>为什么重建也要走同一套包装：304 取消之后电脑端连过来的是**新的**加密通道
+     * （每条都要 HFXT 报头、每条都从自己的 cid/conn_seq 派生密钥）。以前这里直接
+     * {@code new DataByteChannel(socket)}，在加密会话里等于把一条记录层连接当明文用 ——
+     * 症状是"取消一次之后再传，手机上什么都收到/电脑报解密失败"，而且不取消就永远不出现。
+     */
+    public synchronized boolean addRebuiltConnection(String name, SocketChannel socket, byte[] header)
+            throws IOException {
+        DataByteChannel channel = acceptTransferChannel(socket, header, name);
+        if (channel == null) {
+            return false;
+        }
         List<TransferConnection> list = connections;
         if (list == null) {
             list = new CopyOnWriteArrayList<>();
             connections = list;
         }
-        list.add(new TransferConnection(name, new DataByteChannel(socket)));
+        list.add(new TransferConnection(name, channel));
+        return true;
     }
 
     /** 回一帧 REBUILD_ACK：这条通道收不收（收不下来时电脑会跳过它） */

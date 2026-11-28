@@ -290,6 +290,14 @@ public class ServerListener implements AutoCloseable {
         return takeFor(wanted, timeoutMs, true);
     }
 
+    /**
+     * 取任意一条已经报过报头的传输通道（304 重建用：此时不知道它属于哪张网卡，
+     * 电脑端是先连通道、再发 REBUILD_REQ 告诉我们是哪一条）。
+     */
+    public SecureTransfer takeSecureTransfer(long timeoutMs) throws IOException {
+        return takeFor(null, timeoutMs, true);
+    }
+
     private SecureTransfer takeFor(java.net.InetAddress wanted, long timeoutMs, boolean boundWanted)
             throws IOException {
         long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);

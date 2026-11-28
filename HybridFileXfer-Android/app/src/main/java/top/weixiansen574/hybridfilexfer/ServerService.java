@@ -46,6 +46,7 @@ import top.weixiansen574.hybridfilexfer.core.ControllerIdentifiers;
 import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface;
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo;
 import top.weixiansen574.hybridfilexfer.droidcore.HFXServer;
+import top.weixiansen574.hybridfilexfer.droidcore.PairSession;
 import top.weixiansen574.hybridfilexfer.droidcore.ServerListener;
 import top.weixiansen574.hybridfilexfer.droidcore.callback.StartServerCallback;
 
@@ -1311,6 +1312,19 @@ public class ServerService extends Service implements ServiceConnection {
                     continue;
                 }
                 top.weixiansen574.hybridfilexfer.core.HFXLog.d("收到控制通道，开始握手");
+                // 配对上下文：开关关着 → null（这条连接一个字节都不变）。
+                // 开关开着但身份/信任表读不出来 → **拒绝这次连接**。
+                // 这里如果把异常吞掉当成 null，就等于"文件读不出来就退回明文"——
+                // 那是攻击者最省事的一条降级路径。
+                PairSession pairing;
+                try {
+                    pairing = PairSession.load(this);
+                } catch (IOException e) {
+                    Log.w(TAG, "pairing enabled but state unavailable", e);
+                    debugFile("refuse connection: pairing state unavailable: " + e);
+                    closeQuietly(control.socket);
+                    continue;
+                }
                 int limit = maxConnections();
                 if (HFXServer.count() >= limit) {
                     // 先清掉已经死掉但还没被心跳回收的连接（电脑重启后常见）
@@ -1326,7 +1340,7 @@ public class ServerService extends Service implements ServiceConnection {
                 boolean connected;
                 try {
                     connected = server.startServer(listener, control, interfaces, localBufferCount,
-                            remoteBufferCount, newSessionCallback(server));
+                            remoteBufferCount, newSessionCallback(server), pairing);
                 } catch (Throwable e) {
                     Log.w(TAG, "handshake failed", e);
                     debugFile("handshake failed: " + e);
@@ -1531,6 +1545,11 @@ public class ServerService extends Service implements ServiceConnection {
         int wantEarly = server.getTransferCount();
         if (wantEarly > 0) {
             listener.wantTransfers(wantEarly);
+            if (server.isRecordLayerActive()) {
+                // 加密会话：重建的通道同样先报 33 字节 HFXT，所以也要挂"读齐报头"的号。
+                // 和上面 wantTransfers 同一时刻、同一处，早于电脑发 REBUILD_REQ。
+                listener.wantBoundTransfers(wantEarly);
+            }
         }
         // 1) 等传输线程交出控制通道的读权
         long waitStart = System.currentTimeMillis();
@@ -1549,12 +1568,18 @@ public class ServerService extends Service implements ServiceConnection {
             // 宁可断线重连，也不要把帧流搞错位。
             debugFile("rebuild: transfer thread still owns the control channel");
             listener.endWantTransfers();
+            if (server.isRecordLayerActive()) {
+                listener.endWantBoundTransfers();
+            }
             return false;
         }
         int want = server.beginRebuild();
         if (want <= 0) {
             debugFile("rebuild: no channel to restore (" + server.getDisplayName() + ")");
             listener.endWantTransfers();
+            if (server.isRecordLayerActive()) {
+                listener.endWantBoundTransfers();
+            }
             return false;
         }
         debugFile("rebuild: waiting for " + want + " channel(s) from " + server.getDisplayName());
@@ -1627,11 +1652,29 @@ public class ServerService extends Service implements ServiceConnection {
                 // 上一轮残留关掉），整条队列就要白等 12 秒才继续 —— 用户看到的就是
                 // 「点了取消，二十秒后才开始下一单」。电脑端现在也会重连一次，
                 // 800ms 加上它自己的一次 connect 足够把这条捡回来。
-                SocketChannel socket = listener.takeTransferChannel(REBUILD_TAKE_MS);
+                // 取通道：加密会话取的是"读齐 33 字节报头"的那条（takeSecureTransferFor），
+                // 否则报头会被当成记录层的前 33 字节解 —— 表现是"取消一次之后再传就全烂"。
+                SocketChannel socket;
+                byte[] pairHeader = null;
+                if (server.isRecordLayerActive()) {
+                    ServerListener.SecureTransfer transfer = null;
+                    try {
+                        transfer = listener.takeSecureTransfer(REBUILD_TAKE_MS);
+                    } catch (IOException e) {
+                        // 取通道本身失败（监听被关等）：按"这一条没到"处理，不要打断整轮重建
+                        debugFile("rebuild: take secure channel failed: " + e);
+                    }
+                    socket = transfer == null ? null : transfer.socket;
+                    pairHeader = transfer == null ? null : transfer.header;
+                } else {
+                    socket = listener.takeTransferChannel(REBUILD_TAKE_MS);
+                }
                 boolean accepted = socket != null;
                 try {
                     if (accepted) {
-                        server.addRebuiltConnection(name, socket);
+                        // 包装 + 准入都在 HFXServer 里：报头不可信就不收（回 ACK false），
+                        // 绝不允许"包装失败就退回明文"
+                        accepted = server.addRebuiltConnection(name, socket, pairHeader);
                     }
                     // 提前回过 ACK 的那批（drain / queryResume 就地回的）这里只补"领通道"，
                     // 绝不再写第二帧：电脑端已经在等下一条通道的答复了，多一帧会让
@@ -1658,6 +1701,9 @@ public class ServerService extends Service implements ServiceConnection {
             }
         } finally {
             listener.endWantTransfers();
+            if (server.isRecordLayerActive()) {
+                listener.endWantBoundTransfers();
+            }
             server.setNeedsRebuild(false);
         }
         if (got > 0) {
