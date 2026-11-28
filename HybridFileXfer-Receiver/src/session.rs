@@ -1494,17 +1494,26 @@ impl Session {
         // 写之前先标记：真机上最后一条日志往往就是下一行那句「已回」，之后再无动静 ——
         // 有了这个标记，看门狗能把「卡在写 PAUSE_REPLY 里」和「写完了卡在读」分开。
         crate::progress::mark("写 PAUSE_REPLY");
+        let wire_before = self.writer.bytes_sent();
         proto::write_i16(&mut self.writer, controller::PAUSE_REPLY)?;
         proto::write_bool(&mut self.writer, crate::control::paused())?;
+        let wire_frame = self.writer.bytes_sent().saturating_sub(wire_before);
         crate::progress::mark("PAUSE_REPLY 已写出，回到主循环");
         // 「回没回」的唯一凭据。手机每 ~250ms 一帧 PAUSE_STATE，电脑必须每帧都回；
         // 真机上出现过「前 11 次都回了、第 12 次之后平板再也不动」，而电脑这边只剩
         // 一行 `控制帧: 22`（收到）—— 有这行才能立刻分开「没写」和「写了但对面没收到」。
+        // 这一行报的数字是**可对账的**：`这一帧线上 N 字节` 和平板「累计读到 N 字节」
+        // 是同一个口径（线上字节，含每条记录 5 字节头 + 16 字节标签）；两边一比就知道
+        // 是「字节没出去」还是「出去了但对端没吃完」。
         log::debug(&format!(
-            "已回 PAUSE_REPLY（opcode={}，电脑暂停={}，这条通道已写 {} 条记录）",
+            "已回 PAUSE_REPLY（opcode={}，电脑暂停={}，这一帧线上 {} 字节 = 载荷 3 + 开销 21×2；\
+             这条通道累计已写 {} 条记录 / 线上 {} 字节；{}）",
             controller::PAUSE_REPLY,
             crate::control::paused(),
-            self.writer.records_sent()
+            wire_frame,
+            self.writer.records_sent(),
+            self.writer.bytes_sent(),
+            self.writer.socket_note()
         ));
         Ok(())
     }

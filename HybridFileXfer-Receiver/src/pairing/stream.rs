@@ -231,6 +231,51 @@ impl CtlWriter {
         }
     }
 
+    /// 这条通道已经写出多少**线上字节**（含每条 21 字节开销；明文模式恒为 0）。
+    ///
+    /// 口径写死在这里，因为「累计 45 字节」和对端的「累计读到 45 字节」必须是同一个东西 ——
+    /// 差一条记录的开销就够两头对不上账了。
+    pub fn bytes_sent(&self) -> u64 {
+        match &self.inner {
+            WriterInner::Plain(_) => 0,
+            WriterInner::Secure { records, .. } => match records.lock() {
+                Ok(guard) => guard.bytes_sent(),
+                Err(_) => 0,
+            },
+        }
+    }
+
+    /// 上面那个数里属于应用层载荷的部分。
+    pub fn payload_sent(&self) -> u64 {
+        match &self.inner {
+            WriterInner::Plain(_) => 0,
+            WriterInner::Secure { records, .. } => match records.lock() {
+                Ok(guard) => guard.payload_sent(),
+                Err(_) => 0,
+            },
+        }
+    }
+
+    /// socket 自己的说法：`take_error()` + 本地/对端地址，写成一行给日志用。
+    ///
+    /// 「日志说写了」和「对端收到了」之间要靠这一行来夹：4 元组对得上、`take_error` 没有
+    /// 错误、累计字节也在涨，那字节就已经在这个 Established 连接的发送缓冲里了。
+    pub fn socket_note(&self) -> String {
+        let sock = match &self.inner {
+            WriterInner::Plain(sock) => sock,
+            WriterInner::Secure { sock, .. } => sock,
+        };
+        let err = match sock.take_error() {
+            Ok(None) => "无错误".to_string(),
+            Ok(Some(e)) => format!("{}", e),
+            Err(e) => format!("取不到（{}）", e),
+        };
+        match (sock.local_addr(), sock.peer_addr()) {
+            (Ok(l), Ok(p)) => format!("写后 sock {}，本端 {} → 对端 {}", err, l, p),
+            _ => format!("写后 sock {}", err),
+        }
+    }
+
     /// 这条通道已经写出多少条记录（明文模式恒为 0：压根没有记录层）。
     ///
     /// 用途只有一个：日志里「回了第几帧」能和这条通道的记录序号对上，
@@ -266,7 +311,7 @@ impl Write for CtlWriter {
         match &mut self.inner {
             WriterInner::Plain(sock) => sock.write(src),
             WriterInner::Secure { sock, records } => {
-                let (result, index, total) = {
+                let (result, index, total, payload) = {
                     let mut guard = records.lock().map_err(|_| {
                         io::Error::new(io::ErrorKind::Other, "record writer poisoned")
                     })?;
@@ -277,7 +322,12 @@ impl Write for CtlWriter {
                     let result = guard
                         .write(src)
                         .and_then(|n| guard.flush().map(|_| n));
-                    (result, guard.records_sent(), guard.bytes_sent())
+                    (
+                        result,
+                        guard.records_sent(),
+                        guard.bytes_sent(),
+                        guard.payload_sent(),
+                    )
                 };
                 // 写侧留痕：真机上"前 11 次都回了、第 12 次之后平板不动"当时分不出是
                 // "电脑没写"还是"写了但对面没收到"—— 两侧日志各说各话。加密之后一个
@@ -299,8 +349,18 @@ impl Write for CtlWriter {
                         _ => String::new(),
                     };
                     crate::log::debug(&format!(
-                        "控制通道写：{} 字节 → 第 {} 条记录（写后 sock {}，累计 {} 字节{}）",
-                        n, index, so_err, total, who
+                        "控制通道写：载荷 {} 字节 → 第 {} 条记录（线上 {} 字节 = 头 5 + 密文 {}（含标签 16）；\
+                         写后 sock {}，累计线上 {} 字节 = 载荷 {} + 开销 {}×{}{}）",
+                        n,
+                        index,
+                        n + RecordWriter::<TcpStream>::OVERHEAD as usize,
+                        n + 16,
+                        so_err,
+                        total,
+                        payload,
+                        RecordWriter::<TcpStream>::OVERHEAD,
+                        index,
+                        who
                     ));
                 }
                 result

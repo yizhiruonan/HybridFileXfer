@@ -150,11 +150,20 @@ pub struct RecordWriter<W: Write> {
     out: Vec<u8>,
     /// 已经交给内核的线上字节数（`out.len()` 的累加）。
     bytes_sent: u64,
+    /// 上面那个数里有多少是**应用层载荷**（线上 = 载荷 + 每条 21 字节开销）。
+    payload_sent: u64,
 }
 
 impl<W: Write> RecordWriter<W> {
     pub fn new(inner: W, key: RecordKey) -> RecordWriter<W> {
-        RecordWriter { inner, key, counter: 1, out: Vec::new(), bytes_sent: 0 }
+        RecordWriter {
+            inner,
+            key,
+            counter: 1,
+            out: Vec::new(),
+            bytes_sent: 0,
+            payload_sent: 0,
+        }
     }
 
     pub fn get_ref(&self) -> &W {
@@ -181,6 +190,14 @@ impl<W: Write> RecordWriter<W> {
     pub fn bytes_sent(&self) -> u64 {
         self.bytes_sent
     }
+
+    /// `bytes_sent` 里属于应用层载荷的那部分（差值是每条 21 字节的开销）。
+    pub fn payload_sent(&self) -> u64 {
+        self.payload_sent
+    }
+
+    /// 一条记录在网线上的开销：`type(1) + 长度(4) + GCM 标签(16)`。
+    pub const OVERHEAD: u64 = (HEADER_LEN + TAG_LEN) as u64;
 }
 
 impl<W: Write> Write for RecordWriter<W> {
@@ -223,6 +240,7 @@ impl<W: Write> Write for RecordWriter<W> {
         self.out.extend_from_slice(tag.as_ref());
         self.inner.write_all(&self.out)?;
         self.bytes_sent += self.out.len() as u64;
+        self.payload_sent += buf.len() as u64;
 
         self.counter = self
             .counter
@@ -586,6 +604,41 @@ mod tests {
         assert!(r.read_to_end(&mut got).is_err());
     }
 
+    /// 钉住 **PAUSE_REPLY 那种「2 字节 + 1 字节」两条记录在线上的确切字节数**。
+    ///
+    /// 真机上电脑说「写了」，平板说「一个字节都没收到」，唯一能对账的就是这两个数字：
+    /// 每条记录的线上长度 = 明文 + 21（头 5 + 标签 16），长度字段 = 明文 + 16（**含标签**）。
+    /// 口径只要差一条记录的 16 字节，两头就永远对不上账，而且谁都不报错。
+    #[test]
+    fn pause_reply_pair_takes_45_wire_bytes() {
+        let mut wire = Vec::new();
+        {
+            let mut w = RecordWriter::new(&mut wire, kat_c2s(0));
+            w.write_all(&[0x00, 0x18]).unwrap();
+            assert_eq!(w.bytes_sent(), 23, "2 字节载荷：5 头 + 2 + 16 标签");
+            w.write_all(&[0x00]).unwrap();
+            assert_eq!(w.bytes_sent(), 45, "再加 1 字节载荷：5 头 + 1 + 16 标签");
+            assert_eq!(w.payload_sent(), 3, "载荷只有 3 字节");
+            assert_eq!(w.records_sent(), 2);
+        }
+        assert_eq!(wire.len(), 45, "两条记录在网线上必须正好 45 字节");
+        assert_eq!(wire[0], RECORD_TYPE_APP);
+        assert_eq!(
+            u32::from_be_bytes([wire[1], wire[2], wire[3], wire[4]]),
+            18,
+            "长度字段 = 明文 2 + 标签 16（含标签）"
+        );
+        assert_eq!(wire[23], RECORD_TYPE_APP, "第二条记录正好从第 23 字节开始");
+        assert_eq!(
+            u32::from_be_bytes([wire[24], wire[25], wire[26], wire[27]]),
+            17,
+            "长度字段 = 明文 1 + 标签 16"
+        );
+        println!(
+            "PAUSE_REPLY 两条记录，线上 45 字节：{}",
+            crate::pairing::record::hex(&wire)
+        );
+    }
     /// 拒收时那条日志必须一次说清「哪条通道 + 线上前 16 字节是什么」。
     ///
     /// 真机上 `未知记录类型 0` 当时只报了一个数字：既不知道是哪条通道，也看不到字节，
