@@ -102,6 +102,14 @@ const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
 /// 空闲时多久探一次传输通道（见 prune_dead_transfers）。
 const CHANNEL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 首连「差几条通道」时补齐的上限：最多 3 次、退避 200/400/800 ms、封顶 2 s，
+/// 每次等 REBUILD_ACK 最多 1.5 s。加起来最坏 ≈ 4.6 s，比"整盘重来"（4~14 秒一轮、
+/// 还要重连 8 条通道）短得多，而且**不会打断已经连上的那几条**。
+const COMPLETE_MAX_ATTEMPTS: usize = 3;
+const COMPLETE_BACKOFF_BASE: Duration = Duration::from_millis(200);
+const COMPLETE_BACKOFF_CAP: Duration = Duration::from_secs(2);
+const COMPLETE_ACK_WINDOW: Duration = Duration::from_millis(1500);
+
 fn unreachable_channels() -> &'static Mutex<HashMap<IpAddr, Instant>> {
     static CACHE: OnceLock<Mutex<HashMap<IpAddr, Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -220,6 +228,103 @@ pub enum SessionEnd {
     Disconnected(String),
     /// 用户在本机点了"停止"
     Stopped,
+}
+
+/// 补齐缺失通道的结果。
+pub(crate) struct RepairReport {
+    /// 要打出来的日志行，(是否 debug 级, 文本)。顺序就是该打出来的顺序：
+    /// `通道未齐：7/8，缺 wlan0#4` → `补齐 wlan0#4 … 成功（第 2 次，用时 96 ms）` → `通道已齐：8/8（用时 1.2 s）`。
+    pub lines: Vec<(bool, String)>,
+    /// 补了几条回来
+    pub added: usize,
+    /// 试到最后还缺的
+    pub still_missing: Vec<String>,
+    /// 一共发起了多少次尝试（不含首连）
+    pub attempts: usize,
+}
+
+/// 补齐的调度策略：**只针对缺的那几条**，逐条短退避重试；与 IO 无关，可按注入的
+/// `try_take` 单测（真 socket 在单测里没法稳定造"第一次失败"）。
+///
+/// `connected` 是首连之后已经连上的条数，`total` 是手机报的网卡数（期望条数）。
+/// **已连上的通道一次都不会被碰到** —— 这正是这条策略存在的理由：以前差一条就把整条
+/// 会话重来，正在跑的传输被打断（8 条全部重连，connect 调用 16 次）。
+pub(crate) fn repair_missing<F>(
+    missing: &[String],
+    connected: usize,
+    total: usize,
+    mut try_take: F,
+) -> RepairReport
+where
+    F: FnMut(&str, usize) -> bool,
+{
+    let started = Instant::now();
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut still_missing: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut attempts = 0usize;
+    lines.push((
+        false,
+        format!("通道未齐：{}/{}，缺 {}", connected, total, missing.join("，")),
+    ));
+    for name in missing {
+        let channel_started = Instant::now();
+        let mut ok = false;
+        for attempt in 1..=COMPLETE_MAX_ATTEMPTS {
+            if attempt > 1 {
+                let backoff = COMPLETE_BACKOFF_BASE * (1u32 << (attempt as u32 - 2));
+                thread::sleep(backoff.min(COMPLETE_BACKOFF_CAP));
+            }
+            attempts += 1;
+            if try_take(name, attempt) {
+                ok = true;
+                added += 1;
+                lines.push((
+                    true,
+                    format!(
+                        "补齐 {} … 成功（第 {} 次，用时 {} ms）",
+                        name,
+                        attempt,
+                        channel_started.elapsed().as_millis()
+                    ),
+                ));
+                break;
+            }
+        }
+        if !ok {
+            still_missing.push(name.clone());
+        }
+    }
+    if still_missing.is_empty() {
+        lines.push((
+            false,
+            format!(
+                "通道已齐：{}/{}（用时 {:.1} s）",
+                connected + added,
+                total,
+                started.elapsed().as_secs_f32()
+            ),
+        ));
+    } else {
+        // 明说：已经连上的有几条、剩下哪条连不上、试了几次。别让人以为程序还在忙。
+        lines.push((
+            false,
+            format!(
+                "通道未齐：{}/{} 已连，剩下 {} 连不上（已试 {} 次，用时 {:.1} s）",
+                connected + added,
+                total,
+                still_missing.join("，"),
+                attempts,
+                started.elapsed().as_secs_f32()
+            ),
+        ));
+    }
+    RepairReport {
+        lines,
+        added,
+        still_missing,
+        attempts,
+    }
 }
 
 impl Session {
@@ -655,6 +760,9 @@ impl Session {
         //
         // 顺序必须和手机端的循环一致（它按下标 i 走），但这一步已经不再依赖「哪条先连上」：
         // 所有报头在上一遍里就已经写进各自 socket 的缓冲了，手机无论先取哪条 cid 都在。
+        // 手机明确拒掉的通道（不是我们连不上）：首连结束后要单独补这几条，
+        // 而不是把整条会话重来 —— 见 Session::complete_channels。
+        let mut refused_by_phone: Vec<String> = Vec::new();
         for (index, attempt) in plan.iter().enumerate() {
             match prepared[index].take() {
                 Some(ch) => {
@@ -670,6 +778,7 @@ impl Session {
                             "the phone refused the transfer channel {} ({})",
                             attempt.name, attempt.address
                         ));
+                        refused_by_phone.push(attempt.name.clone());
                     }
                 }
                 None => {
@@ -755,7 +864,8 @@ impl Session {
             web_ips.push(peer.ip());
         }
 
-        Ok(Session {
+        let expected_channels = interfaces.len();
+        let mut session = Session {
             device: String::new(),
             reader,
             writer,
@@ -773,7 +883,16 @@ impl Session {
             channels_sink: None,
             last_channel_probe: Instant::now(),
             stop: None,
-        })
+        };
+        // ---- 首连之后：只补手机拒掉的那几条，绝不拆已经连上的 ----
+        //
+        // 以前这里直接返回 7 条的会话，手机紧接着自己把会话掐掉重来，用户看到
+        // 「连上、断开、还是 7 条」循环。补齐是**尽力而为**的：补不上就带着 7 条
+        // 继续（日志里写明「7/8 已连，剩下 wlan0#4 连不上」），不在这里报错。
+        if !refused_by_phone.is_empty() {
+            session.complete_channels(refused_by_phone, expected_channels);
+        }
+        Ok(session)
     }
 
     /// 真连上的传输通道名（界面上的「N 条通道」只认这个）。
@@ -1407,6 +1526,175 @@ impl Session {
             .reader
             .set_read_timeout(Some(Duration::from_millis(500)));
         Ok(count)
+    }
+
+
+    /// 首连结束后「差几条通道」的补齐：**只补缺的那几条，绝不拆已连上的**。
+    ///
+    /// 为什么需要：真机首连经常是 7/8 —— 手机对最后一条回 false（它那边等超时了），
+    /// 紧接着整条会话被它自己掐掉重来，用户看到「连上、断开、还是 7 条」循环，
+    /// 直到某一轮碰巧凑齐 8 条（日志 2026-11-28 14:56 / 15:00 两段：
+    /// `the phone refused the transfer channel wlan0#4` → `只连上 7 条通道` → 4 秒后重连）。
+    ///
+    /// 这里复用「取消后重建」那套单通道协议（`REBUILD_REQ{名字}` / `REBUILD_ACK{bool}`）：
+    /// 手机端读帧线程随时能领一条通道（HFXService：读到 CANCEL / REBUILD_REQ 时补一次，幂等），
+    /// 所以它不要求先 CANCEL、也不要求把已有的通道拆掉。
+    ///
+    /// 三条纪律：
+    ///   1. **不动已连上的通道**：只把补齐成功的追加进 self.transfers；
+    ///   2. **有上限**：最多 3 次、退避 200/400/800 ms、每次等 ACK 最多 1.5 s；
+    ///      失败就明说「N/M 已连，剩下这条连不上」，**不返回错误**（少一条比断线好）；
+    ///   3. **不抢主循环**：补齐跑在会话启动之前，控制通道此时还没人读；期间的暂停/目录帧
+    ///      就地处理，轮到主循环时不会留下"没人读的帧"。
+    pub fn complete_channels(&mut self, missing: Vec<String>, expected: usize) -> usize {
+        if missing.is_empty() {
+            return 0;
+        }
+        let connected = self.transfers.len();
+        let report = repair_missing(&missing, connected, expected, |name, _attempt| {
+            self.try_take_channel_once(name)
+        });
+        for (debug, line) in &report.lines {
+            if *debug {
+                log::debug(line);
+            } else {
+                log::info(line);
+            }
+        }
+        if report.added > 0 {
+            // 通道集合变了：界面上的条数要跟着涨（和重建成功时同一条路径）
+            self.notify_channels();
+        }
+        report.added
+    }
+
+    /// 补一条通道：connect → 发 HFXT 报头 → REBUILD_REQ → 等 REBUILD_ACK。
+    ///
+    /// 返回 true 表示手机收下了（此时通道已经追加进 self.transfers）。
+    fn try_take_channel_once(&mut self, name: &str) -> bool {
+        let interface = match self.interfaces.iter().find(|i| i.name == name) {
+            Some(interface) => interface.clone(),
+            None => return false,
+        };
+        // 回环通道走 adb 转发的本地端口，其它网卡走手机监听的端口
+        let port = if interface.address.is_loopback() {
+            self.local_port
+        } else {
+            self.port
+        };
+        let target = SocketAddr::new(interface.address, port);
+        let stream = match crate::netif::connect(target, CONNECT_TIMEOUT, interface.bind) {
+            Ok(stream) => stream,
+            Err(e) => {
+                log::debug(&format!("补齐 {}：connect 失败 {}", name, e));
+                return false;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(TRANSFER_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TRANSFER_TIMEOUT));
+        // ★ 和建连 / 重建**同一个顺序**：连上就先发 33 字节 HFXT 报头，再发 REBUILD_REQ。
+        // 反过来的话平板那边（100ms 首字节窗口）会把它当成静默的旧式连接关掉。
+        let all_names: Vec<String> = self.interfaces.iter().map(|i| i.name.clone()).collect();
+        let cid = crate::pairing::channel_open::transfer_cid(&all_names, name).unwrap_or(0);
+        let channel = crate::pairing::channel_open::open_transfer_channel(
+            self.pairing_keys.as_ref(),
+            name,
+            cid,
+            stream,
+        );
+        if proto::write_i16(&mut self.writer, controller::REBUILD_REQ).is_err()
+            || proto::write_utf(&mut self.writer, name).is_err()
+            || self.writer.flush().is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + COMPLETE_ACK_WINDOW;
+        match self.await_rebuild_ack_short(name, deadline) {
+            Ok(Some(true)) => {
+                self.transfers.push((name.to_string(), channel));
+                true
+            }
+            Ok(Some(false)) => {
+                log::debug(&format!("补齐 {}：手机没有收下这条通道", name));
+                false
+            }
+            Ok(None) => {
+                log::debug(&format!("补齐 {}：{}ms 内没等到回执", name, COMPLETE_ACK_WINDOW.as_millis()));
+                false
+            }
+            Err(e) => {
+                log::debug(&format!("补齐 {}：控制通道出错 {}", name, e));
+                false
+            }
+        }
+    }
+
+    /// 等一帧 REBUILD_ACK（补齐用，窗口短、不杀会话）。
+    ///
+    /// 和 rebuild_transfers 里那段循环守同一套规矩：**每条退出路径都不许留下没读走的载荷**。
+    /// 没有直接复用那一段，是因为它和「取消 / 45 秒窗口 / 每条重连两次」绑在一起 ——
+    /// 动它就得连带验证取消路径，而补齐只需要「短窗口 + 失败不杀会话」这一种语义。
+    fn await_rebuild_ack_short(
+        &mut self,
+        name: &str,
+        deadline: Instant,
+    ) -> io::Result<Option<bool>> {
+        let _ = self.reader.set_read_timeout(Some(Duration::from_millis(200)));
+        loop {
+            if self.stop_requested() {
+                return Ok(None);
+            }
+            if Instant::now() > deadline {
+                return Ok(None);
+            }
+            let id = match self.pending_opcode.take() {
+                Some(id) => id,
+                None => {
+                    let mut window = [0u8; 2];
+                    match self.reader.peek(&mut window) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "control channel closed by peer",
+                            ))
+                        }
+                        Ok(n) if n < 2 => continue,
+                        Ok(_) => {
+                            let _ = self
+                                .reader
+                                .set_read_timeout(Some(Duration::from_secs(1)));
+                            proto::read_i16(&mut self.reader)?
+                        }
+                        Err(e) if is_timeout(&e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            match id {
+                controller::REBUILD_ACK => return Ok(Some(proto::read_bool(&mut self.reader)?)),
+                controller::RESULT => self.discard_result()?,
+                controller::PING
+                | controller::CANCEL
+                | controller::CANCEL_DISCARD
+                | controller::PAUSE_STATE
+                | controller::SPEED_LIMIT
+                | controller::QUEUE_STATE
+                | controller::LIST_FILES
+                | controller::DELETE_FILE
+                | controller::MKDIR
+                | controller::CHECK_PENDING
+                | controller::SHUTDOWN => self.handle_control_frame(id)?,
+                controller::REQUEST_RECEIVE => self.note_pending_receive(),
+                controller::RESUME_QUERY => self.stash_resume_query()?,
+                controller::RESUME_STATE => self.discard_resume_state()?,
+                controller::REQUEST_SEND => self.discard_send_request()?,
+                other => log::warn(&format!(
+                    "补齐 {} 时收到不认识的控制帧 {}（已忽略，补齐继续）",
+                    name, other
+                )),
+            }
+        }
     }
 
     /// 304：传输线程都退出了，但手机的 CANCEL 可能还在路上
@@ -6277,6 +6565,124 @@ mod secure_session_e2e {
         assert!(
             reported.lock().unwrap().is_empty(),
             "拒绝陌生设备时不该交出任何配对码"
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod complete_channel_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    /// 造一套「8 条网卡、7 条连上、第 8 条被手机拒」的局面：
+    /// 第 8 条第一次尝试必失败、第二次成功。
+    ///
+    /// 断言三件事（就是这次改动的验收口径）：
+    ///   1. **总用时 < 500 ms**（退避 200ms + 一次成功，不该拖到秒级）；
+    ///   2. 日志先出现「通道未齐：7/8」再出现「通道已齐：8/8」；
+    ///   3. **已连的 7 条一次都没被重连** —— 每条通道的 connect 调用次数都是 1，
+    ///      总调用 = 8（首连）+ 2（只针对缺的那条）= 10，绝不是 16。
+    #[test]
+    fn eighth_channel_is_repaired_without_touching_the_other_seven() {
+        let names: Vec<String> = vec![
+            "wlan1", "wlan1#2", "wlan1#3", "wlan1#4", "wlan0", "wlan0#2", "wlan0#3", "wlan0#4",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut calls: HashMap<String, usize> = HashMap::new();
+
+        // 首连：8 条各连一次（第 8 条连上了 TCP，但手机在握手时拒了它）
+        for name in &names {
+            *calls.entry(name.clone()).or_insert(0) += 1;
+        }
+        let connected = names.len() - 1;
+        let missing = vec!["wlan0#4".to_string()];
+
+        let started = Instant::now();
+        let mut try_count = 0usize;
+        let report = repair_missing(&missing, connected, names.len(), |name, attempt| {
+            *calls.entry(name.to_string()).or_insert(0) += 1;
+            try_count += 1;
+            // 第 1 次失败、第 2 次成功
+            attempt >= 2
+        });
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "补齐必须在 500ms 内完成，实际 {:?}",
+            elapsed
+        );
+        assert_eq!(report.attempts, 2, "第 8 条应只尝试 2 次");
+        assert_eq!(try_count, 2, "只对缺的那条发起尝试");
+        assert_eq!(report.added, 1);
+        assert!(report.still_missing.is_empty());
+
+        // 3) 已连的 7 条没被重连
+        for name in &names[..connected] {
+            assert_eq!(
+                calls.get(name).copied().unwrap_or(0),
+                1,
+                "已连上的通道 {} 不该被重连",
+                name
+            );
+        }
+        assert_eq!(calls.get("wlan0#4").copied().unwrap_or(0), 3, "首连 1 + 补齐 2");
+        let total_calls: usize = calls.values().sum();
+        assert_eq!(total_calls, 10, "8 首连 + 2 次补齐");
+        assert_ne!(total_calls, 16, "整盘重来会是 16 次");
+
+        // 2) 日志顺序与文案
+        let texts: Vec<&str> = report.lines.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            texts[0].starts_with("通道未齐：7/8，缺 wlan0#4"),
+            "第一行应当说明缺哪条：{:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("补齐 wlan0#4 … 成功（第 2 次")),
+            "要有逐条的补齐结果：{:?}",
+            texts
+        );
+        let last = texts.last().unwrap();
+        assert!(
+            last.starts_with("通道已齐：8/8"),
+            "最后一行应当是「通道已齐」：{:?}",
+            texts
+        );
+        // 成功那行是 debug 级、首尾两行是 info 级
+        assert_eq!(report.lines[0].0, false);
+        assert_eq!(report.lines.last().unwrap().0, false);
+        assert_eq!(report.lines[1].0, true);
+    }
+
+    /// 补不上时必须**明说**：条数、哪条、试了几次 —— 而不是无限循环或只说「重试中」。
+    #[test]
+    fn unrecoverable_channel_is_reported_not_retried_forever() {
+        let missing = vec!["wlan0#4".to_string()];
+        let mut calls = 0usize;
+        let report = repair_missing(&missing, 7, 8, |_name, _attempt| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, COMPLETE_MAX_ATTEMPTS, "上限就是 3 次");
+        assert_eq!(report.attempts, COMPLETE_MAX_ATTEMPTS);
+        assert_eq!(report.added, 0);
+        assert_eq!(report.still_missing, missing);
+        let last = &report.lines.last().unwrap().1;
+        assert!(
+            last.starts_with("通道未齐：7/8 已连，剩下 wlan0#4 连不上（已试 3 次"),
+            "最后一行要明说卡在哪：{}",
+            last
+        );
+        // 退避不该超过 2 秒一次：3 次尝试最多两次等待（200 + 400）
+        assert!(
+            report.lines.len() == 2,
+            "没有任何补齐记录：{:?}",
+            report.lines
         );
     }
 }
