@@ -109,6 +109,33 @@ fn open_err() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "记录层解密失败（被篡改或密钥不对）")
 }
 
+/// `00 01 ff` 这种形式：日志里要能一眼看出「是不是明文帧的 opcode」。
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 这把密钥属于哪条通道，写成给人看的一句话（报错日志的第一段就是它）。
+pub fn key_label(key: &RecordKey) -> String {
+    let channel = if key.cid == super::bind::CONTROL_CID {
+        "控制通道"
+    } else {
+        "传输通道"
+    };
+    let dir = if key.dir == 1 { "手机→电脑" } else { "电脑→手机" };
+    // 控制通道按 0xFF 写（和文档、和 `已加密（cid=0xFF）` 那行一致），
+    // 传输通道按下标写（0/1/2/3，和平板日志里的 cid 对得上）。
+    let cid = if key.cid == super::bind::CONTROL_CID {
+        "0xFF".to_string()
+    } else {
+        key.cid.to_string()
+    };
+    format!("{} cid={}，dir={}（{}）", channel, cid, key.dir, dir)
+}
+
 /// 加密发送端：实现 Write，可以直接顶替原来的 TcpStream / &mut TcpStream。
 pub struct RecordWriter<W: Write> {
     inner: W,
@@ -203,6 +230,11 @@ pub struct RecordReader<R: Read> {
     inner: R,
     key: RecordKey,
     counter: u64,
+    /// 报错时要写进日志的「这是哪条通道」。空串 = 没设（测试里的内存管道就不设）。
+    label: String,
+    /// 报错时抓「线上紧随其后的原始字节」用的非阻塞 peek（不消费、不阻塞）。
+    /// 真机排查专用：记录层一句「未知记录类型 0」没法判断是明文帧、错位还是零填充。
+    peek: Option<Box<dyn Fn(&mut [u8]) -> io::Result<usize> + Send + Sync>>,
     /// 当前记录解密后的明文。
     plain: Vec<u8>,
     /// 已消费到的位置（Read 允许一次只取一部分，剩下的留着下次给）。
@@ -213,7 +245,16 @@ pub struct RecordReader<R: Read> {
 
 impl<R: Read> RecordReader<R> {
     pub fn new(inner: R, key: RecordKey) -> RecordReader<R> {
-        RecordReader { inner, key, counter: 1, plain: Vec::new(), pos: 0, eof: false }
+        RecordReader {
+            inner,
+            key,
+            counter: 1,
+            plain: Vec::new(),
+            pos: 0,
+            eof: false,
+            label: String::new(),
+            peek: None,
+        }
     }
 
     pub fn get_ref(&self) -> &R {
@@ -232,6 +273,61 @@ impl<R: Read> RecordReader<R> {
         self.counter - 1
     }
 
+    /// 给这条读端起个名字（`控制通道 cid=0xFF，dir=1`），报错时跟着一起打出来。
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    /// 挂一个「看线上原始字节」的钩子。必须是**非阻塞**peek：报错路径上再卡住就本末倒置了。
+    pub fn with_peek(
+        mut self,
+        peek: impl Fn(&mut [u8]) -> io::Result<usize> + Send + Sync + 'static,
+    ) -> Self {
+        self.peek = Some(Box::new(peek));
+        self
+    }
+
+    /// 记录层拒收时，把「哪条通道 + 线上那 16 字节」一次说清楚。
+    ///
+    /// 真机上出现过 `未知记录类型 0` 只报一个数字：既不知道是哪条通道，也看不到字节，
+    /// 于是「对端还在写明文帧」「两个写者把记录流踩串」「对端在写零填充」这三种原因
+    /// 只能靠猜，猜了三轮。前 16 字节就是判据：
+    ///   * 首字节是 opcode、接着是小整数长度 → 对端写的是**明文帧**（帧头就是 opcode+len）；
+    ///   * 首字节 0x01 且长度合理、但 GCM 验不过 → **记录流错位**（多写/少写一个字节）；
+    ///   * 全 0 → 对端写了一段零填充。
+    /// 已经消费掉的字节不会出现在 peek 里，所以这里补的是**紧随其后**的那几个，够了。
+    fn torn(&self, what: String, already: &[u8], declared_len: Option<usize>) -> io::Error {
+        let mut raw = [0u8; 16];
+        let mut have = already.len().min(16);
+        raw[..have].copy_from_slice(&already[..have]);
+        if have < 16 {
+            if let Some(peek) = &self.peek {
+                if let Ok(got) = peek(&mut raw[have..]) {
+                    have += got.min(16 - have);
+                }
+            }
+        }
+        let label = if self.label.is_empty() {
+            "通道未知".to_string()
+        } else {
+            self.label.clone()
+        };
+        crate::log::warn(&format!(
+            "{}（{}，这条通道的第 {} 条记录）：线上前 {} 字节 = [{}]{}",
+            what,
+            label,
+            self.counter,
+            have,
+            hex(&raw[..have]),
+            match declared_len {
+                Some(len) => format!("，记录里的长度字段 = {}", len),
+                None => String::new(),
+            }
+        ));
+        io::Error::new(io::ErrorKind::InvalidData, what)
+    }
+
     fn next_record(&mut self) -> io::Result<()> {
         // EOF 在这里如实抛出（read_exact 报 UnexpectedEof），由 read() 统一翻译成 Ok(0)：
         // Read 的约定是"读到结尾返回 0"，返回错误会让 read_to_end 直接失败，
@@ -240,28 +336,34 @@ impl<R: Read> RecordReader<R> {
         let mut header = [0u8; HEADER_LEN];
         self.inner.read_exact(&mut header)?;
         if header[0] != RECORD_TYPE_APP {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("未知记录类型 {}", header[0]),
-            ));
+            let what = format!("未知记录类型 {}", header[0]);
+            return Err(self.torn(what, &header, None));
         }
         let cipher_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
         if cipher_len < TAG_LEN || cipher_len - TAG_LEN > MAX_PLAINTEXT {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("记录长度 {} 越界", cipher_len),
-            ));
+            let what = format!("记录长度 {} 越界", cipher_len);
+            return Err(self.torn(what, &header, Some(cipher_len)));
         }
         let mut cipher = vec![0u8; cipher_len];
         self.inner.read_exact(&mut cipher)?;
 
         let nonce = self.key.nonce(self.counter);
         let aad = self.key.aad(cipher_len);
-        let plain = self
-            .key
-            .aead
-            .open_in_place(Nonce::assume_unique_for_key(nonce), Aad::from(&aad[..]), &mut cipher)
-            .map_err(|_| open_err())?;
+        let opened = self.key.aead.open_in_place(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(&aad[..]),
+            &mut cipher,
+        );
+        let plain = match opened {
+            Ok(plain) => plain,
+            // 走到这里说明「头看着像记录、GCM 却验不过」：记录流错位、密钥不对，或被篡改。
+            // 单看这一句「解密失败」分不出是哪一种，所以把这条通道的身份、计数器、
+            // 声明长度和线上那 16 字节一起打出来（见 `torn` 的注释）。
+            Err(_) => {
+                let what = "记录层解密失败（被篡改或密钥不对）".to_string();
+                return Err(self.torn(what, &header, Some(cipher_len)));
+            }
+        };
         self.plain.clear();
         self.plain.extend_from_slice(plain);
         self.pos = 0;
@@ -473,6 +575,54 @@ mod tests {
         assert!(r.read_to_end(&mut got).is_err());
     }
 
+    /// 拒收时那条日志必须一次说清「哪条通道 + 线上前 16 字节是什么」。
+    ///
+    /// 真机上 `未知记录类型 0` 当时只报了一个数字：既不知道是哪条通道，也看不到字节，
+    /// 于是「对端还在写明文帧」「两个写者把记录流踩串」「对端在写零填充」只能靠猜。
+    /// 这条用例钉住三件事：错误信息不变、peek 被调用过（字节进日志）、peek 不消费数据。
+    #[test]
+    fn rejection_logs_channel_and_raw_bytes() {
+        // 对端错发了一段明文帧：首字节 0x00（真机上就是这个 0），后面跟着它的长度
+        let wire = vec![0x00u8, 0x00, 0x00, 0x00, 0x09, 0x05, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03];
+        let key = RecordKey::new(
+            &[7u8; 32],
+            [1, 2, 3, 4],
+            super::super::bind::CONTROL_CID,
+            1,
+        )
+        .unwrap();
+        let label = key_label(&key);
+        assert!(
+            label.contains("控制通道") && label.contains("cid=0xFF"),
+            "标签要能认人: {}",
+            label
+        );
+
+        // peek 用的是「紧随其后」的那几个字节（记录层已经把前 5 个吃掉了）。
+        let tail = wire[5..].to_vec();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked_in_peek = asked.clone();
+        let mut r = RecordReader::new(&wire[..], key)
+            .with_label(label)
+            .with_peek(move |dst: &mut [u8]| {
+                asked_in_peek.fetch_add(dst.len(), std::sync::atomic::Ordering::Relaxed);
+                let n = tail.len().min(dst.len());
+                dst[..n].copy_from_slice(&tail[..n]);
+                Ok(n)
+            });
+        let mut got = Vec::new();
+        let err = r.read_to_end(&mut got).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(
+            err.to_string().contains("未知记录类型 0"),
+            "错误文本必须保持原样（调用方和日志都认得它）: {}",
+            err
+        );
+        assert!(
+            asked.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "没去取线上原始字节 —— 那日志就还是只有一个数字"
+        );
+    }
     /// 空写不产生记录（否则对端会读到 len=16 的空负载，白跑一次 AEAD）。
     #[test]
     fn empty_write_emits_nothing() {

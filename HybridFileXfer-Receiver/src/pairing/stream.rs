@@ -61,10 +61,16 @@ impl CtlReader {
     /// 克隆失败要当**硬错误**处理，不能退回明文：那正好是「说了要加密、实际没加」的窗口。
     pub fn secure(sock: TcpStream, key: RecordKey) -> PairResult<CtlReader> {
         let timeout_sock = sock.try_clone()?;
+        // 报错日志要的三样：这条通道是谁（label）、线上紧随其后的字节（peek 句柄）、
+        // 只读不消费。读的所有权在记录层手里，所以 peek 用**第三份**克隆。
+        let peek_sock = sock.try_clone()?;
+        let label = super::record::key_label(&key);
         Ok(CtlReader {
             inner: ReaderInner::Secure(SecureReader {
                 sock: timeout_sock,
-                records: RecordReader::new(sock, key),
+                records: RecordReader::new(sock, key)
+                    .with_label(label)
+                    .with_peek(move |dst| nonblocking_peek(&peek_sock, dst)),
                 buf: Vec::new(),
                 pos: 0,
             }),
@@ -399,10 +405,17 @@ impl DataChannel {
     pub fn secure(sock: TcpStream, up: RecordKey, down: RecordKey) -> io::Result<DataChannel> {
         let r = sock.try_clone()?;
         let w = sock.try_clone()?;
+        // 同 CtlReader：读方向出问题时要知道是**哪条通道**、线上那几个字节是什么。
+        let peek_sock = sock.try_clone()?;
+        let label = super::record::key_label(&down);
         Ok(DataChannel {
             sock,
             cipher: Some(Arc::new(ChannelCipher {
-                reader: Mutex::new(RecordReader::new(r, down)),
+                reader: Mutex::new(
+                    RecordReader::new(r, down)
+                        .with_label(label)
+                        .with_peek(move |dst| nonblocking_peek(&peek_sock, dst)),
+                ),
                 writer: Mutex::new(RecordWriter::new(w, up)),
             })),
         })
@@ -535,6 +548,18 @@ impl Write for DataChannel {
 ///
 /// 用「非阻塞 + peek」而不是「1ms 读超时 + peek」：Windows 上 SO_RCVTIMEO 对某些连接
 /// 不生效（实测 set_read_timeout(1ms) 返回 Ok，紧接着的 peek 阻塞 30 秒）。
+/// 非阻塞 peek：只为「报错时把线上字节看清楚」，不消费、不阻塞。
+///
+/// 和下面的 `probe_closed` 是同一手法：Windows 上 SO_RCVTIMEO 对某些连接不生效
+/// （实测 `set_read_timeout(1ms)` 返回 Ok，紧接着的 peek 照样阻塞 30 秒），
+/// 所以只能用 non-blocking 翻一下再翻回来。
+pub(crate) fn nonblocking_peek(sock: &TcpStream, dst: &mut [u8]) -> io::Result<usize> {
+    sock.set_nonblocking(true)?;
+    let got = sock.peek(dst);
+    let _ = sock.set_nonblocking(false);
+    got
+}
+
 pub fn probe_closed(sock: &TcpStream) -> bool {
     if sock.set_nonblocking(true).is_err() {
         return true;
