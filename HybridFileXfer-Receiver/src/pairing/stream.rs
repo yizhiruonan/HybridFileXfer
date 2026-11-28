@@ -265,20 +265,43 @@ impl Write for CtlWriter {
     fn write(&mut self, src: &[u8]) -> io::Result<usize> {
         match &mut self.inner {
             WriterInner::Plain(sock) => sock.write(src),
-            WriterInner::Secure { records, .. } => {
-                let (result, index) = {
+            WriterInner::Secure { sock, records } => {
+                let (result, index, total) = {
                     let mut guard = records.lock().map_err(|_| {
                         io::Error::new(io::ErrorKind::Other, "record writer poisoned")
                     })?;
-                    let result = guard.write(src);
-                    (result, guard.records_sent())
+                    // 每条记录写完显式 flush 一次：`RecordWriter` 自己没有用户态缓冲
+                    // （`write_all` 直接进内核），所以这步在 Windows 上是空操作 ——
+                    // 但「写出去了」这件事从此不依赖「我们记得它没有缓冲」这个前提。
+                    // 控制通道 250ms 才一轮，这点代价可以忽略。
+                    let result = guard
+                        .write(src)
+                        .and_then(|n| guard.flush().map(|_| n));
+                    (result, guard.records_sent(), guard.bytes_sent())
                 };
                 // 写侧留痕：真机上"前 11 次都回了、第 12 次之后平板不动"当时分不出是
                 // "电脑没写"还是"写了但对面没收到"—— 两侧日志各说各话。加密之后一个
                 // `proto::write_*` 调用就是**一条记录**，所以这里的 len 就是那一段明文的
                 // 字节数，`第 K 条记录` 可以和平板侧的记录序号直接对账。
                 if let Ok(n) = &result {
-                    crate::log::debug(&format!("控制通道写：{} 字节 → 第 {} 条记录", n, index));
+                    // 这一行是**写完之后**打的（`write` 返回 Ok 才走到这里），所以它证明
+                    // 的不是「准备写」而是「这些字节已经交给内核」。再把 socket 自己的说法
+                    // 一并带上：`take_error` 是 WinSock 攒下的异步错误，`累计字节` 和对端
+                    // 收到的字节一比就知道差在哪一段，`本端→对端` 能当场认出「写到了另一条
+                    // 连接上」（今天安卓侧那个变量遮蔽 bug 就长这样：日志有、对端没有）。
+                    let so_err = match sock.take_error() {
+                        Ok(None) => "无错误".to_string(),
+                        Ok(Some(e)) => format!("{}", e),
+                        Err(e) => format!("取不到（{}）", e),
+                    };
+                    let who = match (sock.local_addr(), sock.peer_addr()) {
+                        (Ok(l), Ok(p)) => format!("，本端 {} → 对端 {}", l, p),
+                        _ => String::new(),
+                    };
+                    crate::log::debug(&format!(
+                        "控制通道写：{} 字节 → 第 {} 条记录（写后 sock {}，累计 {} 字节{}）",
+                        n, index, so_err, total, who
+                    ));
                 }
                 result
             }

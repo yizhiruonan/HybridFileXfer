@@ -148,11 +148,13 @@ pub struct RecordWriter<W: Write> {
     /// 两次整块拷贝 + 一次分配，实测 1 GiB 的耗时是裸 socket 的 3.2 倍。加密本身没那么贵，
     /// 贵的是这两次多余的内存搬运。
     out: Vec<u8>,
+    /// 已经交给内核的线上字节数（`out.len()` 的累加）。
+    bytes_sent: u64,
 }
 
 impl<W: Write> RecordWriter<W> {
     pub fn new(inner: W, key: RecordKey) -> RecordWriter<W> {
-        RecordWriter { inner, key, counter: 1, out: Vec::new() }
+        RecordWriter { inner, key, counter: 1, out: Vec::new(), bytes_sent: 0 }
     }
 
     pub fn get_ref(&self) -> &W {
@@ -170,6 +172,14 @@ impl<W: Write> RecordWriter<W> {
     /// 已发出的记录条数（调试/日志用）。
     pub fn records_sent(&self) -> u64 {
         self.counter - 1
+    }
+
+    /// 已经交给内核的**线上字节数**（含记录头与标签）。
+    ///
+    /// 用来回答「日志说写了，对端却没收到」这类问题：这个数只增不减，
+    /// 它和对端收到的字节数一比，就知道差在哪一段（写没写 / 传输中丢了）。
+    pub fn bytes_sent(&self) -> u64 {
+        self.bytes_sent
     }
 }
 
@@ -212,6 +222,7 @@ impl<W: Write> Write for RecordWriter<W> {
             .map_err(|_| seal_err())?;
         self.out.extend_from_slice(tag.as_ref());
         self.inner.write_all(&self.out)?;
+        self.bytes_sent += self.out.len() as u64;
 
         self.counter = self
             .counter

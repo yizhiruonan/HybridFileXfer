@@ -343,7 +343,22 @@ impl Session {
                     0,
                 )
                 .map_err(pair_to_io)?;
-                log::info("控制通道已加密（AES-256-GCM 记录层，cid=0xFF）");
+                // 读句柄和写句柄必须是**同一条连接**：今天安卓侧的真凶就是「明明包了记录层，
+                // 写却走了另一条（旧的）连接」——日志上完全正常，对端永远收不到。
+                // 这里把两边的对端地址都记下来，一眼能看出它们是不是同一个。
+                let read_peer = reader.peer_addr().ok();
+                let write_peer = writer.peer_addr().ok();
+                let same = read_peer.is_some() && read_peer == write_peer;
+                let (rp, wp) = (
+                    read_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
+                    write_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
+                );
+                log::info(&format!(
+                    "控制通道已加密（AES-256-GCM 记录层，cid=0xFF；读句柄 {} / 写句柄 {}{}）",
+                    rp,
+                    wp,
+                    if same { "，同一个连接" } else { " —— 读写句柄不是同一条连接！" }
+                ));
                 (
                     crate::pairing::stream::CtlReader::secure(reader, read_key)
                         .map_err(pair_to_io)?,
@@ -831,6 +846,21 @@ impl Session {
     /// Serve the control channel until the phone hangs up, asks to stop, or the
     /// local stop flag is raised.
     pub fn run(&mut self, receiver: &Arc<Receiver>, stop: &Arc<AtomicBool>) -> SessionEnd {
+        // 看门狗跑在**另一个线程**里：安静 10 秒就把「本端停在哪一行」记下来。
+        //
+        // 为什么不能再靠主循环自己：真机上出现过「两边同时静默 16 秒，日志里连空闲心跳
+        // 都没有」——主循环连 12 秒心跳断线都没判出来，说明它根本不在读超时分支里。
+        // 主循环卡住时它自己也打不出日志，所以「心跳行没出现」这件事本身说明不了什么；
+        // 只有另一个线程才问得出「你到底卡在哪一行」。
+        let _watchdog = crate::progress::spawn(
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        self.serve(receiver, stop)
+    }
+
+    fn serve(&mut self, receiver: &Arc<Receiver>, stop: &Arc<AtomicBool>) -> SessionEnd {
         // 存一份给传输循环看：那几个循环跑起来之后主循环是不转的，
         // 不存的话「停止」要等传完才生效（手机上会因此凑出两台电脑）。
         self.stop = Some(Arc::clone(stop));
@@ -844,6 +874,13 @@ impl Session {
             .reader
             .set_read_timeout(Some(Duration::from_millis(500)));
         loop {
+            // 每一圈都把读超时钉回 500ms：上面那些分支里临时放宽到 120 秒（等大文件
+            // 结论、等重建），只要有一条路径忘了还原，主循环就会安静地卡在长超时里 ——
+            // 日志上看着和「卡死在某个写里」一模一样。钉在这里就不依赖分支自觉了。
+            let _ = self
+                .reader
+                .set_read_timeout(Some(Duration::from_millis(500)));
+            crate::progress::mark("主循环顶部");
             if stop.load(Ordering::Relaxed) {
                 return SessionEnd::Stopped;
             }
@@ -895,8 +932,12 @@ impl Session {
                     idle_note = None;
                     id
                 }
-                None => match proto::read_i16(&mut self.reader) {
+                None => match {
+                    crate::progress::mark("等下一个控制帧（500ms 轮询）");
+                    proto::read_i16(&mut self.reader)
+                } {
                     Ok(id) => {
+                        crate::progress::frame();
                         last_activity = Instant::now();
                         idle_note = None;
                         id
@@ -937,6 +978,8 @@ impl Session {
             let _ = self
                 .reader
                 .set_read_timeout(Some(Duration::from_secs(120)));
+            crate::progress::opcode(id);
+            crate::progress::mark("处理控制帧");
             let result = match id {
                 controller::SHUTDOWN => return SessionEnd::Shutdown,
                 // 20 = PING：手机的心跳（它靠「写不出去」发现断线，不需要回帧）。
@@ -986,6 +1029,8 @@ impl Session {
             // 时间戳去比 12 秒的心跳上限 —— 明明刚重建成功 9 条通道，
             // 下一秒却报「连接超时」把会话拆掉（真机 2026-11-21 撞见）。
             // 指令正常返回就说明对端一直活着，直接把计时器归零。
+            crate::progress::opcode(-1);
+            crate::progress::mark("控制帧处理完毕");
             if result.is_ok() {
                 last_activity = Instant::now();
             }
@@ -1446,8 +1491,12 @@ impl Session {
         }
         // 302：回报带 opcode。手机端传输期间只有一个读循环（发送线程），
         // 裸 bool 会被它当成别的帧读串。
+        // 写之前先标记：真机上最后一条日志往往就是下一行那句「已回」，之后再无动静 ——
+        // 有了这个标记，看门狗能把「卡在写 PAUSE_REPLY 里」和「写完了卡在读」分开。
+        crate::progress::mark("写 PAUSE_REPLY");
         proto::write_i16(&mut self.writer, controller::PAUSE_REPLY)?;
         proto::write_bool(&mut self.writer, crate::control::paused())?;
+        crate::progress::mark("PAUSE_REPLY 已写出，回到主循环");
         // 「回没回」的唯一凭据。手机每 ~250ms 一帧 PAUSE_STATE，电脑必须每帧都回；
         // 真机上出现过「前 11 次都回了、第 12 次之后平板再也不动」，而电脑这边只剩
         // 一行 `控制帧: 22`（收到）—— 有这行才能立刻分开「没写」和「写了但对面没收到」。

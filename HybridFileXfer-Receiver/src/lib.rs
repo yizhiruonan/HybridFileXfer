@@ -12,6 +12,7 @@ pub mod journal;
 pub mod log;
 pub mod netif;
 pub mod pairing;
+pub mod progress;
 pub mod proto;
 pub mod queue;
 pub mod ratelimit;
