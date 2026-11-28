@@ -72,9 +72,6 @@ public class PairSecureBindingTest {
     public void registrationTakeWrapAndBothDirections() throws Exception {
         ServerSocketChannel server = ServerSocketChannel.open();
         server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-        // 生产里共享监听套接字是非阻塞的（accept() 立刻返回 null，靠轮询 + deadline 收尾）；
-        // 这里必须一致，否则 ServerListener 关掉一条坏连接后会卡死在 shared.accept() 上。
-        server.configureBlocking(false);
         int port = ((InetSocketAddress) server.getLocalAddress()).getPort();
         ServerListener listener = new ServerListener(server);
         SocketChannel client = null;
@@ -142,9 +139,6 @@ public class PairSecureBindingTest {
     public void withoutRegistrationTheConnectionIsClosed() throws Exception {
         ServerSocketChannel server = ServerSocketChannel.open();
         server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-        // 生产里共享监听套接字是非阻塞的（accept() 立刻返回 null，靠轮询 + deadline 收尾）；
-        // 这里必须一致，否则 ServerListener 关掉一条坏连接后会卡死在 shared.accept() 上。
-        server.configureBlocking(false);
         int port = ((InetSocketAddress) server.getLocalAddress()).getPort();
         ServerListener listener = new ServerListener(server);
         SocketChannel client = null;
@@ -173,9 +167,6 @@ public class PairSecureBindingTest {
     public void rejectedHeaderIsClosedNotDowngraded() throws Exception {
         ServerSocketChannel server = ServerSocketChannel.open();
         server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-        // 生产里共享监听套接字是非阻塞的（accept() 立刻返回 null，靠轮询 + deadline 收尾）；
-        // 这里必须一致，否则 ServerListener 关掉一条坏连接后会卡死在 shared.accept() 上。
-        server.configureBlocking(false);
         int port = ((InetSocketAddress) server.getLocalAddress()).getPort();
         ServerListener listener = new ServerListener(server);
         SocketChannel client = null;
@@ -215,9 +206,6 @@ public class PairSecureBindingTest {
     public void silentLegacyChannelIsNotHandedOutAsSecure() throws Exception {
         ServerSocketChannel server = ServerSocketChannel.open();
         server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
-        // 生产里共享监听套接字是非阻塞的（accept() 立刻返回 null，靠轮询 + deadline 收尾）；
-        // 这里必须一致，否则 ServerListener 关掉一条坏连接后会卡死在 shared.accept() 上。
-        server.configureBlocking(false);
         int port = ((InetSocketAddress) server.getLocalAddress()).getPort();
         ServerListener listener = new ServerListener(server);
         SocketChannel client = null;
@@ -229,6 +217,28 @@ public class PairSecureBindingTest {
             assertEquals(-1, client.read(ByteBuffer.allocate(1)));
         } finally {
             closeQuietly(client);
+            listener.close();
+            server.close();
+        }
+    }
+
+    /**
+     * 构造之后监听套接字必须是非阻塞的。
+     *
+     * <p>这是条**隐式约定**，以前靠调用方记得设：忘了设的症状不是报错，而是"关掉一条被拒的
+     * 连接之后，下一条电脑再也连不进来"（卡死在 accept() 上）。现在由构造负责，
+     * 这条用例守住"以后谁把它改回阻塞"。
+     */
+    @Test
+    public void constructorForcesNonBlockingSharedSocket() throws Exception {
+        ServerSocketChannel server = ServerSocketChannel.open();
+        server.bind(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0));
+        server.configureBlocking(true); // 故意先设成阻塞
+        ServerListener listener = new ServerListener(server);
+        try {
+            assertTrue("构造之后必须是非阻塞的", listener.isSharedNonBlocking());
+            assertTrue(!server.isBlocking());
+        } finally {
             listener.close();
             server.close();
         }

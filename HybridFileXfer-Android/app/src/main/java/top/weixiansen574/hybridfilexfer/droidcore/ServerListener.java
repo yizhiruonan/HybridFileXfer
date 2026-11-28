@@ -124,8 +124,25 @@ public class ServerListener implements AutoCloseable {
     private int transfersWanted = 0;
     private static final int MAX_SPARE = 16;
 
-    public ServerListener(ServerSocketChannel shared) {
+    /**
+     * 挂上分类器。
+     *
+     * <p><b>监听套接字必须是非阻塞的</b>，所以这里显式设一次（已经是非阻塞时是幂等操作，
+     * 不改变现有行为）：{@link #accept(long)} 靠 {@code accept()} 立刻返回 null 来轮询，
+     * 再用 deadline 收尾。若套接字是阻塞的，一条被拒的连接处理完之后就会**卡死在
+     * accept() 上** —— 这种卡不抛异常、不打日志，表现只是"下一条电脑连不进来"，
+     * 排查时会一路怀疑网络。以前这是个隐式约定（靠调用方记得设），现在是构造的一部分。
+     */
+    public ServerListener(ServerSocketChannel shared) throws IOException {
         this.shared = shared;
+        if (shared.isBlocking()) {
+            shared.configureBlocking(false);
+        }
+    }
+
+    /** 监听套接字是否处于本类要求的非阻塞模式（用例用它守住这条隐式约定）。 */
+    public boolean isSharedNonBlocking() {
+        return !shared.isBlocking();
     }
 
     /**
