@@ -591,6 +591,18 @@ mod tests {
         }
     }
 
+    /// 对端**一个字节都不给**就关连接（真机上正好 20.0 秒那次）：必须折成 `Io`，而不是
+    /// `Timeout`。这条映射是判断「谁先动的手」的唯一依据 —— 真机上已经因此误判过一次，
+    /// 把平板的等待到点当成了电脑的读超时。走这条路径时也会打一行
+    /// `配对：读对端消息头失败 —— kind=… raw=…`，那是下一轮真机的判据。
+    #[test]
+    fn silent_close_is_io_not_timeout() {
+        let empty: &[u8] = &[];
+        let err = read_message(&mut &empty[..]).unwrap_err();
+        assert_eq!(err, PairError::Io, "对端静默关闭 = Io（读取错误），不是本机超时");
+        assert_ne!(err, PairError::Timeout, "折成 Timeout 就会冤枉本机预算");
+    }
+
     /// proto 版本不一致 → Version（给用户的话是"两端消息格式不一致，请升级"）。
     #[test]
     fn pair_proto_mismatch_is_version_error() {
