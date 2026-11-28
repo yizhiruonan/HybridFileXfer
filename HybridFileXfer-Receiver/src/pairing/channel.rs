@@ -168,12 +168,17 @@ pub fn channel_record_keys(
     csalt: &Csalt,
     nprefix_c2s: [u8; 4],
     nprefix_s2c: [u8; 4],
+    conn_seq: u32,
 ) -> PairResult<(RecordKey, RecordKey)> {
     let key = kdf::channel_key(prk, cid, name, csalt)?;
     // 两个方向各自的 nonce 前缀是分开派生的（§5.13.7），所以同一把通道密钥
-    // 在两个方向上也不会撞 nonce。
-    let up = RecordKey::new(&key, nprefix_c2s, cid, 0)?;
-    let down = RecordKey::new(&key, nprefix_s2c, cid, 1)?;
+    // 在两个方向上也不会撞 nonce。**这条路的前提就是「两个前缀真的不同」**，
+    // 没有用例守着的话，早晚会有人把两个前缀写成同一个值 —— 那时同一把密钥、
+    // 同一个计数器、同一个方向前缀就凑成 nonce 复用（AES-GCM 直接泄明文）。
+    //
+    // conn_seq 进 AAD：它是 HFXT 报头里唯一「改了不会在别处失败」的字段。
+    let up = RecordKey::new_bound(&key, nprefix_c2s, cid, 0, conn_seq)?;
+    let down = RecordKey::new_bound(&key, nprefix_s2c, cid, 1, conn_seq)?;
     Ok((up, down))
 }
 
@@ -197,7 +202,7 @@ mod tests {
 
     /// 把一段明文按给定 csalt 加成一条记录的线上字节。
     fn seal_with(prk: &[u8], csalt: &Csalt, plain: &[u8]) -> Vec<u8> {
-        let (up, _down) = channel_record_keys(prk, 5, b"wlan0#2", csalt, prefix().0, prefix().1)
+        let (up, _down) = channel_record_keys(prk, 5, b"wlan0#2", csalt, prefix().0, prefix().1, 1)
             .unwrap();
         let mut wire = Vec::new();
         {
@@ -224,7 +229,7 @@ mod tests {
 
         // 第二轮连接的一条记录，用第一轮的密钥解：必须失败。
         let wire = seal_with(&prk, &c2, b"second connection");
-        let (old_up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &c1, prefix().0, prefix().1)
+        let (old_up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &c1, prefix().0, prefix().1, 1)
             .unwrap();
         let mut reader = RecordReader::new(&wire[..], old_up);
         let mut got = Vec::new();
@@ -236,7 +241,7 @@ mod tests {
         );
 
         // 顺带确认：用第二轮的密钥能正常解开。
-        let (new_up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &c2, prefix().0, prefix().1)
+        let (new_up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &c2, prefix().0, prefix().1, 1)
             .unwrap();
         let mut reader = RecordReader::new(&wire[..], new_up);
         let mut got = Vec::new();
@@ -283,7 +288,7 @@ mod tests {
     fn counter_rollback_is_rejected() {
         let prk = kat_prk();
         let salt: Csalt = [0x33u8; CSALT_LEN];
-        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1)
+        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1, 1)
             .unwrap();
         let mut wire = Vec::new();
         {
@@ -302,7 +307,7 @@ mod tests {
         rolled.extend_from_slice(&wire[..first_len]);
         assert_eq!(rolled.len(), wire.len());
 
-        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1)
+        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1, 1)
             .unwrap();
         let mut reader = RecordReader::new(&rolled[..], up);
         let mut got = Vec::new();
@@ -352,7 +357,7 @@ mod tests {
     fn up_and_down_directions_use_different_prefixes() {
         let prk = kat_prk();
         let salt: Csalt = [9u8; CSALT_LEN];
-        let (up, down) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1)
+        let (up, down) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1, 1)
             .unwrap();
         // 同一段明文、同一把密钥，两个方向的密文必须不同（前缀不同 ⇒ nonce 不同）。
         let mut a = Vec::new();
@@ -395,6 +400,7 @@ mod tests {
             &salt,
             keys.nprefix_c2s,
             keys.nprefix_s2c,
+            1,
         )
         .unwrap();
         let mut wire = Vec::new();
@@ -422,7 +428,7 @@ mod tests {
         let salt1 = generator.next_salt(&rng).unwrap();
         rejector.accept(&salt1).unwrap();
         sequences.accept(1).unwrap();
-        let (up1, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt1, prefix().0, prefix().1)
+        let (up1, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt1, prefix().0, prefix().1, 1)
             .unwrap();
         let mut reader = RecordReader::new(&[][..], up1);
         let mut got = Vec::new();
@@ -436,7 +442,7 @@ mod tests {
         rejector.accept(&salt2).unwrap();
         sequences.accept(2).unwrap();
         let wire = seal_with(&prk, &salt2, b"after reconnect");
-        let (up2, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt2, prefix().0, prefix().1)
+        let (up2, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt2, prefix().0, prefix().1, 1)
             .unwrap();
         let mut reader = RecordReader::new(&wire[..], up2);
         let mut got = Vec::new();
@@ -470,7 +476,7 @@ mod tests {
 
         let prk = kat_prk();
         let salt: Csalt = [0x44u8; CSALT_LEN];
-        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1)
+        let (up, _) = channel_record_keys(&prk, 5, b"wlan0#2", &salt, prefix().0, prefix().1, 1)
             .unwrap();
         let mut writer = RecordWriter::new(sock, up);
         // 每次 1 MiB（单条记录上限之内）：几轮之后一定会撞上 RST。

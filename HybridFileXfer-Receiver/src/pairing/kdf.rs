@@ -312,3 +312,26 @@ mod tests {
         assert_ne!(a, b);
     }
 }
+
+#[cfg(test)]
+mod independence_tests {
+    //! 一把密钥 + 两个方向前缀是安全的，**前提是前缀真的不同**。
+    //!
+    //! 传输通道不用「两个方向两把密钥」，而是同一把通道密钥配两个方向前缀 + AAD 里的 dir。
+    //! 这条设计只有在前缀确实不同时才成立；没有用例守着的话，早晚有人把两个前缀写成同一个值，
+    //! 那时同一把密钥、同一个计数器、同一个前缀就凑成 nonce 复用（AES-GCM 直接泄明文）。
+
+    use super::*;
+
+    fn handshake() -> DerivedKeys {
+        let t = transcript(b"hello-body", b"reply-body");
+        derive(&[0x42u8; 32], &t).unwrap()
+    }
+
+    #[test]
+    fn the_two_directions_never_share_a_key_or_a_prefix() {
+        let keys = handshake();
+        assert_ne!(keys.c2s, keys.s2c, "两个方向共用一把密钥");
+        assert_ne!(keys.nprefix_c2s, keys.nprefix_s2c, "两个方向的前缀相同 —— 会撞 nonce");
+    }
+}

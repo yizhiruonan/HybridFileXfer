@@ -42,12 +42,35 @@ pub struct RecordKey {
     cid: u8,
     /// 方向：0 = 电脑→手机，1 = 手机→电脑。
     dir: u8,
+    /// 这条连接在 HFXT 报头里报的 `conn_seq`（控制通道恒为 0）。
+    ///
+    /// 它**必须**进 AAD，见 `aad()` 的注释 —— 报头里别的字节改了都会在别处失败，
+    /// 只有它改了哪儿都不报错。
+    conn_seq: u32,
 }
 
 impl RecordKey {
+    /// 控制通道用：没有 HFXT 报头，`conn_seq` 记 0。
     pub fn new(key: &[u8; 32], prefix: [u8; 4], cid: u8, dir: u8) -> PairResult<RecordKey> {
+        RecordKey::new_bound(key, prefix, cid, dir, 0)
+    }
+
+    /// 传输通道用：把这条连接在 HFXT 报头里报过的 `conn_seq` 一起钉进 AAD。
+    pub fn new_bound(
+        key: &[u8; 32],
+        prefix: [u8; 4],
+        cid: u8,
+        dir: u8,
+        conn_seq: u32,
+    ) -> PairResult<RecordKey> {
         let unbound = UnboundKey::new(&aead::AES_256_GCM, key).map_err(|_| PairError::BadRecord)?;
-        Ok(RecordKey { aead: LessSafeKey::new(unbound), prefix, cid, dir })
+        Ok(RecordKey {
+            aead: LessSafeKey::new(unbound),
+            prefix,
+            cid,
+            dir,
+            conn_seq,
+        })
     }
 
     fn nonce(&self, counter: u64) -> [u8; 12] {
@@ -57,13 +80,23 @@ impl RecordKey {
         nonce
     }
 
-    /// AAD = {type, len, cid, dir}，len 是**密文**长度（明文 + 16）。
-    fn aad(&self, cipher_len: usize) -> [u8; 7] {
-        let mut aad = [0u8; 7];
+    /// AAD = {type, len, cid, conn_seq, dir}，len 是**密文**长度（明文 + 16）。
+    ///
+    /// **为什么加 `conn_seq`（而且只加它，不把整段 33 字节报头塞进来）：**
+    /// 报头里被对面信任的字段逐个看一遍就清楚了 ——
+    ///   * `csalt` 参与密钥派生，改了就是解不开，已被派生链认证；
+    ///   * `kcommit` 只是「这条连接大概属于哪条通道」的索引，改错了解不开，同样失败；
+    ///   * 魔术 `HFXT` 是结构校验，改了就当场拒收；
+    ///   * **只有 `conn_seq` 改掉之后哪儿都不报错** —— 它偏偏是重放/重排守卫的唯一依据。
+    /// 所以把「改了不会在别处失败」的那个字段钉进 AAD 才是必要的；其余三个是冗余。
+    /// 冗余会让 AAD 变长（每条记录 +33 字节参与 MAC），但换不来额外保证。
+    fn aad(&self, cipher_len: usize) -> [u8; 11] {
+        let mut aad = [0u8; 11];
         aad[0] = RECORD_TYPE_APP;
         aad[1..5].copy_from_slice(&(cipher_len as u32).to_be_bytes());
         aad[5] = self.cid;
-        aad[6] = self.dir;
+        aad[6..10].copy_from_slice(&self.conn_seq.to_be_bytes());
+        aad[10] = self.dir;
         aad
     }
 }
@@ -82,13 +115,17 @@ pub struct RecordWriter<W: Write> {
     key: RecordKey,
     /// 从 1 开始（文档 §5.13.9）；计数器溢出理论上到不了，但还是判错而不是回绕。
     counter: u64,
-    /// 复用的明文缓冲，避免每写一条就分配一次（控制帧很小但很频繁）。
-    scratch: Vec<u8>,
+    /// 一条记录用的复用缓冲：**头 + 明文 + 标签拼在同一块里**，只分配一次、只写一次。
+    ///
+    /// 原来是 `scratch`（拷一份去加密）再新建 `out`（再拷一份拼头）：每条 1 MiB 记录
+    /// 两次整块拷贝 + 一次分配，实测 1 GiB 的耗时是裸 socket 的 3.2 倍。加密本身没那么贵，
+    /// 贵的是这两次多余的内存搬运。
+    out: Vec<u8>,
 }
 
 impl<W: Write> RecordWriter<W> {
     pub fn new(inner: W, key: RecordKey) -> RecordWriter<W> {
-        RecordWriter { inner, key, counter: 1, scratch: Vec::new() }
+        RecordWriter { inner, key, counter: 1, out: Vec::new() }
     }
 
     pub fn get_ref(&self) -> &W {
@@ -128,24 +165,26 @@ impl<W: Write> Write for RecordWriter<W> {
             h[1..].copy_from_slice(&(cipher_len as u32).to_be_bytes());
             h
         };
-        self.scratch.clear();
-        self.scratch.extend_from_slice(buf);
         let nonce = self.key.nonce(self.counter);
         let aad = self.key.aad(cipher_len);
-        self.key
+
+        // 头 + 明文拼进同一块，然后**就地**加密（从 offset HEADER_LEN 开始），
+        // 标签再追加到尾部 —— 一条记录一次拷贝、一次 write_all。
+        self.out.clear();
+        self.out.reserve(HEADER_LEN + cipher_len);
+        self.out.extend_from_slice(&header);
+        self.out.extend_from_slice(buf);
+        let tag = self
+            .key
             .aead
-            .seal_in_place_append_tag(
+            .seal_in_place_separate_tag(
                 Nonce::assume_unique_for_key(nonce),
                 Aad::from(&aad[..]),
-                &mut self.scratch,
+                &mut self.out[HEADER_LEN..],
             )
             .map_err(|_| seal_err())?;
-
-        // 头和密文分两次 write_all 会多出 5 字节的独立段，所以拼成一次写。
-        let mut out = Vec::with_capacity(HEADER_LEN + cipher_len);
-        out.extend_from_slice(&header);
-        out.extend_from_slice(&self.scratch);
-        self.inner.write_all(&out)?;
+        self.out.extend_from_slice(tag.as_ref());
+        self.inner.write_all(&self.out)?;
 
         self.counter = self
             .counter
@@ -273,12 +312,13 @@ mod tests {
         key
     }
 
+    /// 传输通道的记录密钥：`conn_seq = 1`（HFXT 报头里那条连接的序号，A.6 向量用的就是它）。
     fn kat_c2s(cid: u8) -> RecordKey {
-        RecordKey::new(&kat_key(), hex("f8d52559").try_into().unwrap(), cid, 0).unwrap()
+        RecordKey::new_bound(&kat_key(), hex("f8d52559").try_into().unwrap(), cid, 0, 1).unwrap()
     }
 
     fn kat_s2c(cid: u8) -> RecordKey {
-        RecordKey::new(&kat_key(), hex("7c6ac1ce").try_into().unwrap(), cid, 1).unwrap()
+        RecordKey::new_bound(&kat_key(), hex("7c6ac1ce").try_into().unwrap(), cid, 1, 1).unwrap()
     }
 
     /// 附录 A.6：一条记录的**完整线上字节**必须逐字节等于文档。
@@ -292,7 +332,11 @@ mod tests {
             let mut w = RecordWriter::new(&mut out, kat_c2s(5));
             w.write_all(b"HFX-RECORD-KAT").unwrap();
         }
-        let expected = hex("02             0000001e             66347903c3dbf49e3d2c3b00cdbcf8ade40f9d6edaaf35a027f5f886ca41");
+        // 注意读这两行时要看什么：AAD 加上 conn_seq 之后，**密文部分一个字节都没变**，
+        // 只有末尾 16 字节认证标签变了 —— 这正是「只动了 AAD」的指纹（GCM 的密钥流只由
+        // nonce 决定）。哪天这条向量再变，先看密文有没有变：密文变了说明动的是 nonce 或
+        // 密钥，那是比 AAD 严重得多的改动。
+        let expected = hex("02             0000001e             66347903c3dbf49e3d2c3b00cdbc78c759fb90216af4138a1f3718deb96a");
         assert_eq!(out, expected, "记录的线上字节与附录 A.6 不一致");
         assert_eq!(out.len(), 5 + 30);
     }

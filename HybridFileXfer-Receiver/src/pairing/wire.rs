@@ -29,6 +29,7 @@ use ring::rand::SystemRandom;
 
 use super::handshake::{self, Established, Handshaker, Mode, Timeouts};
 use super::identity::{self, Identity};
+use super::kdf::DerivedKeys;
 use super::message;
 use super::trust::TrustStore;
 use super::{PairError, PairResult};
@@ -142,11 +143,20 @@ pub fn gate() -> Gate {
 ///
 /// `restore` 是 session 自己的握手预算（HANDSHAKE_TIMEOUT，15s）：握手成功之后必须还给它，
 /// 否则后面读限速帧/网卡清单就会用 2s 甚至 180s 的预算 —— 一个"看起来偶尔超时"的怪毛病。
+///
+/// **返回值是「这次连接要不要加密」的唯一依据**：
+///   * `Some(keys)` = 握手成功。调用方必须把 reader/writer 换成 `CtlReader`/`CtlWriter`，
+///     并把 keys 存进会话（传输通道的 HFXT 绑定也要用它）；
+///   * `None` = 开关关着，或对端版本不支持 PAIR。这时**一个字节都不许多**，调用方保持
+///     明文，整条会话与 3.7.1 逐字节一致。
+///
+/// 为什么把 keys 从这里返回、而不是让 session 自己再算一遍：密钥树只该有**一个**来源。
+/// 让调用方另走一道路由，等于把「同一次握手算出两棵树」的机会摆在代码里。
 pub fn intercept_control_handshake<H: Handshaker>(
     io: &mut H,
     peer_version: i32,
     restore: Duration,
-) -> io::Result<()> {
+) -> io::Result<Option<DerivedKeys>> {
     intercept_at(io, gate(), peer_version, restore, &pairing_dir())
 }
 
@@ -156,12 +166,12 @@ fn intercept_at<H: Handshaker>(
     peer_version: i32,
     restore: Duration,
     dir: &Path,
-) -> io::Result<()> {
+) -> io::Result<Option<DerivedKeys>> {
     // ---- 纪律 1：开关关 = 一字不差 ----
     // 这里必须**立刻**返回：不 create_dir、不读身份/信任表、不改超时、不写一个字节。
     // 3.7.1 的字节流不允许因为"多了个功能"而多出任何东西。
     if !gate.enabled {
-        return Ok(());
+        return Ok(None);
     }
     // ---- 能力门禁：版本说了算，开关不算 ----
     //
@@ -172,15 +182,22 @@ fn intercept_at<H: Handshaker>(
             "对端协议 {}，不支持配对（需 {} 以上），本次按明文连接",
             peer_version, PAIR_MIN_VERSION
         ));
-        return Ok(());
+        return Ok(None);
     }
     match run(io, gate, restore, dir) {
-        Ok(()) => Ok(()),
+        // 握手成功 = 这次连接从下一条消息起必须走记录层。keys 交给调用方，
+        // 这里不持有：本函数返回之后它就不该再有任何"忘记关掉加密"的机会。
+        Ok(keys) => Ok(Some(keys)),
         Err(err) => Err(to_io_error(err)),
     }
 }
 
-fn run<H: Handshaker>(io: &mut H, gate: Gate, restore: Duration, dir: &Path) -> PairResult<()> {
+fn run<H: Handshaker>(
+    io: &mut H,
+    gate: Gate,
+    restore: Duration,
+    dir: &Path,
+) -> PairResult<DerivedKeys> {
     let (identity, mut trust) = load_state(dir)?;
     let rng = SystemRandom::new();
     // 生产值：auth_reply/auth_confirm 2s、pair_pending 180s、abort_drain 500ms。
@@ -191,7 +208,9 @@ fn run<H: Handshaker>(io: &mut H, gate: Gate, restore: Duration, dir: &Path) -> 
     io.set_rw_timeout(restore).map_err(PairError::from)?;
     persist(io, &mut trust, &done)?;
     crate::log::info(&format!("安全配对：{}", done.summary()));
-    Ok(())
+    // 信任表写成功之后才把密钥交出去：存不下来 = 这次配对作废（persist 里已经 ABORT），
+    // 不能出现「手机上记着已配对、电脑却什么都没留下」的半边状态。
+    Ok(done.keys)
 }
 
 /// 写信任表。**只有首次配对才加设备**，已配对的只更新 last_seen。

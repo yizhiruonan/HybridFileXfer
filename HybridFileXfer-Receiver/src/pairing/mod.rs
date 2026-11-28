@@ -12,13 +12,16 @@
 //!    关闭时协议行为与 3.7.1（`VERSION_CODE = 309`）完全一致，
 //!    这样真机上一旦出问题，改配置就能退回，不用回滚代码。
 
+pub mod bind;
 pub mod channel;
+pub mod channel_open;
 pub mod ecdh;
 pub mod handshake;
 pub mod identity;
 pub mod kdf;
 pub mod message;
 pub mod record;
+pub mod stream;
 pub mod trust;
 pub mod wire;
 

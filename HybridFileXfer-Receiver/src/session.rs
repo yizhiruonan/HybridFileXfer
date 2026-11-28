@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::log;
+use crate::pairing::stream::DataChannel;
 use crate::proto::{self, controller, current_file_system, transfer, BLOCK_SIZE};
 use crate::queue;
 use crate::receiver::Receiver;
@@ -19,6 +20,23 @@ use crate::util;
 /// 同一个局域网里 1.5 秒还连不上的通道，多半本来就不通
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 控制通道在记录层里的 cid（文档 §5.13.9：控制通道固定 0xFF，传输通道用 0..n）。
+const CONTROL_CHANNEL_CID: u8 = 0xFF;
+
+/// 记录层/配对的错误 → io::Error。
+///
+/// 不能一股脑变成 `Other`：调用方（引擎的重试逻辑、界面文案）靠 `InvalidData` 区分
+/// 「对端有问题，别急着重试」和「本机出了问题，可以重试」。
+fn pair_to_io(err: crate::pairing::PairError) -> io::Error {
+    let kind = match err {
+        crate::pairing::PairError::Timeout => io::ErrorKind::TimedOut,
+        crate::pairing::PairError::Io => io::ErrorKind::Other,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, format!("{}", err.msg_zh()))
+}
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 多久没收到手机的心跳就当它已经走了。
 ///
@@ -123,9 +141,19 @@ impl Drop for WebGrant {
 pub struct Session {
     /// 本会话对应的手机串号（多设备时用于对待发送队列分流）
     pub device: String,
-    reader: TcpStream,
-    writer: TcpStream,
-    transfers: Vec<(String, TcpStream)>,
+    /// 控制通道读/写端：开关关着时是透明包装（= 原来的 TcpStream），打开时走记录层。
+    ///
+    /// 换成包装类型而不是在每处调用点分支：`Session` 里有一百多处 proto 读写，
+    /// 分散分支等于在最稳定的代码里撒一百个 if，而且"漏了一处"只会表现为抓包才看得见。
+    reader: crate::pairing::stream::CtlReader,
+    writer: crate::pairing::stream::CtlWriter,
+    transfers: Vec<(String, DataChannel)>,
+    /// 会话级配对密钥，只在开关打开且握手成功时有值。
+    ///
+    /// 建连循环里它能从局部变量借到，可 `rebuild_transfers` 要等到「用户点取消」
+    /// 那一刻才跑 —— 那时 `connect` 的栈早没了，而 `paired_keys` 在控制通道构造时
+    /// 就已经被 move 走。密钥只有存在 Session 里，重建出来的通道才可能还是加密的。
+    pairing_keys: Option<crate::pairing::kdf::DerivedKeys>,
     /// 传输期间"偷看"控制通道时读到的、暂不处理的指令：
     /// 传输结束后由主循环按原顺序继续处理
     pending_opcode: Option<i16>,
@@ -264,11 +292,55 @@ impl Session {
         // 所以此刻对端版本就是本机版本 —— "能不能发 PAIR"这个能力判定只需要这一个数：
         // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
         let peer_version = proto::VERSION_CODE;
-        crate::pairing::wire::intercept_control_handshake(
+        // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
+        // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支，字节与 3.7.1 一致。
+        let paired_keys = crate::pairing::wire::intercept_control_handshake(
             &mut reader,
             peer_version,
             HANDSHAKE_TIMEOUT,
         )?;
+
+        // 下面的 match 会把 paired_keys move 进控制通道，而传输通道（建连循环和
+        // 之后的 rebuild_transfers）同样需要它 —— 因此在这里留一份会话级的副本。
+        let session_keys = paired_keys.clone();
+
+        // ---- 从这一行起，控制通道的每个字节都要走记录层（IS-4） ----
+        //
+        // 位置在限速帧之前不是随意的：限速、网卡清单、通道确认都是「配对之后」的流量，
+        // 少包一帧就是「加密一半」—— 而那在半加密状态下从日志上看一模一样。
+        let (mut reader, mut writer) = match paired_keys {
+            Some(keys) => {
+                // 读方向是手机→电脑（dir=1），写方向是电脑→手机（dir=0）；
+                // 两个方向的 nonce 前缀由握手派生，绝不许相同（§5.13.7）。
+                let read_key = crate::pairing::record::RecordKey::new(
+                    &keys.s2c,
+                    keys.nprefix_s2c,
+                    CONTROL_CHANNEL_CID,
+                    1,
+                )
+                .map_err(pair_to_io)?;
+                let write_key = crate::pairing::record::RecordKey::new(
+                    &keys.c2s,
+                    keys.nprefix_c2s,
+                    CONTROL_CHANNEL_CID,
+                    0,
+                )
+                .map_err(pair_to_io)?;
+                log::info("控制通道已加密（AES-256-GCM 记录层，cid=0xFF）");
+                (
+                    crate::pairing::stream::CtlReader::secure(reader, read_key)
+                        .map_err(pair_to_io)?,
+                    crate::pairing::stream::CtlWriter::secure(writer, write_key)
+                        .map_err(pair_to_io)?,
+                )
+            }
+            // 开关关着：这两个包装是纯转发，线上字节与 3.7.1 完全一致（有整条流的
+            // 基线用例守着，见 control_stream_fixture 模块）。
+            None => (
+                crate::pairing::stream::CtlReader::plain(reader),
+                crate::pairing::stream::CtlWriter::plain(writer),
+            ),
+        };
         // ---- 307：双端限速协商 ----
         //
         // 位置刻意选在「版本匹配」之后：版本不匹配时这一对帧不交换，
@@ -281,8 +353,8 @@ impl Session {
         // 定下来之后两端都存这个数、都按这个数跑，界面上显示的也是它 ——
         // 以前是「电脑写 20、手机写 5，实际跑 5，但两边界面各写各的」。
         let local_limit_mb = crate::ratelimit::configured_mb();
-        proto::write_i32(&mut w, local_limit_mb)?;
-        w.flush()?;
+        proto::write_i32(&mut writer, local_limit_mb)?;
+        writer.flush()?;
         // 手机读完会把它认下来的共用值写回来（可能等于它自己的值）。
         let shared_mb = proto::read_i32(&mut reader)?;
         // adopt 内部含 set_limit（会 reset_window），这里不用再调一次。
@@ -420,9 +492,14 @@ impl Session {
             slots
         });
 
+        // cid 是「手机报的网卡清单」里的下标，不是 transfers 里的位置：清单中连不上被跳过的
+        // 网卡会让后者的下标整体前移，两端算出来的通道号就对不上了。
+        // 所以这里留一份完整清单，循环里只按名字查下标（interfaces 随后会被移进 Session）。
+        let all_names: Vec<String> = interfaces.iter().map(|i| i.name.clone()).collect();
+
         // A writer/reader dedicated to the control channel: the "channel connected"
         // flags are exchanged there, not on the transfer channels.
-        let mut transfers: Vec<(String, TcpStream)> = Vec::with_capacity(interfaces.len());
+        let mut transfers: Vec<(String, DataChannel)> = Vec::with_capacity(interfaces.len());
         let mut cw = writer.try_clone()?;
         for (index, attempt) in plan.iter().enumerate() {
             let outcome = results[index].take();
@@ -468,7 +545,30 @@ impl Session {
             proto::write_utf(&mut cw, &attempt.name)?;
             let accepted = proto::read_bool(&mut reader)?;
             if accepted {
-                transfers.push((attempt.name.clone(), stream));
+                // 唯一决策点：开关关着时 open_transfer_channel 原样返回明文通道（3.7.1 基线），
+                // 打开时发 HFXT 报头并接管记录层。这里直接写 DataChannel::plain 就等于
+                // 「只加密控制通道」—— 那正是本次要收口的那半截活（而且它在 pairing 之外
+                // 根本不可见，写错了是编译错误，不是线上才发现的明文）。
+                let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &attempt.name)
+                {
+                    Some(cid) => cid,
+                    None => {
+                        // 名字来自 interfaces，理论上查得到；真查不到也不 panic（一条通道配错
+                        // 不该拖垮整次连接），但必须说出来，否则表现只是「这条通道解不开」。
+                        log::warn(&format!(
+                            "网卡清单里找不到传输通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                            attempt.name
+                        ));
+                        0
+                    }
+                };
+                let ch = crate::pairing::channel_open::open_transfer_channel(
+                    session_keys.as_ref(),
+                    &attempt.name,
+                    cid,
+                    stream,
+                );
+                transfers.push((attempt.name.clone(), ch));
             } else {
                 log::warn(&format!(
                     "the phone refused the transfer channel {} ({})",
@@ -505,6 +605,23 @@ impl Session {
             ));
         }
 
+        // 数据通道的加密与否到这时才定下来，所以这句话只能放在这里。条数按 is_secure()
+        // 实算而不是 transfers.len()：某条通道绑定失败会退回明文，报「N 条已绑定」时必须
+        // 把退回的那几条单独说出来，否则这一行本身就是假话。
+        if session_keys.is_some() {
+            let bound = transfers.iter().filter(|(_, ch)| ch.is_secure()).count();
+            log::info(&format!(
+                "数据通道已绑定记录层（{} 条通道，cid 见各通道『绑定通道』日志）",
+                bound
+            ));
+            if bound < transfers.len() {
+                log::warn(&format!(
+                    "有 {} 条传输通道退回明文（见上面『绑定通道 … 失败，退回明文』）",
+                    transfers.len() - bound
+                ));
+            }
+        }
+
         reader.set_read_timeout(Some(IDLE_TIMEOUT))?;
         reader.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -520,6 +637,8 @@ impl Session {
             reader,
             writer,
             transfers,
+            // 手里这一份就是 rebuild_transfers 唯一的密钥来源（它拿不到 connect 的局部变量）
+            pairing_keys: session_keys.clone(),
             pending_opcode: None,
             pending_receive: false,
             pending_resume: None,
@@ -567,7 +686,8 @@ impl Session {
     /// 会原样留在流里，不会吃掉块头（传输中本来也不调用这个方法）。
     fn prune_dead_transfers(&mut self) {
         // 传输期间**一律不探**。理由不是"偷字节"（peek 不消费数据），而是
-        // peer_closed 会临时把 socket 切成非阻塞：非阻塞标志是**整条连接**的属性，
+        // 探活（DataChannel::peer_closed → stream::probe_closed）会临时把 socket 切成非阻塞：
+        // 非阻塞标志是**整条连接**的属性，
         // 而传输线程拿的是 try_clone 出来的同一个 socket —— 探活那一瞬如果传输线程
         // 正在读写同一 fd，它会拿到 WouldBlock，被当成传输错误（真机表现是偶发
         // "通道异常"、甚至整单失败，且只在空闲探活的节拍上出现，极难复现）。
@@ -580,13 +700,15 @@ impl Session {
             return;
         }
         self.last_channel_probe = Instant::now();
-        let mut alive: Vec<(String, TcpStream)> = Vec::with_capacity(self.transfers.len());
+        let mut alive: Vec<(String, DataChannel)> = Vec::with_capacity(self.transfers.len());
         let mut dead: Vec<String> = Vec::new();
         for (name, stream) in std::mem::take(&mut self.transfers) {
-            if peer_closed(&stream) {
+            // 判据只有 stream::probe_closed 一份（控制循环和传输线程共用），
+            // 两处一旦分叉就会出现「控制循环认为断了、传输线程认为还活着」。
+            if stream.peer_closed() {
                 dead.push(name);
                 // 关掉它：手机端那边下一次写会立刻失败，就不用等我们自己发现
-                crate::netif::abort(&stream);
+                stream.abort();
             } else {
                 alive.push((name, stream));
             }
@@ -808,7 +930,7 @@ impl Session {
         //   这里再关一次是幂等的，覆盖"线程已经正常 EOF 退出"的情形。）
         let old_transfers = std::mem::take(&mut self.transfers);
         for (_, stream) in old_transfers.iter() {
-            crate::netif::abort(stream);
+            stream.abort();
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         drop(old_transfers);
@@ -857,6 +979,10 @@ impl Session {
         let _ = self
             .reader
             .set_read_timeout(Some(Duration::from_millis(200)));
+        // 重建时的 cid 同样必须是「手机报的网卡清单」下标 —— 这里不能用上面那份 names：
+        // 它是上一轮**连上的**通道名，中间被跳过的网卡不在里面，下标会比清单里小。
+        // 那正是「取消重连后某条通道莫名其妙解不开」的来源，所以从 interfaces 重新取。
+        let all_names: Vec<String> = self.interfaces.iter().map(|i| i.name.clone()).collect();
         // 先把「名字 → 目标地址」整批算出来：下面要预连接，握手循环里还要用同一份。
         let plan: Vec<(String, SocketAddr, Option<IpAddr>)> = names
             .into_iter()
@@ -901,7 +1027,7 @@ impl Session {
             }
             pre.push(stream);
         }
-        let mut rebuilt: Vec<(String, TcpStream)> = Vec::with_capacity(plan.len());
+        let mut rebuilt: Vec<(String, DataChannel)> = Vec::with_capacity(plan.len());
         for (index, (name, target, bind)) in plan.into_iter().enumerate() {
             let mut prepared = pre[index].take();
             // 为什么这里要允许「重连一次」：手机端从收到 CANCEL 到真正进入重建握手，
@@ -1045,7 +1171,28 @@ impl Session {
                         name,
                         channel_started.elapsed().as_millis()
                     ));
-                    rebuilt.push((name.clone(), stream));
+                    // 和建连循环走同一个决策点：重建出来的通道必须和第一次连上的那种同样
+                    // 加密，否则就成了「取消一次之后悄悄变明文」。密钥取自 self —— 这个
+                    // &mut self 方法原来根本拿不到它（这就是它非要存进 Session 的原因）。
+                    let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
+                        Some(cid) => cid,
+                        None => {
+                            log::warn(&format!(
+                                "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                                name
+                            ));
+                            0
+                        }
+                    };
+                    rebuilt.push((
+                        name.clone(),
+                        crate::pairing::channel_open::open_transfer_channel(
+                            self.pairing_keys.as_ref(),
+                            &name,
+                            cid,
+                            stream,
+                        ),
+                    ));
                     break;
                 }
                 if attempt == 0 {
@@ -3077,14 +3224,44 @@ enum ChannelEnd {
 ///
 /// 这里把「等 120 秒」换成了「每 50 毫秒看一眼取消标志」，顺带把「多久没有任何
 /// 进展就当连接死了」也管起来（语义和原来的读超时一致）。
-struct TransferReader<'a> {
-    stream: &'a mut TcpStream,
+/// 传输线程只用到「读」外加两件套：探活（peek）和中止（shutdown）。
+///
+/// 抽成 trait 是为了让 `TransferReader` 同时能包 `TcpStream`（明文通道）和 `DataChannel`
+/// （绑了记录层的通道）：泛型参数只写 `Read` 不够 —— peek/shutdown 不在 `Read` 里；
+/// 而写死 `TcpStream` 就等于加密通道永远接不进来。
+trait ChannelIo: Read {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn shutdown_channel(&mut self) -> io::Result<()>;
+}
+
+impl ChannelIo for TcpStream {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.peek(buf)
+    }
+
+    fn shutdown_channel(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+impl ChannelIo for DataChannel {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.peek(buf)
+    }
+
+    fn shutdown_channel(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+struct TransferReader<'a, R: ChannelIo + ?Sized> {
+    stream: &'a mut R,
     stall: Duration,
     last_progress: Instant,
 }
 
-impl<'a> TransferReader<'a> {
-    fn new(stream: &'a mut TcpStream, stall: Duration) -> Self {
+impl<'a, R: ChannelIo + ?Sized> TransferReader<'a, R> {
+    fn new(stream: &'a mut R, stall: Duration) -> Self {
         TransferReader {
             stream,
             stall,
@@ -3094,11 +3271,11 @@ impl<'a> TransferReader<'a> {
 
     /// peek 不消费数据，只是把还没处理的那几个字节打出来（日志用）
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.peek(buf)
+        self.stream.peek_channel(buf)
     }
 }
 
-impl Read for TransferReader<'_> {
+impl<R: ChannelIo + ?Sized> Read for TransferReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if crate::control::cancelled() {
@@ -3108,7 +3285,7 @@ impl Read for TransferReader<'_> {
                 // 这里**不能**用 ErrorKind::Interrupted：Read::read_exact 的默认实现
                 // 会把它当成「系统调用被打断」重新再读一遍，取消就又被吞掉了
                 // （第一版就是这么写的，线程照样卡在帧体里到 120 秒超时）。
-                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                let _ = self.stream.shutdown_channel();
                 return Err(io::Error::new(io::ErrorKind::Other, "cancelled by user"));
             }
             match self.stream.read(buf) {
@@ -3134,7 +3311,7 @@ impl Read for TransferReader<'_> {
 }
 
 fn read_transfer_channel(
-    mut stream: TcpStream,
+    mut stream: DataChannel,
     receiver: Arc<Receiver>,
     channel: u8,
 ) -> io::Result<ChannelEnd> {
@@ -3372,43 +3549,9 @@ fn ip_from_bytes(bytes: &[u8]) -> io::Result<IpAddr> {
     }
 }
 
-/// 这条 TCP 连接的对端还在不在（空闲探活用）。
-///
-/// 只做「非阻塞地看一眼」，绝不吃掉数据：先看有没有字节在队（有 = 活着，而且此刻
-/// 去读就会把块头偷走 1 字节，传输整条错位），没有才用非阻塞读判 EOF。
-/// 读完把 socket 恢复成阻塞 + 原来的读超时，调用方接着用。
-///
-/// 判定口径和手机端 hasDeadChannel() 一致：读返回 -1（对端 FIN）或任何异常都当已断。
-/// 注意 TCP 的半开状态（对端掉电、RST 还没到）这里看不出来 —— 那要靠控制通道的
-/// 12 秒心跳来兜，两者合起来才覆盖完整。
-fn peer_closed(stream: &TcpStream) -> bool {
-    // 用「非阻塞 + peek」而不是「1ms 读超时 + peek」。
-    //
-    // 为什么：Windows 上 SO_RCVTIMEO 对某些连接不生效 —— 真机实测
-    // set_read_timeout(1ms) 返回 Ok，紧接着的 peek 却阻塞了 **30299ms**
-    //（一直卡到手机端 30 秒控制通道超时、主动关掉连接才返回 Ok(0)）。
-    // 这一卡把整个控制循环按住了，手机那边的暂停同步跟着超时，于是每 30 秒
-    // 断一次、重连一次。非阻塞模式没有这个坑：peek 立刻返回 WouldBlock。
-    if stream.set_nonblocking(true).is_err() {
-        // 连模式都改不了，这条连接不能信了
-        return true;
-    }
-    let mut probe = [0u8; 1];
-    let closed = match stream.peek(&mut probe) {
-        // 有数据在队：通道活着（数据没被消费，留给传输线程）
-        Ok(n) if n > 0 => false,
-        // peek 返回 0 = 对端已经关了（FIN 到了）
-        Ok(_) => true,
-        // WouldBlock = 连接还在、只是没数据
-        Err(ref e) if is_timeout(e) => false,
-        // 其它错误（reset / 管道断 / 已关闭）一律当成断了
-        Err(_) => true,
-    };
-    // 恢复阻塞模式：后续传输线程按阻塞语义（+ TRANSFER_TIMEOUT）读写
-    let _ = stream.set_nonblocking(false);
-    closed
-}
-
+// 探活只有一个实现：`pairing::stream::probe_closed`（`DataChannel::peer_closed` 也转发到它）。
+// 原来这里自己抄了一份，和记录层那份重复 —— 两份一旦分叉，就会出现「控制循环认为断了、
+// 传输线程认为还活着」这种最难查的状态，所以旧的这份删掉，别再抄回来。
 fn is_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -4546,7 +4689,7 @@ fn collect_send_tasks(
 
 /// 一个通道的发送循环：按分段计划不断领任务，全部发完就写 EOF
 fn send_channel(
-    mut stream: std::net::TcpStream,
+    mut stream: DataChannel,
     me: usize,
     tasks: Arc<Vec<SendTask>>,
     plan: Arc<Mutex<SendPlan>>,
@@ -4593,8 +4736,8 @@ fn resume_has_block(bits: &[u8], index: u32) -> bool {
 }
 
 /// 发一条任务（文件夹 / 一个文件块），返回这一块写了多少字节
-fn send_task(
-    stream: &mut std::net::TcpStream,
+fn send_task<W: Write>(
+    stream: &mut W,
     task: &SendTask,
     sent: &AtomicU64,
     channel: u8,
@@ -4629,7 +4772,9 @@ fn send_task(
                     return Err(e);
                 }
             };
-            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            // 写端从 `TcpStream` 换成了泛型 `W: Write`：`write_all`/`flush` 由 trait bound
+            // 提供，所以这里不再需要 `Write as _`（留着就是一条 unused import 警告）。
+            use std::io::{Read as _, Seek as _, SeekFrom};
             if let Err(e) = file.seek(SeekFrom::Start(*index as u64 * BLOCK_SIZE)) {
                 let _ = proto::write_i16(stream, transfer::END_OF_READ_ERROR);
                 return Err(e);
@@ -4927,5 +5072,169 @@ mod bugfix_tests {
         assert!(file.exists());
         discard_received(&[file.clone()]);
         assert!(!file.exists());
+    }
+}
+
+#[cfg(test)]
+mod control_stream_fixture {
+    //! 控制通道字节流的整条基线（不只是握手那几帧）。
+    //!
+    //! 为什么要有它：记录层包装（CtlReader/CtlWriter）会改动控制通道的**每一条**读写路径。
+    //! 开关关着时它们必须是纯转发 —— 这一条不能靠读代码时觉得「应该没变」，只能靠
+    //! 「录一次、之后逐字节比」。`testdata/control-stream-baseline.hex` 是 3.7.1 行为下
+    //! 录下来的那一份，改任何一处字节它都会红。
+    //!
+    //! 录制范围：首帧 → 版本 → 限速 → 网卡清单 → 通道握手 → 块大小 → 文件系统 id，
+    //! 即 Session::connect 里电脑在控制通道上写出去的全部字节。
+
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// 限速是**全局**量，这些用例会读它，所以要跟别的用例串行。
+    fn rate_serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 边读边抄：mock 手机能拿到的只有它读到的，抄下来的才是电脑真写出去的字节。
+    ///
+    /// 不能「用 proto::read_* 读完再按格式拼回去」—— 那样拼的是我以为它写了什么。
+    struct Recorder<'a, R: Read> {
+        inner: R,
+        log: &'a mut Vec<u8>,
+    }
+
+    impl<R: Read> Read for Recorder<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.log.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// 跑一次完整的明文会话，返回电脑在控制通道上写出的全部字节。
+    fn record_plain_session() -> Vec<u8> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut log: Vec<u8> = Vec::new();
+            {
+                let mut cr = Recorder { inner: &control, log: &mut log };
+                let mut cw: &TcpStream = &control;
+                let mut header = [0u8; 4];
+                cr.read_exact(&mut header).unwrap();
+                let _version = proto::read_i32(&mut cr).unwrap();
+                proto::write_bool(&mut cw, true).unwrap();
+                let pc_limit = proto::read_i32(&mut cr).unwrap();
+                let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+                proto::write_i32(&mut cw, shared).unwrap();
+                // 一条网卡，指向本机 —— 电脑随后会在同一个端口上开传输通道。
+                proto::write_i32(&mut cw, 1).unwrap();
+                proto::write_utf(&mut cw, "USB_ADB").unwrap();
+                proto::write_u8(&mut cw, 4).unwrap();
+                cw.write_all(&[127, 0, 0, 1]).unwrap();
+                proto::write_u8(&mut cw, 0).unwrap();
+
+                // 通道握手走的是**控制通道**（电脑写「连上了 + 通道名」，我们回 true），
+                // 传输通道自己上面这一轮一个字节都没有。写错地方的话，电脑会一直等
+                // 控制通道上那个 bool，最后以连接超时收场。
+                let _transfer = listener.accept().unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                assert!(!proto::read_utf(&mut cr).unwrap().is_empty());
+                proto::write_bool(&mut cw, true).unwrap();
+
+                // 回到控制通道：块大小 / 文件系统 id / 接收目录。
+                proto::write_i32(&mut cw, 512).unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                proto::write_bool(&mut cw, true).unwrap();
+                let _fs = proto::read_i32(&mut cr).unwrap();
+                let _home = proto::read_utf(&mut cr).unwrap();
+            }
+            log
+        });
+
+        // 固定目录名（不带 pid）：接收目录会出现在控制通道的最后一帧里，
+        // 带 pid 的话每次运行的基线都不一样，这份基线就没法比了。
+        let dir = std::env::temp_dir().join("hfx-control-stream-fixture");
+        let _ = std::fs::create_dir_all(&dir);
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        // 「8 秒内别重试这个地址」的缓存是**全局**的：别的用例刚连失败过，就会留下
+        // 127.0.0.1 的记号，这条通道会被直接跳过，然后本用例以「没有传输通道」的形式
+        // 偶发变红 —— 那跟基线一个字节都没关系。基线用例只要结果确定，所以先清掉。
+        unreachable_channels().lock().unwrap().clear();
+        let session = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+            &home,
+            1,
+        );
+        assert!(
+            session.is_ok(),
+            "明文会话没跑通，录制无意义：{:?}",
+            session.err()
+        );
+        let bytes = phone.join().unwrap();
+
+        // 最后一帧是「接收目录」，里面带着本机的临时路径（机器不同、用户名不同）。
+        // 把它换成固定记号，基线才能跨机器比 —— 前面的字节一个都不许变。
+        let mut home_frame = Vec::new();
+        proto::write_utf(&mut home_frame, &home).unwrap();
+        let mut out = bytes;
+        if out.ends_with(&home_frame) {
+            out.truncate(out.len() - home_frame.len());
+            out.extend_from_slice(b"<HOME>");
+        }
+        out
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 3);
+        for (i, b) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&format!("{:02x}", b));
+        }
+        out
+    }
+
+    fn baseline_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join("control-stream-baseline.hex")
+    }
+
+    #[test]
+    fn control_stream_matches_recorded_baseline() {
+        let _serial = rate_serial();
+        // 记录层包装与 PAIR 接线都挂在这个开关后面；关着时必须是纯转发。
+        // 这里显式写成 false（而不是"指望默认值"）：这条用例守的就是「关着等于 3.7.1」。
+        crate::pairing::set_enabled(false);
+        crate::ratelimit::set_configured_mb(0);
+        let actual = to_hex(&record_plain_session());
+
+        // 录制模式：改动前后各生成一份、人工 diff（正常跑测试时不设这个变量）。
+        if let Ok(path) = std::env::var("HFX_FIXTURE_OUT") {
+            std::fs::write(&path, &actual).unwrap();
+            eprintln!("已写出 {} 个十六进制字符到 {}", actual.len(), path);
+            return;
+        }
+
+        let path = baseline_path();
+        let expected = match std::fs::read_to_string(&path) {
+            Ok(text) => text.trim().to_string(),
+            Err(_) => panic!("缺基线文件 {}：先设 HFX_FIXTURE_OUT 录一份", path.display()),
+        };
+        assert_eq!(actual, expected, "控制通道的字节流变了（左=实际，右=基线）");
     }
 }
