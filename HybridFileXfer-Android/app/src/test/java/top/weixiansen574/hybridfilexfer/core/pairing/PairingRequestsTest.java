@@ -185,7 +185,10 @@ public class PairingRequestsTest {
 
         assertEquals(PairWire.ERR_NONE, result[0]);
         assertNull(requests.current());
-        assertEquals(PairingRequests.approvedText("电脑-A"), logger.lines.get(0));
+        // 第一句必须是"正在等确认"：这条日志解释的是"别的电脑为什么连不进来"
+        assertEquals(true, logger.lines.get(0).contains("正在等待用户确认配对"));
+        assertEquals(true, logger.lines.get(0).contains("排队"));
+        assertEquals(PairingRequests.approvedText("电脑-A"), logger.lines.get(1));
         assertNotEquals(0, logger.lines.get(0).length());
     }
 

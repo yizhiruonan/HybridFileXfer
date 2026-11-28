@@ -47,6 +47,14 @@ import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback;
 import top.weixiansen574.nio.DataByteChannel;
 
 public class HFXServer extends HFXService {
+    /**
+     * 合理的限速上限（Mbps）：超过它只可能是"读错了东西"，不是真的限速。
+     *
+     * <p>定 10 万的理由：局域网里最快的家用/企业链路也就 2.5G（2500 Mbps）、
+     * 万兆内网 10000 Mbps；限速值是人手填的，没人会填到十万。而对端把 PAIR_HELLO 的
+     * 前 4 个字节当 i32 读出来时是十亿量级 —— 两者差了四个数量级，中间留足余量。
+     */
+    private static final int MAX_PLAUSIBLE_LIMIT_MBPS = 100_000;
     /** 所有会话共用的监听套接字：整个手机只绑定一次端口（B 方案：多台电脑连同一台手机）。 */
     private static ServerSocketChannel sharedSocket;
     /** 每个已连接的电脑一个实例，key 为自增连接号。 */
@@ -404,6 +412,21 @@ public class HFXServer extends HFXService {
             // 定值规则和电脑端 ratelimit::shared_value 一模一样：电脑非 0 以电脑为准，
             // 电脑填 0（= 它那端不限速）才用手机的。0 依然只是「不限速」，不是「限到 0」。
             int pcLimitMbps = ctChannel.readInt();
+            if (pcLimitMbps > MAX_PLAUSIBLE_LIMIT_MBPS) {
+                // 两端配对开关不一致时的典型形状：电脑端开着配对 → 它先写 PAIR_HELLO，
+                // 手机端关着 → 这里把那条问候语的前 4 个字节当成限速 i32 读了。
+                // 那个值会是 0x5A?????? 这种十亿量级的天文数字。
+                //
+                // 必须**放弃这次连接**，不能只记日志然后拿它往下跑：共用限速是两端都要采纳的
+                // 数，拿一个错误的值算出来的结论会被写回电脑、存进配置并显示在界面上 ——
+                // 那比连不上更糟（用户会以为"限速坏了"）。
+                top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手：电脑端开着配对，手机端没开"
+                        + "（或反之）——请把两端开关设成一致；本次将对端发来的配对问候当成限速读到了 "
+                        + pcLimitMbps);
+                throw new IOException("implausible speed limit " + pcLimitMbps
+                        + "：两端配对开关不一致（手机端 " + (recordRegistry != null ? "开" : "关")
+                        + "）");
+            }
             int phoneLimitMbps = localLimitMbps();
             int sharedMbps = negotiateLimitMbps(phoneLimitMbps, pcLimitMbps);
             // 采纳：配置值 + 生效值都设成这个数（并 reset 计时窗）→ 持久化 + 广播给界面

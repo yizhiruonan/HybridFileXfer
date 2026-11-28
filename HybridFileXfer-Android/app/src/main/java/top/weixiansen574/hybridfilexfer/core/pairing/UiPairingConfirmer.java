@@ -46,6 +46,12 @@ public final class UiPairingConfirmer implements PairHandshake.Confirmer {
                     occupant != null ? occupant.peerName : peerName);
             return PairingRequests.Reason.BUSY.code;
         }
+        // 这条日志是给"第二台电脑连不进来"准备的：接受循环是串行的，等确认的这段时间
+        // 别的电脑只能排队。不说清楚的话，用户看到的现象是"连不上"，而真正原因是
+        // 我们在等另一台电脑的确认 —— 两种情况的排查方向完全相反。
+        int seconds = Math.max(1, timeoutMs / 1000);
+        logger.log("正在等待用户确认配对（对方 " + peerName + "），期间的连接会排队（最长 "
+                + seconds + " 秒）");
         int code = request.await(timeoutMs);
         if (code == PairWire.ERR_NONE) {
             requests.approve(request);

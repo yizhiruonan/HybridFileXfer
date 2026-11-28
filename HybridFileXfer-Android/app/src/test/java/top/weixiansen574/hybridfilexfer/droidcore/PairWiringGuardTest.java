@@ -39,6 +39,9 @@ public class PairWiringGuardTest {
             {"ServerService.java", "newSessionCallback(server), pairing"},
             {"ServerService.java", "listener.takeSecureTransfer(REBUILD_TAKE_MS)"},
             {"ServerService.java", "server.addRebuiltConnection(name, socket, pairHeader)"},
+            // 两端配对开关不一致时"把 PAIR 当限速读"的保护：只记日志不拒绝等于没保护
+            {"droidcore/HFXServer.java", "MAX_PLAUSIBLE_LIMIT_MBPS"},
+            {"core/pairing/UiPairingConfirmer.java", "正在等待用户确认配对"},
     };
 
     /**
