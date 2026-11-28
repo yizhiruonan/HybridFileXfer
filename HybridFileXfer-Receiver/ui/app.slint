@@ -803,6 +803,11 @@ export component AppWindow inherits Window {
     in-out property <string> status-sub-full: "";
     in-out property <int> status-kind: 0;
     in-out property <bool> running: false;
+    // 配置里钉的设备串号对不上时的那句话（空 = 不显示）。
+    // 由 gui_slint.rs 每帧按「钉的是谁 / 当前 adb 里有谁」生成。
+    in-out property <string> pin-hint: "";
+    // 只有恰好一台候选时才给「改用这台」
+    in-out property <bool> pin-can-switch: false;
 
     in-out property <string> dir-text: "";
     in-out property <string> port-text: "5740";
@@ -954,6 +959,9 @@ export component AppWindow inherits Window {
     callback cancel-discard();
     callback cancel-dismiss();
     callback open-dir();
+    // 配置里钉的串号对不上时的两个动作（配置是用户的，只在他点的时候改）
+    callback pin-switch();
+    callback pin-clear();
 
     private property <color> status-color: root.status-kind == 2 ? HfxTheme.success : root.status-kind == 3 ? HfxTheme.warning : HfxTheme.text-3;
     private property <string> status-text: root.status-kind == 2 ? "已连接" : root.status-kind == 3 ? "重试中" : root.status-kind == 1 ? "等待中" : "未启动";
@@ -1229,6 +1237,34 @@ export component AppWindow inherits Window {
                                     }
 
                                     Rectangle { horizontal-stretch: 1; }
+                                }
+
+                                if root.pin-hint != "" : VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-bottom: 10px;
+                                    spacing: 6px;
+                                    Text {
+                                        text: root.pin-hint;
+                                        font-size: 12px;
+                                        color: HfxTheme.warning;
+                                        wrap: word-wrap;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        if root.pin-can-switch : SecondaryButton {
+                                            label: "改用这台";
+                                            width: 84px;
+                                            height: 26px;
+                                            clicked => { root.pin-switch(); }
+                                        }
+                                        SecondaryButton {
+                                            label: "清除指定";
+                                            width: 84px;
+                                            height: 26px;
+                                            clicked => { root.pin-clear(); }
+                                        }
+                                    }
                                 }
 
                                 // 点「开始接收」时的校验提示（端口 / 文件夹不对）和取消后的结果提示，

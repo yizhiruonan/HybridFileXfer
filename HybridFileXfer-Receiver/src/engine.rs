@@ -204,6 +204,29 @@ pub fn run_multi(
     let mut blocked = BlockedDevices::default();
     // 本机转发端口的账本（会话键 → 端口），线程收掉时把号还回来
     let mut ports = PortLedger::default();
+    // 上一次已经发给界面的「配置里钉的串号没匹配上」那句话：同样的原因不重复发
+    let mut pin_notice: Option<String> = None;
+
+    // 「连接方式 = 指定 IP」在界面上是个可选项，但这里过去只走 adb 枚举：用户填了 IP
+    // 也照样只连 adb 列出来的手机 —— 没有 adb 的局域网（公司/学校）等于完全用不了。
+    // 指定 IP 时直接连手机自己监听的端口（和 CLI 的 --ip 同一条路），一条会话，不要 adb。
+    if let ConnectMode::Ip(ip) = options.mode {
+        let key = ip.to_string();
+        let per_device = options.clone();
+        let sink: StateSink = {
+            let on_state = Arc::clone(&on_state);
+            Arc::new(move |state: EngineState| on_state(&key, state))
+        };
+        log::info(&format!(
+            "{} {}:{}",
+            tr("直接连接（不经过 adb）", "connecting directly (no adb)"),
+            ip,
+            options.port
+        ));
+        run_ip(ip, &per_device, &stop, &sink);
+        on_state("", EngineState::Stopped);
+        return;
+    }
 
     while !stop.load(Ordering::Relaxed) {
         // 收掉已经结束的会话，并**看它是怎么结束的**：
@@ -239,6 +262,57 @@ pub fn run_multi(
         if let Some(adb) = &adb_now {
             if let Ok(devices) = adb.list_devices() {
                 let ready = adb::pick_devices(&devices, options.device.as_deref(), limit);
+                // 钉了串号却一台都没匹配上时，过去这里既不记日志也不发状态：界面停在
+                // 「未开始接收」，用户只看到「电脑端没连上手机」，不知道真正的原因是配置里
+                // 钉着另一台（USB 串号换成无线 IP 串号以后就是这么突然失效的）。
+                // 这里把「钉的是谁 / 现在有谁」说出来。**不自动改配置**：配置是用户的，
+                // 悄悄改掉比报错更坏 —— 他下次自己查不出来为什么变成这样。
+                let mismatch: Option<String> = if ready.is_empty() {
+                    options
+                        .device
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|wanted| !wanted.is_empty())
+                        .map(|wanted| {
+                            let now: Vec<String> = devices
+                                .iter()
+                                .filter(|d| d.state == "device")
+                                .map(|d| d.serial.clone())
+                                .collect();
+                            if now.is_empty() {
+                                format!(
+                                    "{} {}{}",
+                                    tr("配置里指定的是", "pinned in config:"),
+                                    wanted,
+                                    tr(
+                                        "，当前 adb 里没有任何手机（插线，或用「指定 IP」）",
+                                        ", but adb lists no phone (plug in USB, or use \"set IP\")"
+                                    )
+                                )
+                            } else {
+                                format!(
+                                    "{} {}{} {}",
+                                    tr("配置里指定的是", "pinned in config:"),
+                                    wanted,
+                                    tr("，当前 adb 里是", ", adb currently lists"),
+                                    now.join(" / ")
+                                )
+                            }
+                        })
+                } else {
+                    None
+                };
+                match mismatch {
+                    Some(reason) => {
+                        if pin_notice.as_deref() != Some(reason.as_str()) {
+                            log::info(&reason);
+                            let key = options.device.as_deref().unwrap_or("").trim().to_string();
+                            on_state(&key, EngineState::Waiting(reason.clone()));
+                            pin_notice = Some(reason);
+                        }
+                    }
+                    None => pin_notice = None,
+                }
                 for device in ready {
                     let serial = device.serial.clone();
                     if running.contains_key(&serial) {

@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hfx_receiver::config::{self, Config};
 use hfx_receiver::engine::{self, ConnectMode, EngineOptions, EngineState};
@@ -130,6 +130,18 @@ struct State {
     /// 取消接收后要贴到状态卡下面的那句话，等这次接收真正收完尾（RECEIVING 落下去）
     /// 再显示出来 —— 「已删除」不能比实际删文件早一句话。
     cancel_note: Option<String>,
+    /// 配置里钉的串号现在在 adb 里**有哪些**（后台查回来的）。
+    /// 界面要能说「配置里指定的是 A，当前 adb 里是 B」，也要靠它决定能不能给
+    /// 「改用这台」——只有一台候选时才可能「改用这台」。
+    pin_alts: Vec<String>,
+    /// 上一次派出去查 adb 列表的时刻，避免每个 tick 都起线程
+    pin_query_at: Option<Instant>,
+    /// 「钉的串号对不上」这件事是从什么时候开始的。
+    /// 用它拖 3 秒再显示提示：正常启动时「刚点开始 → 正在连上」也会有一小段
+    /// 「没有已连接设备」，那种一闪而过的提示比不提示更烦人。
+    pin_since: Option<Instant>,
+    pin_rx: Receiver<Vec<String>>,
+    pin_tx: Sender<Vec<String>>,
 }
 
 impl State {
@@ -200,6 +212,33 @@ impl State {
         });
         self.state = EngineState::Waiting("正在启动…".to_string());
     }
+}
+
+/// 改完「配置里钉的串号」以后，按界面当前的端口 / 连接方式 / 接收目录重开引擎。
+///
+/// 只做重开这一件事：**改配置是用户点按钮的动作**（「改用这台」「清除指定」），
+/// 这里只保证新配置立刻生效，用户不用自己再点一次「停止接收 / 开始接收」。
+fn restart_engine_from_ui(s: &mut State, ui: &AppWindow) {
+    if !s.running() {
+        return;
+    }
+    let port: u16 = ui
+        .get_port_text()
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| s.config.port);
+    let mode = if ui.get_mode_index() == 0 {
+        ConnectMode::Auto
+    } else {
+        match ui.get_ip_text().trim().parse::<IpAddr>() {
+            Ok(ip) => ConnectMode::Ip(ip),
+            Err(_) => ConnectMode::Auto,
+        }
+    };
+    let dir = PathBuf::from(ui.get_dir_text().trim());
+    s.stop_engine();
+    s.start_engine(port, mode, dir);
+    ui.set_running(true);
 }
 
 /// 一个传输窗口的「落位 / 置顶」状态。
@@ -2461,6 +2500,9 @@ fn main() -> Result<(), slint::PlatformError> {
     let (state_tx, state_rx) = mpsc::channel();
     // 设备名解析结果走这条通道回来（后台线程 → UI 线程）
     let (name_tx, name_rx) = mpsc::channel();
+    // 「配置里钉的串号对不上时，adb 里现在有哪几台」也走后台线程查（adb devices 要几十毫秒，
+    // 不能压在 UI 线程上）
+    let (pin_tx, pin_rx) = mpsc::channel();
 
     // 清理上一次自我更新留下的旧文件
     let _ = std::fs::remove_file(exe_dir.join("HybridFileXfer-Receiver.exe.old"));
@@ -2528,6 +2570,11 @@ fn main() -> Result<(), slint::PlatformError> {
         expanded: std::collections::HashSet::new(),
         expanded_dirty: false,
         cancel_note: None,
+        pin_alts: Vec::new(),
+        pin_query_at: None,
+        pin_since: None,
+        pin_rx,
+        pin_tx,
         state_rx,
         state_tx,
     }));
@@ -3089,6 +3136,49 @@ fn main() -> Result<(), slint::PlatformError> {
                 ui.set_notice_text("".into());
             }
             clear_cancel_ask(&wins_stop);
+        });
+    }
+    {
+        // 「改用这台」：把配置里钉的串号换成 adb 里现在唯一的那台。
+        // 只有一台候选时界面才给这个按钮（多台让用户自己改 config 或选「指定 IP」）。
+        let st = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_pin_switch(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut s = st.lock().unwrap();
+            let Some(serial) = s.pin_alts.first().cloned() else {
+                return;
+            };
+            log::info(&format!("按钮：改用这台（{}）", serial));
+            s.config.device = Some(serial);
+            if let Err(e) = s.config.save(&s.config_path) {
+                log::warn(&format!("写配置失败：{}", e));
+            }
+            s.pin_query_at = None;
+            s.pin_alts.clear();
+            restart_engine_from_ui(&mut s, &ui);
+            ui.set_pin_hint("".into());
+            ui.set_pin_can_switch(false);
+        });
+    }
+    {
+        // 「清除指定」：把 config.ini 里的 device 清空，回到「谁在就接谁」。
+        // 清空以后一台也连不上时，界面会走「正在找手机…」，不再是最初那句「未开始接收」。
+        let st = Arc::clone(&state);
+        let ui_weak = ui.as_weak();
+        ui.on_pin_clear(move || {
+            let Some(ui) = ui_weak.upgrade() else { return };
+            let mut s = st.lock().unwrap();
+            log::info("按钮：清除指定设备");
+            s.config.device = None;
+            if let Err(e) = s.config.save(&s.config_path) {
+                log::warn(&format!("写配置失败：{}", e));
+            }
+            s.pin_query_at = None;
+            s.pin_alts.clear();
+            restart_engine_from_ui(&mut s, &ui);
+            ui.set_pin_hint("".into());
+            ui.set_pin_can_switch(false);
         });
     }
     {
@@ -3734,6 +3824,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     s.devices.insert(device, next);
                 }
             }
+            // 后台查回来的「当前 adb 里有哪几台」：给「钉的串号对不上」那句提示用
+            while let Ok(serials) = s.pin_rx.try_recv() {
+                s.pin_alts = serials;
+            }
             // 后台解析好的设备名回来了：塞进缓存并让行重建（名字变了要重画）
             while let Ok((serial, name)) = s.name_rx.try_recv() {
                 s.name_pending.remove(&serial);
@@ -3879,10 +3973,14 @@ fn main() -> Result<(), slint::PlatformError> {
                 } else if let Some(reason) = waiting {
                     (1, "等待手机连接".to_string(), reason)
                 } else {
+                    // 引擎在跑、一台设备也没有、连引擎那句「等待…」都还没到：这时候说
+                    // 「未开始接收 / 未启动」是错的 —— 用户明明点了开始、按钮也写着「停止接收」，
+                    // 界面却告诉他没在接收，他只会以为软件坏了。这里给一个「正在找」的状态，
+                    // 并把「没有可连手机时该干什么」直接写出来。
                     (
-                        0,
-                        "未开始接收".to_string(),
-                        "点「开始接收」等待手机连接".to_string(),
+                        1,
+                        "正在找手机…".to_string(),
+                        "没有发现可连的手机：插线、开无线调试，或改用「指定 IP」".to_string(),
                     )
                 };
                 let full_channels = format!("通道：{}", connected.join(", "));
@@ -3957,6 +4055,98 @@ fn main() -> Result<(), slint::PlatformError> {
                     });
                 }
                 ui.set_device_rows(slint::ModelRc::new(slint::VecModel::from(pairs)));
+            }
+
+            // ================= 「配置里钉的串号对不上」 =================
+            //
+            // 用户从 USB 换到无线（或换了一台手机）以后，config.ini 里那条串号就永远匹配
+            // 不上。以前界面**什么都不说**，看起来就像「没连上、也没有原因」——公司/学校
+            // 场景里这是最让人放弃的一种失败。这里把「钉的是谁 / 现在有谁」摆到界面上，
+            // 并给两个明确动作。**绝不自动改配置**：那是用户自己填的设置。
+            {
+                let pinned = s
+                    .config
+                    .device
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let any_connected = s
+                    .devices
+                    .values()
+                    .any(|st| matches!(st, EngineState::Connected(_)));
+                let mismatch = engine_running && !pinned.is_empty() && !any_connected;
+                if mismatch {
+                    if s.pin_since.is_none() {
+                        s.pin_since = Some(Instant::now());
+                    }
+                } else {
+                    s.pin_since = None;
+                }
+                // 拖 3 秒再显示：正常连上的过程中也会有一瞬间「没有已连接设备」，
+                // 那一瞬间不该弹「配置里钉的不是这台」
+                let hinted = mismatch
+                    && s
+                        .pin_since
+                        .map(|t| t.elapsed() >= Duration::from_secs(3))
+                        .unwrap_or(false);
+                let queried = s.pin_query_at.is_some();
+                if mismatch {
+                    // adb devices 要几十毫秒，不能在 UI 线程上等：2 秒一次，后台查
+                    let stale = s
+                        .pin_query_at
+                        .map(|t| t.elapsed() >= Duration::from_secs(2))
+                        .unwrap_or(true);
+                    if stale {
+                        s.pin_query_at = Some(Instant::now());
+                        let tx = s.pin_tx.clone();
+                        let exe_dir = s.exe_dir.clone();
+                        let adb_path = s.config.adb_path.clone();
+                        std::thread::spawn(move || {
+                            let Some(adb) =
+                                hfx_receiver::adb::Adb::detect(&exe_dir, adb_path.as_deref())
+                            else {
+                                let _ = tx.send(Vec::new());
+                                return;
+                            };
+                            let mut serials: Vec<String> = adb
+                                .list_devices()
+                                .map(|ds| {
+                                    ds.into_iter()
+                                        .filter(|d| d.state == "device")
+                                        .map(|d| d.serial)
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            serials.sort();
+                            let _ = tx.send(serials);
+                        });
+                    }
+                }
+                let hint = if hinted {
+                    if !queried {
+                        // 后台还没回来：宁可说「正在查」，也别先报一个可能是错的「一台都没有」
+                        format!("配置里指定的是 {pinned}，正在查当前 adb 里的手机…")
+                    } else if s.pin_alts.is_empty() {
+                        format!(
+                            "配置里指定的是 {pinned}，当前 adb 里没有任何手机（插线，或改用「指定 IP」）"
+                        )
+                    } else {
+                        format!(
+                            "配置里指定的是 {pinned}，当前 adb 里是 {}",
+                            s.pin_alts.join(" / ")
+                        )
+                    }
+                } else {
+                    String::new()
+                };
+                if ui.get_pin_hint() != hint.as_str() {
+                    ui.set_pin_hint(hint.into());
+                }
+                let can_switch = hinted && s.pin_alts.len() == 1;
+                if ui.get_pin_can_switch() != can_switch {
+                    ui.set_pin_can_switch(can_switch);
+                }
             }
 
             // ================= 「发送到手机」小窗（PushWindow） =================
