@@ -25,6 +25,8 @@ use slint::ComponentHandle;
 use slint::Model as _;
 
 #[cfg(windows)]
+mod accent_win;
+#[cfg(windows)]
 mod tray_win;
 
 /// 窗口标题（托盘线程靠它找到主窗口）
@@ -37,6 +39,48 @@ const WINDOW_TITLE: &str = "多轨快传";
 thread_local! {
     static TITLEBAR_APPLY: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
         const { std::cell::RefCell::new(None) };
+    /// 上一次真正应用过的强调色原始值。DWM 对一次改色有时会连发两条消息，
+    /// 不去重的话日志里会出现两条一模一样、时间差不到 1 秒的记录，看着像出了两次问题。
+    static LAST_ACCENT_RAW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// 读系统强调色 → 过对比度护栏 → 写进 HfxTheme，并把「原始 → 调整后 → 对比度」写进日志。
+///
+/// 为什么必须打这三段：界面上那个颜色不是用户选的、也不是我们写死的，是**算出来的**。
+/// 不打日志的话，以后有人看到界面主色不对，只能去猜是哪一步来的。
+/// 返回 false 表示没读到 / 没应用（此时界面保持品牌蓝）。
+#[cfg(windows)]
+fn apply_system_accent(ui: &AppWindow, reason: &str) -> bool {
+    let Some(r) = accent_win::read_system_accent() else {
+        log::warn(&format!(
+            "[ACCENT] {reason}：读不到系统强调色（AccentColorMenu / ColorizationColor 都没有），保持品牌蓝"
+        ));
+        return false;
+    };
+    LAST_ACCENT_RAW.with(|c| {
+        c.set(r.raw_accent_menu.or(r.raw_colorization).unwrap_or(0));
+    });
+    let (final_rgb, ct, adjusted) = accent_win::fit_for_white_text(r.rgb, accent_win::MIN_CONTRAST);
+    let (hover, hover_ct) = accent_win::hover_of(final_rgb);
+    {
+        let theme = ui.global::<HfxTheme>();
+        theme.set_accent_custom(slint::Color::from_rgb_u8(final_rgb.0, final_rgb.1, final_rgb.2));
+        theme.set_accent_hover_custom(slint::Color::from_rgb_u8(hover.0, hover.1, hover.2));
+    }
+    log::info(&format!(
+        "[ACCENT] {reason}：来源={} 原始={}(0x{:08X}) DWM={}(0x{:08X}) 调整后={} 白字对比度={:.2}:1 {} 悬停={} 对比度={:.2}:1",
+        r.source,
+        accent_win::hex(r.rgb),
+        r.raw_accent_menu.unwrap_or(0),
+        accent_win::hex(accent_win::dwm_rgb(r.raw_colorization.unwrap_or(0))),
+        r.raw_colorization.unwrap_or(0),
+        accent_win::hex(final_rgb),
+        ct,
+        if adjusted { "（已按护栏调整）" } else { "（达标，未调整）" },
+        accent_win::hex(hover),
+        hover_ct,
+    ));
+    true
 }
 
 const TRANSFER_TITLE: &str = "正在传输";
@@ -2262,6 +2306,62 @@ fn main() -> Result<(), slint::PlatformError> {
         // 让 Slint 自带控件（输入框 / 下拉）也进入同一档明暗；global 没有 init 回调，只能这里喊一声
         theme.invoke_sync_palette();
     }
+    // 系统强调色：同样必须在窗口显示前设好，否则第一帧是品牌蓝、随后跳色。
+    {
+        let on = state.lock().unwrap().config.use_system_accent;
+        ui.global::<HfxTheme>().set_use_accent(on);
+        if on {
+            apply_system_accent(&ui, "启动");
+        } else {
+            log::info(
+                "[ACCENT] 启动：使用系统强调色=关（主色用品牌蓝 #005FB8 浅色 / #60CDFF 深色）",
+            );
+        }
+    }
+    // 改色不重启：DWM 在用户改「个性化 → 颜色」后广播 WM_DWMCOLORIZATIONCOLORCHANGED，
+    // 窗口过程只置标志位（理由见 accent_win.rs 顶部：注册表落盘可能比消息晚、别在窗口过程里碰 UI），
+    // 这里用一个 300ms 的定时器做「读注册表 + 重绑颜色」。没改色时每 300ms 只是一次原子读。
+    {
+        let weak = ui.as_weak();
+        let st = Arc::clone(&state);
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(300),
+            move || {
+                if !accent_win::take_change() {
+                    return;
+                }
+                let Some(ui) = weak.upgrade() else { return };
+                if !st.lock().unwrap().config.use_system_accent {
+                    log::info("[ACCENT] 系统强调色变了，但「使用系统强调色」是关的，界面不变");
+                    return;
+                }
+                // 去重：同一次改色可能来两条通知，值没变就别再刷一条一样的日志、再改一次界面
+                let now_raw = accent_win::read_system_accent()
+                    .and_then(|r| r.raw_accent_menu.or(r.raw_colorization))
+                    .unwrap_or(0);
+                if now_raw != 0 && LAST_ACCENT_RAW.with(|c| c.get()) == now_raw {
+                    log::info("[ACCENT] 收到改色通知，但注册表里的值没变，忽略");
+                    return;
+                }
+                apply_system_accent(&ui, "系统强调色变了");
+            },
+        );
+        // Timer 是 RAII 的：丢了就停。程序活多久它就要活多久，所以故意留着不放。
+        std::mem::forget(timer);
+    }
+    // 窗口过程得等窗口真的建出来才装得上（show 之后），所以延时补一次。
+    {
+        slint::Timer::single_shot(std::time::Duration::from_millis(700), || {
+            if let Some(hwnd) = tray_win::find_window_titled(WINDOW_TITLE) {
+                accent_win::install(hwnd);
+                log::info("[ACCENT] 已挂上窗口过程：改「个性化 → 颜色」后不重启就跟着变");
+            } else {
+                log::warn("[ACCENT] 没找到主窗口句柄，改色后需要重启才生效");
+            }
+        });
+    }
     // 标题栏是 DWM 画的，Slint 管不到；不特意告诉它"用深色"，就会是"深色界面 + 白标题栏"。
     // 刚 show 的时候 hwnd 可能还没建好，所以先延时补一次。
     {
@@ -2716,6 +2816,34 @@ fn main() -> Result<(), slint::PlatformError> {
                     f();
                 }
             });
+        });
+    }
+    {
+        // 用户勾了「使用系统强调色」：马上读一次并应用，然后存盘。
+        // 读不到的话**把开关退回关**：否则界面显示"开着"、颜色却没变，比直接失败更迷惑。
+        let st = Arc::clone(&state);
+        let weak = ui.as_weak();
+        ui.global::<HfxTheme>().on_use_accent_toggled(move |on| {
+            let mut effective = on;
+            if let Some(ui) = weak.upgrade() {
+                if on {
+                    if !apply_system_accent(&ui, "开关打开") {
+                        ui.global::<HfxTheme>().set_use_accent(false);
+                        ui.set_message("读不到系统强调色，主色保持品牌蓝".into());
+                        effective = false;
+                    }
+                } else {
+                    log::info("[ACCENT] 开关关闭：主色回到品牌蓝");
+                }
+            }
+            let mut s = st.lock().unwrap();
+            s.config.use_system_accent = effective;
+            let path = s.config_path.clone();
+            let config = s.config.clone();
+            drop(s);
+            if let Err(e) = config.save(&path) {
+                log::warn(&format!("保存「使用系统强调色」设置失败: {e}"));
+            }
         });
     }
     {
@@ -4462,23 +4590,27 @@ fn main() -> Result<(), slint::PlatformError> {
             // 但也不能一味压小：设置卡 + 三个勾选框 + 底部按钮本身就要 ~360，
             // 压到 300 时真机实测「开始接收」按钮直接被窗口裁掉（UIA 里都找不到）。
             // 370 还是不够（真机 409 高的窗口里底部按钮被裁掉一半），用回 400。
-            // 主题那一行（标签 + 下拉 + 分隔线）是新增的，窗口基准高度必须跟着加，否则
-            // 「开始接收」被推到滚动区外（真机截图里按钮直接看不见，和 a985f98 的基线一比就出来）。
+            // 主题那一行（标签 + 下拉 + 「使用系统强调色」复选框 + 分隔线）是新增的，
+            // 窗口基准高度必须跟着加，否则「开始接收」被推到滚动区外
+            // （真机截图里按钮直接看不见，和 a985f98 的基线一比就出来）。
             //
             // 这个数**不能估，只能试边界**：
             //   · 按「新增行把内容下推 83 物理像素 ÷ scale 2 = 41.5」取 42 —— 按钮回来了，
             //     但右侧滚动条还在；取 44 也一样。**按钮回来了不等于修好了**：41.5 只量到文字，
             //     漏了分隔线和下拉框本身的高度。
             //   · 用 SetWindowPos 一档一档改窗口高度（每档都截图 + 和 a985f98 的基线逐像素比）
-            //     才找到真正的边界：窗口 975/977 物理像素挂滚动条；980 .. 983 不挂、且
-            //     「主题行以上」和基线几乎一模一样（只剩 6 行、1172 像素、最大通道差 19，
-            //     是文字抗锯齿）；**984 起「接收文件夹」输入框开始整体下移 2 物理像素**（287 -> 288）。
-            //     也就是内容自然高度 = 461.5 逻辑像素（= 400 + 61.5），窗口 983 物理像素。
-            //   · **多给反而有害**：取 68 时多出来的像素会被 Slint 摊给卡片里可拉伸的行，
-            //     实测输入框上边框 287 -> 291，而它上面的标签 250-271 一动不动。
-            //     一开始按「不挂滚动条」取到 64.5（窗口 989），滚动条是没了，但输入框已经
-            //     被摊下移了 2 像素 —— 只有 61.5 是「既没有滚动条、也没有位移」的那个点。
-            const THEME_ROW_H: f32 = 61.5;
+            //     才找得到真正的边界。判据必须**成对**看，只验前一个会漏：
+            //       不挂滚动条 **且** 「接收文件夹」输入框上边框仍是 287（= 基线位置）。
+            //   · **多给反而有害**：多出来的像素会被 Slint 摊给卡片里可拉伸的行 —— 取 68 时
+            //     输入框上边框 287 -> 291，而它上面的标签 250-271 一动不动。
+            //     早先按「不挂滚动条」取到 64.5（窗口 989），滚动条没了但输入框已经下移 2 像素。
+            //   · 后来这一行里又加了「使用系统强调色」复选框，内容再高半个逻辑像素，
+            //     原来 61.5 那一档就从「上边框 287」变成 288。**重新扫一遍窗口高度**：
+            //       980 -> 残差 7822 像素（最大差 68）  981 -> 4180 像素（19）
+            //       982 -> **6 个像素、最大通道差 1**（几乎逐像素相同，= 现在这一档）
+            //       983 起 -> 输入框上边框变成 288（下移 1 物理像素）
+            //     所以内容自然高度 = 461.0 逻辑像素（= 400 + 61.0），窗口 982 物理像素。
+            const THEME_ROW_H: f32 = 61.0;
             let want_h = 400.0
                 + THEME_ROW_H
                 + if ui.get_ask_target() { 60.0 } else { 0.0 }

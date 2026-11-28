@@ -48,6 +48,12 @@ pub struct Config {
     pub xfer_win_pos: Option<(i32, i32)>,
     /// 界面明暗：0 跟随系统 / 1 浅色 / 2 深色（和手机端一个说法，存文件所以冷启动不闪）
     pub theme_mode: u8,
+    /// 使用 Windows 系统强调色（设置里的「使用系统强调色」），默认**关**。
+    ///
+    /// 默认关的理由和手机端的动态取色一致：开着它，同一台机器、同一份日志，
+    /// 用户改一下强调色界面就不一样，别人收到的 bug 截图复现不出来。
+    /// 想用的人自己去设置里打开。
+    pub use_system_accent: bool,
 }
 
 impl Default for Config {
@@ -68,6 +74,8 @@ impl Default for Config {
             xfer_win_pos: None,
             // 默认跟随系统：老用户升级后看到的就是系统该有的样子，不用重新选一遍
             theme_mode: 0,
+            // 默认关：界面主色保持品牌蓝，谁想要跟着系统变谁自己开
+            use_system_accent: false,
         }
     }
 }
@@ -173,6 +181,10 @@ impl Config {
                         _ => 0,
                     };
                 }
+                // 1 = 打开（默认关闭），写法与 minimize_to_tray / sendto 一致
+                "use_system_accent" | "system_accent" => {
+                    cfg.use_system_accent = !(value == "0" || value.eq_ignore_ascii_case("false"));
+                }
                 "xfer_win_x" => {
                     win_x = value.parse::<i32>().ok();
                 }
@@ -220,6 +232,9 @@ impl Config {
              secure_pairing = {}\n\
              # 界面明暗：0 跟随系统 / 1 浅色 / 2 深色\n\
              theme_mode = {}\n\
+             # 使用系统强调色（1 开启 / 0 关闭）。开启后主按钮/选中/进度条跟随\n\
+             # Windows「个性化 → 颜色」里的强调色；默认关\n\
+             use_system_accent = {}\n\
 ",
             self.receive_dir.display(),
             self.port,
@@ -245,7 +260,8 @@ impl Config {
                 .map(|(_, y)| y.to_string())
                 .unwrap_or_default(),
             if self.secure_pairing { "1" } else { "0" },
-            self.theme_mode
+            self.theme_mode,
+            if self.use_system_accent { "1" } else { "0" }
         );
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

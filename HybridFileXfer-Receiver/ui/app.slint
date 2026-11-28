@@ -48,9 +48,15 @@ export global HfxTheme {
     out property <color> page-2: dark ? #242424 : #F7F7F7;
     out property <color> surface: dark ? #2C2C2C : #FFFFFF;
     out property <color> surface-alt: dark ? #2A2A2A : #FAFAFA;
-    out property <color> accent: dark ? #60CDFF : #005FB8;
-    out property <color> accent-2: dark ? #60CDFF : #0067C0;
-    out property <color> accent-3: dark ? #89DFFF : #1A6FC4;
+    // 主色（按钮 / 选中 / 进度条）。默认是 WinUI 的强调色；
+    // 用户在设置里勾了「使用系统强调色」时，改用 Rust 从注册表读来的系统强调色
+    // （已经过对比度护栏调整，保证白字 >= 4.5:1，见 src/bin/accent_win.rs）。
+    in-out property <bool> use-accent: false;
+    in-out property <color> accent-custom: #005FB8;
+    in-out property <color> accent-hover-custom: #1A6FC4;
+    out property <color> accent: use-accent ? accent-custom : (dark ? #60CDFF : #005FB8);
+    out property <color> accent-2: use-accent ? accent-custom : (dark ? #60CDFF : #0067C0);
+    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #89DFFF : #1A6FC4);
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
     out property <color> success-2: dark ? #5CB84F : #0E6E0E;
     out property <color> success-bright: dark ? #6CCB5F : #06B025;
@@ -63,7 +69,8 @@ export global HfxTheme {
 
     // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #60CDFF，白字会糊，
     // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字（= 现状）。
-    out property <color> on-accent: dark ? #000000 : #FFFFFF;
+    // 跟着系统强调色时一律白字 —— 强调色已经按"白字 >= 4.5:1"调过，这个组合是验过的
+    out property <color> on-accent: use-accent ? #FFFFFF : (dark ? #000000 : #FFFFFF);
 
     // 让 Slint **自带控件**（输入框 / 下拉 / 复选框 / 滚动条）也进入同一档明暗。
     //
@@ -81,6 +88,9 @@ export global HfxTheme {
 
     // 用户在下拉里换了明暗：Rust 侧负责写回 config.ini（界面不重建，只重绑颜色）
     callback appearance-changed(int);
+
+    // 用户勾选「使用系统强调色」：Rust 侧负责读注册表 / 写回 config.ini
+    callback use-accent-toggled(bool);
 }
 
 component Card inherits Rectangle {
@@ -728,21 +738,54 @@ export component AppWindow inherits Window {
                 // 用户要的是 WinUI 3 的浅色/暗色主题，电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
                 // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的底色和描边，
                 // 自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
-                VerticalLayout {
-                    spacing: 3px;
-                    Text { text: "主题"; font-size: 11px; color: HfxTheme.text-3; }
-                    ComboBox {
-                        model: ["跟随系统", "浅色", "深色"];
-                        // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
-                        // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0 写回全局，
-                        // 把 Rust 刚设好的 2（深色）覆盖掉 —— 表现就是"配置存了深色，界面还是浅色"。
-                        current-index: HfxTheme.mode;
-                        // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
-                        // 对不回的值一律当"跟随系统"，免得以后改文案时出现越界。
-                        selected(text) => {
-                            HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
-                            HfxTheme.appearance-changed(HfxTheme.mode);
+                // 明暗和「使用系统强调色」放**同一行**，不是上下两行。
+                // 原因很实际：设置卡每多一行，整窗内容就高一截，主按钮会被顶到可视区外
+                // （就是 THEME_ROW_H 那一串实测要解决的同一件事）。这一行本来就比下拉框矮，
+                // 塞进去不增加行高。
+                HorizontalLayout {
+                    spacing: 12px;
+                    vertical-stretch: 0;
+                    VerticalLayout {
+                        width: 170px;
+                        spacing: 3px;
+                        Text { text: "主题"; font-size: 11px; color: HfxTheme.text-3; }
+                            ComboBox {
+                            model: ["跟随系统", "浅色", "深色"];
+                            // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
+                            // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0 写回全局，
+                            // 把 Rust 刚设好的 2（深色）覆盖掉 —— 表现就是"配置存了深色，界面还是浅色"。
+                            current-index: HfxTheme.mode;
+                            // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
+                            // 对不回的值一律当"跟随系统"，免得以后改文案时出现越界。
+                            selected(text) => {
+                                HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
+                                HfxTheme.appearance-changed(HfxTheme.mode);
+                            }
                         }
+                    }
+
+                    // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
+                    //
+                    // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力，能取的就是系统强调色，
+                    // 写成「动态取色」用户会以为界面跟着壁纸变。
+                    // 默认关（配置项 use_system_accent 默认 false）：开着它以后同一台机器上两份 bug
+                    // 截图可能因为强调色不同长得不一样，反而不利于排查。
+                    // checked 用单向绑定 + toggled 回写，理由同上面那个 ComboBox
+                    // （双向绑定会让控件在初始化时把自己的默认值写回全局，覆盖刚读出来的配置）。
+                    use-accent-check := CheckBox {
+                        text: "使用系统强调色";
+                        checked: HfxTheme.use-accent;
+                        toggled => {
+                            HfxTheme.use-accent = use-accent-check.checked;
+                            HfxTheme.use-accent-toggled(use-accent-check.checked);
+                        }
+                    }
+                    Text {
+                        text: "Windows 个性化里的颜色";
+                        font-size: 11px;
+                        color: HfxTheme.text-3;
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
                     }
                 }
 
