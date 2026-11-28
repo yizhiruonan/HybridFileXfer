@@ -5723,4 +5723,224 @@ mod secure_session_e2e {
             );
         }
     }
+
+    /// `--pair` 必须跨「重试」粘住：连续两次连接、两台**都不在信任表里**的手机，
+    /// 两次都必须进配对模式并各交出一个码。
+    ///
+    /// 为什么第二次要换一台手机：第一次配对成功会把 A 写进信任表，拿 A 再连一次走的是
+    /// 「已配对重连」，本来就没有码可比 —— 那样即使开关是一次性的也照样绿。用新手机 B 才能
+    /// 把「第二次还是不是 RequestPairing」考出来：一次性开关下 B 会被 UnknownDevice 拒掉。
+    #[test]
+    fn pairing_mode_stays_on_across_retries() {
+        let _serial = rate_serial();
+
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path)
+            .save()
+            .unwrap();
+
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct Hooks;
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+                wire::set_pairing_mode(false);
+            }
+        }
+        let hooks = {
+            let reported = reported.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+            })));
+            wire::set_pairing_mode(true);
+            Hooks
+        };
+
+        let home_dir = std::env::temp_dir().join("hfx-pair-retry-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+
+        let mut phone_codes: Vec<String> = Vec::new();
+        for attempt in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let rng = SystemRandom::new();
+            let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+            let phone = thread::spawn(move || {
+                let rng = SystemRandom::new();
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+
+                let mut header = [0u8; 4];
+                sock.read_exact(&mut header).unwrap();
+                assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+                proto::write_bool(&mut sock, true).unwrap();
+
+                let hello = match message::read_message(&mut sock).unwrap() {
+                    message::Incoming::Hello(raw) => raw,
+                    other => panic!("第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+                };
+                let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+                let reply = message::Reply {
+                    flags: 0,
+                    eph_pub: eph_public,
+                    stat_pub: *phone_identity.public(),
+                    nonce: [0x5a; message::NONCE_LEN],
+                    name: "Pixel-319".to_string(),
+                    err: message::ERR_NONE,
+                };
+                sock.write_all(&reply.encode().unwrap()).unwrap();
+                let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+                let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+                let keys = kdf::derive(&z, &transcript).unwrap();
+                let sig = phone_identity.sign(&transcript, &rng).unwrap();
+                sock.write_all(
+                    &message::Confirm {
+                        sig,
+                        err: message::ERR_NONE,
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap();
+                match message::read_message(&mut sock).unwrap() {
+                    message::Incoming::Confirm(_) => {}
+                    other => panic!("应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+                }
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+                keys.sas_code
+            });
+
+            // 注意：这里**不**再调 `wire::request_pairing()` —— 考的就是粘住的模式本身。
+            let session = {
+                let _pairing_on = PairingOn::new();
+                Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+            };
+            let code = phone.join().unwrap();
+            assert!(
+                session.is_err(),
+                "手机握手完就断开，connect 不该成功（第 {} 次）",
+                attempt + 1
+            );
+            phone_codes.push(code);
+        }
+        drop(hooks);
+
+        let codes = reported.lock().unwrap().clone();
+        assert_eq!(
+            codes.len(),
+            2,
+            "两次重试都必须进配对模式并各交出一个码；只交出 {} 个说明 `--pair` 没粘住",
+            codes.len()
+        );
+        assert_eq!(codes, phone_codes, "每次交出的码必须与那一次的手机一致");
+    }
+
+    /// 安全边界：**不带** `--pair` 时，陌生设备必须当场拒绝，而且一个码都不许交。
+    ///
+    /// `--pair` 放宽的只是「用户主动发起的那一次」。如果它顺手把自动重连也变成
+    /// 「谁都能配进来」，那门禁就等于没有了：同网段的任何人都能把自己的指纹塞进信任表。
+    #[test]
+    fn without_pairing_mode_an_unknown_phone_is_aborted() {
+        use crate::pairing::PairError;
+
+        let _serial = rate_serial();
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path)
+            .save()
+            .unwrap();
+        // 显式确认「没有 --pair」；顺手清掉可能残留的一次性请求。
+        wire::set_pairing_mode(false);
+
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct Hooks;
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+            }
+        }
+        let hooks = {
+            let reported = reported.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+            })));
+            Hooks
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+            proto::write_bool(&mut sock, true).unwrap();
+
+            // 陌生设备连 HELLO 都收得到（认证本来就要先握手），差别在下一步。
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (_, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Stranger".to_string(),
+                err: message::ERR_NONE,
+            };
+            let _ = hello;
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+
+            // 期望：PAIR_ABORT(UnknownDevice)，而不是继续走 CONFIRM。
+            message::read_message(&mut sock).unwrap().abort_err()
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-stranger-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        let session = {
+            let _pairing_on = PairingOn::new();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+        };
+        let abort = phone.join().unwrap();
+        drop(hooks);
+
+        assert_eq!(
+            abort,
+            Some(PairError::UnknownDevice),
+            "陌生设备应当收到 PAIR_ABORT(UnknownDevice)，实际 {:?}",
+            abort
+        );
+        let session = session.err().expect("陌生设备不许连上");
+        assert_eq!(
+            session.kind(),
+            io::ErrorKind::PermissionDenied,
+            "拒绝的类型应当是「被拒」而不是随便什么错误：{:?}",
+            session
+        );
+        assert!(
+            reported.lock().unwrap().is_empty(),
+            "拒绝陌生设备时不该交出任何配对码"
+        );
+    }
 }

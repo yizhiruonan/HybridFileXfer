@@ -110,6 +110,28 @@ fn take_pairing_request() -> bool {
     PAIR_REQUEST.swap(false, Ordering::SeqCst)
 }
 
+/// 本次运行是不是「每次连接都当首次配对来走」（CLI `--pair`，将来也是 GUI 的「配对手机」）。
+///
+/// 为什么必须有这个**粘住**的开关，而不是只用上面那个一次性请求：
+/// `gate()` 是「取一次就清」的语义（`swap(false)`），而引擎每 ~20 秒重试一次连接。
+/// 一次性的话，第一次尝试失败之后（用户还没来得及在手机上点确认，或者手一抖超时）
+/// 就再也回不到配对模式 —— 用户看到的现象是「手机一直在转，电脑这边再也没试过」,
+/// 而他能做的只有重启程序。所以「本次运行要不要配对」必须粘到进程结束。
+///
+/// 与一次性请求的关系：两者都能把 mode 抬到 `RequestPairing`，但
+/// `request_pairing()` 给「用户点了一下」用（一次一句话），这个给「这次运行就是要配对」用。
+static PAIR_MODE: AtomicBool = AtomicBool::new(false);
+
+/// 打开/关闭「本次运行都按配对模式连接」。CLI `--pair` 用它。
+pub fn set_pairing_mode(on: bool) {
+    PAIR_MODE.store(on, Ordering::SeqCst);
+}
+
+/// 当前是否处于「本次运行都按配对模式连接」。
+pub fn pairing_mode() -> bool {
+    PAIR_MODE.load(Ordering::SeqCst)
+}
+
 /// 本程序所在目录。
 pub fn exe_dir() -> PathBuf {
     std::env::current_exe()
@@ -168,7 +190,9 @@ pub fn gate() -> Gate {
     } else {
         Gate::from_config(&crate::config::Config::load(&config_path()))
     };
-    if gate.enabled && take_pairing_request() {
+    // 先看粘住的模式，再消费一次性请求：短路的顺序不能反 —— 开关关着的时候
+    // 一次性的 `--pair` 请求不该被悄悄吃掉（下次开开关才发现「请求不见了」）。
+    if gate.enabled && (pairing_mode() || take_pairing_request()) {
         gate.mode = Mode::RequestPairing;
     }
     gate
@@ -692,6 +716,61 @@ mod tests {
         assert!(io.timeouts.is_empty(), "对端 309 的超时被改了：{:?}", io.timeouts);
         assert!(!io.drained, "对端 309 不该有关连接的动作");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--pair` 必须**粘住**，而一次性的 `request_pairing()` 只能生效一次。
+    ///
+    /// 这条钉的是今天真机上暴露的那个坑：引擎每 ~20 秒重试一次连接。一次性开关在
+    /// 第一次失败之后（用户还没来得及在手机上点确认、或者超时）就没了，于是后面每一次
+    /// 重试都是 ConnectOnly —— 陌生设备一律 UnknownDevice，用户看到的是「手机一直在转，
+    /// 电脑这边再也没试过」，除了重启程序没有别的出路。
+    #[test]
+    fn pairing_mode_is_sticky_while_the_request_is_one_shot() {
+        /// 用例结束（含 panic）就把两个开关都还原：它们是进程级状态，min 到了会污染
+        /// 同一线程上后面的用例。
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_pairing_mode(false);
+                take_pairing_request();
+                crate::pairing::set_enabled_for_test(false);
+            }
+        }
+        let _restore = Restore;
+        // 这个用例改的是**进程级**的开关，必须和别人串行：并行跑的会话用例里有一条
+        // 专门验证「陌生设备被拒」，要是这边正好把粘住的配对模式打开，那边就会红。
+        let _serial = crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::pairing::set_enabled_for_test(true);
+
+        // ---- ① 一次性：取一次就清 ----
+        set_pairing_mode(false);
+        request_pairing();
+        assert_eq!(gate().mode, Mode::RequestPairing, "刚请求过一次，应当是配对模式");
+        assert_eq!(gate().mode, Mode::ConnectOnly, "一次性请求应当被消费掉");
+
+        // ---- ② 粘住：连着问几次都还是配对模式 ----
+        set_pairing_mode(true);
+        for attempt in 0..3 {
+            let g = gate();
+            assert!(g.enabled, "第 {} 次：开关必须是开的", attempt + 1);
+            assert_eq!(
+                g.mode,
+                Mode::RequestPairing,
+                "第 {} 次：`--pair` 必须粘到进程结束，不能取一次就清",
+                attempt + 1
+            );
+        }
+        set_pairing_mode(false);
+        assert_eq!(gate().mode, Mode::ConnectOnly, "关掉之后必须立刻回到只认证");
+
+        // ---- ③ 总闸关着时，粘住的配对模式也不许凭空打开加密 ----
+        crate::pairing::set_enabled_for_test(false);
+        set_pairing_mode(true);
+        let g = gate();
+        assert!(!g.enabled, "总开关关着，`--pair` 不许绕过它");
+        assert_eq!(g.mode, Mode::ConnectOnly);
     }
 
     /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。

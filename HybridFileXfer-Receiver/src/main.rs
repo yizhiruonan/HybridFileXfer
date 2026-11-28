@@ -27,6 +27,9 @@ struct Args {
     lang: Option<Lang>,
     /// 307：本机限速（MB/s），0 = 不限速。和手机端互相协商，取非零里较小的一个。
     speed_limit_mb: Option<u32>,
+    /// 允许配对新手机（首次配对）。**粘到进程结束**：引擎每 ~20 秒重试一次，
+    /// 一次性开关在第一次失败后就不会再进配对模式（见 `wire::set_pairing_mode`）。
+    pair: bool,
 }
 
 fn main() {
@@ -146,6 +149,21 @@ fn run() -> i32 {
     })));
     print_banner(&cfg, &config_path, &exe_dir, args.ip, limit_from_cli);
 
+    if args.pair {
+        // `--pair` 一步到位：既表示「本次运行允许配对」，也隐式打开配对总开关。
+        // 只开其中一个的话，用户会得到一个「什么都不做、也不报错」的运行 —— 那是今天
+        // 真机上已经踩过一次的坑（库好了，但没有任何入口把它打开）。
+        hfx_receiver::pairing::set_enabled(true);
+        hfx_receiver::pairing::wire::set_pairing_mode(true);
+        let line = i18n::tr(
+            "配对模式：开 —— 每次连接都会尝试配对一台新手机（比对 6 位码）",
+            "pairing mode: on - every connection may pair a new phone (compare the 6 digits)",
+        );
+        log::info(line);
+        println!(" {}", line);
+        println!();
+    }
+
     let mode = if args.discover {
         ConnectMode::Discovery
     } else {
@@ -248,6 +266,7 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
         match arg.as_str() {
             "-h" | "--help" => args.help = true,
             "-v" | "--verbose" => args.verbose = true,
+            "--pair" => args.pair = true,
             "--print-config" => args.print_config = true,
             "-d" | "--receive-dir" | "--dir" => {
                 args.receive_dir = Some(PathBuf::from(next_value(&mut it, &arg)?));
@@ -332,6 +351,7 @@ fn print_usage() {
             "      --component <name>    手机上要启动的组件\n",
             "      --lang <zh|en>        日志语言\n",
             "      --speed-limit <mbps>  限速（MB/s，0 = 不限速），与手机端取较小值\n",
+            "      --pair                允许配对新手机：手机显示 6 位码，本程序也显示同样的 6 位码\n",
             "      --print-config        打印配置后退出\n",
             "  -v, --verbose             输出调试信息\n",
             "  -h, --help                显示帮助\n",
