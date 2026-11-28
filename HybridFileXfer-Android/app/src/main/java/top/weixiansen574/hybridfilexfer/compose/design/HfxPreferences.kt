@@ -165,12 +165,20 @@ fun OverlayDropdownPreference(
 ) {
     if (currentStyle() == HfxStyle.Material3) {
         var expanded by remember { mutableStateOf(false) }
-        Box {
-            M3PreferenceRow(
-                title = title,
-                summary = summary,
-                onClick = { expanded = true },
-            ) {
+        M3PreferenceRow(
+            title = title,
+            summary = summary,
+            onClick = { expanded = true },
+        ) {
+            // 菜单必须锚在「右侧那个当前值」上，不能锚在整行上。
+            //
+            // DropdownMenu 是相对**放置它的那个父布局的左上角**摆的：原来它和整行塞在同一个
+            // Box 里，父布局 = 整行（这一行宽 2000 多 px），于是菜单永远贴着整行左边缘弹出来，
+            // 也就是用户 2026-11-28 报的「切到 Material 3 之后那个切换菜单跑到左边去了」。
+            // 实测（Pad 2136px 宽）：M3 菜单项文字左边 x=77（整行左边 88），Miuix 那边是
+            // 右侧浮层、卡片右边缘贴着行尾 x≈2036。MIUIX 分支走 Miuix 的 OverlayDropdownPreference
+            // 自带定位，所以只有 M3 有这个毛病。
+            Box {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     M3Text(
                         text = items.getOrElse(selectedIndex) { "" },
@@ -184,25 +192,25 @@ fun OverlayDropdownPreference(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-            }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                items.forEachIndexed { index, item ->
-                    DropdownMenuItem(
-                        text = {
-                            M3Text(
-                                text = item,
-                                color = if (index == selectedIndex) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                            )
-                        },
-                        onClick = {
-                            expanded = false
-                            onSelectedIndexChange(index)
-                        },
-                    )
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    items.forEachIndexed { index, item ->
+                        DropdownMenuItem(
+                            text = {
+                                M3Text(
+                                    text = item,
+                                    color = if (index == selectedIndex) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurface
+                                    },
+                                )
+                            },
+                            onClick = {
+                                expanded = false
+                                onSelectedIndexChange(index)
+                            },
+                        )
+                    }
                 }
             }
         }
