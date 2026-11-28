@@ -585,35 +585,42 @@ impl Session {
             stream.set_nodelay(true)?;
             stream.set_read_timeout(Some(TRANSFER_TIMEOUT))?;
             stream.set_write_timeout(Some(TRANSFER_TIMEOUT))?;
+            // ★ HFXT 报头必须**连上就发**，不能等控制通道那一次 bool/name 往返。
+            // 平板是在 accept 的那一刻就 classify() 的，绑定期望下只给 ~100ms 首字节窗口。
+            // 等 accepted 回来再发，它看到的就是「一个字节都没有」→ 判成静默的旧式传输
+            // 通道 → 关连接（真机实测：平板 `classify got=0` → 拒，电脑这一侧收到
+            // `the phone refused the transfer channel wlan0`）。
+            // proto.rs 对传输通道的定义本来就是「开头就是 33 字节 HFXT 明文报头」，
+            // 所以这个顺序是协议定义的一部分，不是性能优化。
+            let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &attempt.name) {
+                Some(cid) => cid,
+                None => {
+                    // 名字来自 interfaces，理论上查得到；真查不到也不 panic（一条通道配错
+                    // 不该拖垮整次连接），但必须说出来，否则表现只是「这条通道解不开」。
+                    log::warn(&format!(
+                        "网卡清单里找不到传输通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                        attempt.name
+                    ));
+                    0
+                }
+            };
+            // 唯一决策点：开关关着时原样返回明文通道（基线行为），打开时**在这里**就把
+            // 33 字节报头写出去并接管记录层。改回先握手再发，就是今天真机上那个
+            // 「4 条通道全被判成静默」—— 而它只在真机上出现，单测里两边顺序一致就看不见。
+            let ch = crate::pairing::channel_open::open_transfer_channel(
+                session_keys.as_ref(),
+                &attempt.name,
+                cid,
+                stream,
+            );
             proto::write_bool(&mut cw, true)?;
             proto::write_utf(&mut cw, &attempt.name)?;
             let accepted = proto::read_bool(&mut reader)?;
             if accepted {
-                // 唯一决策点：开关关着时 open_transfer_channel 原样返回明文通道（基线行为），
-                // 打开时发 HFXT 报头并接管记录层。这里直接写 DataChannel::plain 就等于
-                // 「只加密控制通道」—— 那正是本次要收口的那半截活（而且它在 pairing 之外
-                // 根本不可见，写错了是编译错误，不是线上才发现的明文）。
-                let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &attempt.name)
-                {
-                    Some(cid) => cid,
-                    None => {
-                        // 名字来自 interfaces，理论上查得到；真查不到也不 panic（一条通道配错
-                        // 不该拖垮整次连接），但必须说出来，否则表现只是「这条通道解不开」。
-                        log::warn(&format!(
-                            "网卡清单里找不到传输通道 {}，cid 兜底为 0（两端通道号可能对不上）",
-                            attempt.name
-                        ));
-                        0
-                    }
-                };
-                let ch = crate::pairing::channel_open::open_transfer_channel(
-                    session_keys.as_ref(),
-                    &attempt.name,
-                    cid,
-                    stream,
-                );
                 transfers.push((attempt.name.clone(), ch));
             } else {
+                // 报头已经发出去了：对端会把这条 socket 关掉，这里丢掉即可（无副作用）。
+                drop(ch);
                 log::warn(&format!(
                     "the phone refused the transfer channel {} ({})",
                     attempt.name, attempt.address
@@ -655,7 +662,7 @@ impl Session {
         if session_keys.is_some() {
             let bound = transfers.iter().filter(|(_, ch)| ch.is_secure()).count();
             log::info(&format!(
-                "数据通道已绑定记录层（{} 条通道，cid 见各通道『绑定通道』日志）",
+                "数据通道已绑定记录层（{} 条通道，cid/conn_seq 见各通道『已发 HFXT 报头』日志）",
                 bound
             ));
             if bound < transfers.len() {
@@ -1080,7 +1087,7 @@ impl Session {
             // 安静连接当成上一轮的残留关掉，于是这一条通道永远等不到，手机端白等一个
             // 读超时（以前 12 秒）才回 REBUILD_ACK false，整条队列就卡在那里不开工。
             // 重连一次能把这条通道捡回来，代价只有一次 connect。
-            let mut restored: Option<TcpStream> = None;
+            let mut restored: Option<DataChannel> = None;
             let channel_started = Instant::now();
             for attempt in 0..2 {
                 // 第一次用预连接好的那条；它没连上或者被手机端拒了，这里再连一条。
@@ -1105,6 +1112,27 @@ impl Session {
                         }
                     },
                 };
+                // ★ 和建连循环**同一个顺序**：连上就先发 33 字节 HFXT 报头，然后才在控制通道
+                // 上发 REBUILD_REQ。等 REBUILD_ACK 回来再发，平板那边早已把这条安静连接
+                // 当成「上一轮的残留 / 静默的旧式通道」关掉（它的 classify 窗口约 100ms）——
+                // 症状是「取消后重连，通道全丢」，而单测里两边顺序一致，根本看不见。
+                let cid =
+                    match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
+                        Some(cid) => cid,
+                        None => {
+                            log::warn(&format!(
+                                "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                                name
+                            ));
+                            0
+                        }
+                    };
+                let mut channel = Some(crate::pairing::channel_open::open_transfer_channel(
+                    self.pairing_keys.as_ref(),
+                    &name,
+                    cid,
+                    stream,
+                ));
                 proto::write_i16(&mut self.writer, controller::REBUILD_REQ)?;
                 proto::write_utf(&mut self.writer, &name)?;
                 self.writer.flush()?;
@@ -1147,7 +1175,8 @@ impl Session {
                         controller::REBUILD_ACK => {
                             if proto::read_bool(&mut self.reader)? {
                                 log::debug(&format!("rebuild: channel {} is back", name));
-                                restored = Some(stream);
+                                // 通道在连上那一刻就已经绑好了（报头也发出去了），这里只是收下它。
+                                restored = channel.take();
                             } else {
                                 log::warn(&format!(
                                     "{} {}",
@@ -1206,7 +1235,7 @@ impl Session {
                         }
                     }
                 }
-                if let Some(stream) = restored {
+                if let Some(channel) = restored {
                     // 每条通道恢复要多久，是「取消之后下一单多久才开跑」里最大的一块。
                     // 打这一行（debug 级）是为了以后不用再靠猜：真机实测 300~400ms/条，
                     // 大头是手机端 accept 线程里那 100ms 分类窗口（一次只处理一条连接）。
@@ -1215,28 +1244,10 @@ impl Session {
                         name,
                         channel_started.elapsed().as_millis()
                     ));
-                    // 和建连循环走同一个决策点：重建出来的通道必须和第一次连上的那种同样
-                    // 加密，否则就成了「取消一次之后悄悄变明文」。密钥取自 self —— 这个
-                    // &mut self 方法原来根本拿不到它（这就是它非要存进 Session 的原因）。
-                    let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
-                        Some(cid) => cid,
-                        None => {
-                            log::warn(&format!(
-                                "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
-                                name
-                            ));
-                            0
-                        }
-                    };
-                    rebuilt.push((
-                        name.clone(),
-                        crate::pairing::channel_open::open_transfer_channel(
-                            self.pairing_keys.as_ref(),
-                            &name,
-                            cid,
-                            stream,
-                        ),
-                    ));
+                    // 加密与否在连上那一刻就按建连循环同一个决策点定下了（密钥取自
+                    // self.pairing_keys —— 这个 &mut self 方法原来根本拿不到它）。这里
+                    // **不能**再绑一次：那会写出第二个 33 字节报头，平板必然判错。
+                    rebuilt.push((name.clone(), channel));
                     break;
                 }
                 if attempt == 0 {
@@ -5475,12 +5486,33 @@ mod secure_session_e2e {
             proto::write_u8(&mut cw, 0).unwrap();
             cw.flush().unwrap();
 
-            // 传输通道：电脑连上来之后，第一个东西必须是 33 字节 HFXT 报头
+            // 传输通道：电脑**一连上**就必须把 33 字节 HFXT 报头写出来。
+            //
+            // ★ 这里的顺序是**考出来的**：平板在 accept 的那一刻就 classify()，绑定期望下
+            //   只给 ~100ms 的首字节窗口。所以先在传输 socket 上等报头，**之后**才去应答
+            //   控制通道那次 bool/name 往返。要是电脑改回「先握手、再发报头」，它就在等
+            //   accepted、这边在等报头 —— 5 秒超时，用例红（真机上是「4 条通道全被拒」）。
             let (transfer, _) = listener.accept().unwrap();
-            // 5s 足够（报头在通道一建立就写出来了）；给短一点，坏掉时红得快。
             transfer
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
+            let mut bind_raw = [0u8; BIND_LEN];
+            let header_t0 = Instant::now();
+            {
+                let mut t: &TcpStream = &transfer;
+                t.read_exact(&mut bind_raw).expect(
+                    "传输通道的第一个东西必须是 HFXT 报头（明文）；读不到说明报头在等控制通道往返",
+                );
+            }
+            let header_delay = header_t0.elapsed();
+            assert!(
+                header_delay < Duration::from_millis(500),
+                "HFXT 报头来得太晚（{:?}）：平板的首字节窗口只有 ~100ms，晚了就被判成静默通道",
+                header_delay
+            );
+            let bind = BindHeader::decode(&bind_raw).unwrap();
+
+            // 报头已经在路上，现在才轮到控制通道那次「通道连上了吗」的往返。
             assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
             assert_eq!(proto::read_utf(&mut cr).unwrap(), "USB_ADB");
             proto::write_bool(&mut cw, true).unwrap();
@@ -5493,14 +5525,6 @@ mod secure_session_e2e {
             cw.flush().unwrap();
             let _fs = proto::read_i32(&mut cr).unwrap();
             let seen_home = proto::read_utf(&mut cr).unwrap();
-
-            let mut bind_raw = [0u8; BIND_LEN];
-            {
-                let mut t: &TcpStream = &transfer;
-                t.read_exact(&mut bind_raw)
-                    .expect("传输通道的第一个东西必须是 HFXT 报头（明文），没读到就说明通道还是明文的");
-            }
-            let bind = BindHeader::decode(&bind_raw).unwrap();
             (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared)
         });
 

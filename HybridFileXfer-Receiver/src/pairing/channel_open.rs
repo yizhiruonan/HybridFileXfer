@@ -50,6 +50,9 @@ pub fn open_transfer_channel(
     cid: u8,
     stream: TcpStream,
 ) -> DataChannel {
+    // 先记下对端地址：日志里必须写清「报头发到哪儿去了」（多网卡时四条记录全靠它区分），
+    // 而 `stream` 后面会被 move 进通道。
+    let peer = stream.peer_addr().ok();
     let Some(keys) = keys else {
         // 开关关闭：这条路必须与 3.7.1 逐字节一致（有整条流的基线用例守着）。
         return DataChannel::plain(stream);
@@ -77,10 +80,19 @@ pub fn open_transfer_channel(
         (keys.nprefix_c2s, keys.nprefix_s2c),
     ) {
         Ok(channel) => {
-            // 手机说「这条通道解不开」时，我们要能立刻对上是哪条。
+            // 这一行回答三个真机上一定会问的问题：**发出去了没有**（平板只给 ~100ms 的
+            // 首字节窗口，报头晚到就是「静默的旧式通道」被拒）、**发往哪个地址**（多网卡时
+            // 四条日志里哪条对应哪张网卡）、**用哪个 cid/conn_seq**（手机说「这条通道解不开」
+            // 时要能立刻对上是哪条）。
             log::info(&format!(
-                "绑定通道 {}（cid={}，conn_seq={}）",
-                name, cid, conn_seq
+                "已发 HFXT 报头（通道 {}，cid={}，conn_seq={}）→ {}",
+                name,
+                cid,
+                conn_seq,
+                match peer {
+                    Some(peer) => peer.to_string(),
+                    None => "对端地址未知".to_string(),
+                }
             ));
             channel
         }
