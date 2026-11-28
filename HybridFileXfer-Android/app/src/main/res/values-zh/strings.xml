@@ -113,7 +113,7 @@
     <string name="connection_successful">连接成功！</string>
     <string name="connecting_controller">正在连接控制通道：%s</string>
     <string name="connection_failed">连接失败</string>
-    <string name="Inconsistent_protocol_versions">协议版本不一致，你的版本：%d，对方版本：%d</string>
+    <string name="Inconsistent_protocol_versions">版本不一致：你的 %1$d，对方 %2$d。两端需要同时更新到 3.8.0 或更新的版本才能连接（配对与加密要求两端版本严格一致）。</string>
     <string name="control_channel_connection_failed">控制通道连接失败，请检查服务端是否启动？或者你输入的控制器通道IP是否正确？</string>
     <string name="connecting_transfer_channel">正在连接 网卡名：%s 远程地址：%s 绑定地址：%s\n</string>
     <string name="transfer_channel_connection_failed">传输通道 [%s][%s] 连接失败，异常信息：%s</string>

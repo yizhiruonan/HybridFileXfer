@@ -113,7 +113,7 @@
     <string name="connection_successful">接続に成功しました！</string>
     <string name="connecting_controller">制御チャネルに接続中：%s</string>
     <string name="connection_failed">接続に失敗しました</string>
-    <string name="Inconsistent_protocol_versions">プロトコルバージョンが一致しません。あなたのバージョン：%d、相手のバージョン：%d</string>
+    <string name="Inconsistent_protocol_versions">バージョンが一致しません：あなた %1$d、相手 %2$d。両方を 3.8.0 以降に更新すると接続できます（ペアリングと暗号化には両端で同一バージョンが必要です）。</string>
     <string name="control_channel_connection_failed">制御チャネルの接続に失敗しました。サーバーが起動しているか確認してください。または、入力した制御チャネルIPが正しいか確認してください</string>
     <string name="connecting_transfer_channel">接続中 ネットワークカード名：%s リモートアドレス：%s バインドアドレス：%s\n</string>
     <string name="transfer_channel_connection_failed">転送チャネル [%s][%s] の接続に失敗しました。エラーメッセージ：%s</string>
