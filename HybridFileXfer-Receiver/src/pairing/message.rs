@@ -223,7 +223,22 @@ pub fn encode_abort(err: PairError) -> Vec<u8> {
 /// "忽略未知消息"——那会给"两边版本不一致但都不报错"留后门）。
 pub fn read_message<R: Read>(r: &mut R) -> PairResult<Incoming> {
     let mut tag = [0u8; 1];
-    r.read_exact(&mut tag)?;
+    if let Err(e) = r.read_exact(&mut tag) {
+        // 真机上「等了 N 秒然后配对失败」必须能分清是**谁先动的手**，而 PairError 里
+        // 存不下这个区别（`Io.code()` 恒为 0，日志上只剩「错误码 0」）：
+        //   * UnexpectedEof / ConnectionReset / ConnectionAborted → **对端**关了连接
+        //     （平板的配对等待到点、或它 abort 了）；
+        //   * WouldBlock / TimedOut → 本机预算到点（会折成 PairError::Timeout）。
+        // 所以在这**折叠之前**把原始 io::Error 说出来。读 tag 这一步失败，就是
+        // 「对端一个字节都没给」—— 真机上那 20.0 秒正是卡在这里。
+        crate::log::info(&format!(
+            "配对：读对端消息头失败 —— kind={:?} raw={:?} msg={}（本机这一档的预算见上一条『…预算…』）",
+            e.kind(),
+            e.raw_os_error(),
+            e
+        ));
+        return Err(PairError::from(e));
+    }
     // Tap 只记录 body 的字节：tag 已经在上面单独吃掉了，所以不放进 raw。
     let mut tap = Tap::new(r);
     match tag[0] {

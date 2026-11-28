@@ -57,6 +57,10 @@ pub struct Timeouts {
     pub version: Duration,
     pub auth_reply: Duration,
     pub auth_confirm: Duration,
+    /// **对端（手机）自己的配对等待必须 ≥ 这个值。** 两侧预算不对齐时，先到点的
+    /// 那一方直接关连接，用户看到的是「电脑还在等、手机已经放弃」——真机上就是
+    /// `配对失败：Io` 卡在整 20.0 秒（平板那侧一个 20s 的等待），而这边预算写着 180s。
+    /// PC 这边没有更小的值可以退让：用户要盯着两组 6 位数比对、再点确认。
     pub pair_pending: Duration,
     pub abort_drain: Duration,
 }
@@ -359,6 +363,8 @@ fn send_abort<H: Handshaker>(io: &mut H, err: PairError, timeouts: &Timeouts) ->
 /// 单独一层的价值：后续每一步的 match 都不必再写一遍 Abort 分支 ——
 /// 少一个能被忘掉的分支，就少一次"对端已经放弃而我们还在等下一个字段"。
 fn next_message<H: Read>(io: &mut H) -> PairResult<Incoming> {
+    // 「谁先动的手」（对端关闭 vs 本机预算到点）由 `message::read_message` 在折叠原始
+    // io::Error **之前**打日志回答 —— 这里只负责把对端的 PAIR_ABORT 翻成错误。
     let incoming = message::read_message(io)?;
     if let Some(err) = incoming.abort_err() {
         return Err(err);
