@@ -65,7 +65,15 @@ public abstract class HFXService {
     //   前一个传完是成功还是失败。加上这一帧之后，握手后先推一次，队列一变就推一次，
     //   传输期间每秒兜底一次，电脑界面和手机队列说的是同一件事。
     //   它是纯增量指令：只多一帧，已有帧的载荷和顺序一个字节都不动。
-    public static final int VERSION_CODE = 309;
+    // 309 → 319：配对 + 通道加密（记录层）。
+    //   一次跳 10 是为了对齐电脑侧议定的「带配对的最小版本」PairHandshake.PAIR_MIN_VERSION=319：
+    //   停在 309 的话，recordLayerAllowed（对端版本 ≥ 319 且配对开关打开）永远为 false，
+    //   加密路径在生产上等于不存在 —— 代码全在、门却关着。
+    //   判定语义没变，仍是**严格相等**（HFXServer.startServer 的 versionCode != VERSION_CODE）：
+    //   319 的手机只跟 319 的电脑说话。这不是保守，而是这一版新增的东西（配对帧、密钥树、
+    //   HFXT 报头、记录层）都是「要么两端都有、要么两端都没有」，放宽成 >= 就等于
+    //   「谁都能连」，而那正是配对要拦的事。
+    public static final int VERSION_CODE = 319;
     protected final LinkedBlockingDeque<ByteBuffer> buffers = new LinkedBlockingDeque<>();
     protected DataByteChannel ctChannel;
     /**

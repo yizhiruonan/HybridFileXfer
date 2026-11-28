@@ -30,6 +30,21 @@ public final class PairHandshake {
         return peerVersion >= PAIR_MIN_VERSION;
     }
 
+    /**
+     * 这一次连接要不要走记录层（加密）。
+     *
+     * <p>两个条件缺一不可：本机配对开关打开、对端版本 ≥ 319。任何一条不满足，这条连接上
+     * **一个字节的记录层都不能出现** —— 必须与 3.7.1（VERSION_CODE 309）逐字节一致。
+     * 这么苛刻是因为"半加密"比不加密更糟：一旦报头发出去了却按明文继续写，
+     * 两端就会永久错位，而现象只是"连不上"。
+     *
+     * <p>版本判定用 {@code >=} 而不是等值：等值校验在握手最前面（版本不符就已经断了），
+     * 这里只是防御"有人把版本判断挪了位置"。
+     */
+    public static boolean recordLayerAllowed(int peerVersion, boolean pairingEnabled) {
+        return pairingEnabled && supportsPairing(peerVersion);
+    }
+
     /** 各处超时（毫秒）。180s 只给「等用户按下按钮」，认证路径一律 2s 级。 */
     public static final class Timeouts {
         /** 等电脑 CONFIRM 的时间。 */
@@ -43,12 +58,21 @@ public final class PairHandshake {
         int confirm(String sasCode, String peerName, int timeoutMs);
     }
 
-    /** 握手成功后的结果。密钥就地弃用（本版只做认证，通道加密是下一里程碑）。 */
+    /** 握手成功后的结果：prk 交给 {@code PairChannelRegistry} 派生每条通道的记录层密钥。 */
     public static final class Result {
         public byte[] prk;
         public byte[] c2s;
         public byte[] s2c;
         public String sasCode;
+        /**
+         * 两个方向的 nonce 前缀（§5.13.7）。
+         *
+         * <p>记录层必须拿到它们：前缀不同是"同一把通道密钥在两个方向上不撞 nonce"的**唯一**依据。
+         * 不从这里带出来的话，上层只能自己再派生一遍 —— 而派生的 info 字符串一旦抄错，
+         * 症状是"通道偶尔能连、偶尔解不开"，极难定位。
+         */
+        public byte[] nprefixC2s;
+        public byte[] nprefixS2c;
         public byte[] peerStatPub;
         public byte[] peerFingerprint;
         public String peerName;
@@ -175,6 +199,8 @@ public final class PairHandshake {
         result.c2s = keys.c2s;
         result.s2c = keys.s2c;
         result.sasCode = keys.sasCode;
+        result.nprefixC2s = keys.nprefixC2s;
+        result.nprefixS2c = keys.nprefixS2c;
         result.peerStatPub = hello.statPub;
         result.peerFingerprint = peerFingerprint;
         result.peerName = hello.name;

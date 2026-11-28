@@ -4,11 +4,9 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 
-import top.weixiansen574.hybridfilexfer.core.HFXService;
+import top.weixiansen574.hybridfilexfer.core.pairing.PairHeader;
 
 /**
  * 共享监听套接字上的"连接分类器"。
@@ -30,7 +28,6 @@ import top.weixiansen574.hybridfilexfer.core.HFXService;
  */
 public class ServerListener implements AutoCloseable {
 
-    private static final byte[] CLIENT_HEADER = HFXService.CLIENT_HEADER.getBytes(StandardCharsets.UTF_8);
     /**
      * 判断"这个连接有没有先说话"的观察窗口。控制通道的协议头是连上后立刻写出的
      * （同一台机器上实测 1ms 内就到），100ms 已经是二十倍余量。
@@ -60,6 +57,27 @@ public class ServerListener implements AutoCloseable {
     private static final int KIND_TRANSFER = 2;
     private static final int KIND_INVALID = 3;
     private static final int KIND_CLOSED = 4;
+    /**
+     * 说 {@code HFXT} 的传输通道（319 起的新电脑端）。
+     *
+     * <p>它与 KIND_TRANSFER 的区别只有一个，但很关键：报头已经把这条连接**绑定到具体 cid**
+     * 和一把盐上了，所以它不能当"静默传输通道"用 —— 那种连接的第 5 个字节就应该按
+     * 记录层（{u8 type}{u32 len}）解析。混用的后果不是"报错"，而是两端各自按自己的理解
+     * 解析同一串字节，然后永远对不上。
+     */
+    private static final int KIND_TRANSFER_BOUND = 5;
+
+    /** 一条已经报过 HFXT 报头的传输通道：socket + 那 33 字节原文。 */
+    public static final class SecureTransfer {
+        public final SocketChannel socket;
+        /** 33 字节报头原文（交给 {@link PairHeader#parse} 校验，分类器不替它解释语义）。 */
+        public final byte[] header;
+
+        SecureTransfer(SocketChannel socket, byte[] header) {
+            this.socket = socket;
+            this.header = header;
+        }
+    }
 
     /** 已经握手完成、等待接入的控制通道（协议头已经被读掉） */
     public static final class PendingControl {
@@ -74,7 +92,21 @@ public class ServerListener implements AutoCloseable {
 
     private final ServerSocketChannel shared;
     private final ArrayDeque<PendingControl> stashed = new ArrayDeque<>();
-    private final ByteBuffer headerBuffer = ByteBuffer.allocate(4);
+    /**
+     * 观察第一批字节用的缓冲。
+     *
+     * <p><b>为什么必须 ≥33 而不是 4</b>：传输通道的 HFXT 报头是 33 字节
+     * （{@code b"HFXT" + cid + kcommit(8) + csalt(16) + conn_seq(4)}）。
+     * 用 4 字节的缓冲时，magic 恰好能读到，剩下的 29 字节留在 socket 里 ——
+     * 上层于是从"报头的第 5 个字节"开始当帧解析，整条连接从此错位。
+     * 这种错误最坏的地方在于**两端各自的实现都是"对的"**，只是永远对不上，
+     * 日志里只会看到"通道解不开"，看不出是缓冲少读了 29 字节。
+     *
+     * <p>控制通道（HFXC）仍然只消费前 4 字节，剩下的版本号留在 socket 里给握手套接。
+     */
+    private final ByteBuffer headerBuffer = ByteBuffer.allocate(PairHeader.LEN);
+    /** 已登记的"有人在等加密通道"的条数（见 {@link #wantBoundTransfers(int)}）。 */
+    private int boundTransfersWanted = 0;
 
     /**
      * 304：取消后重建时，已经接入但还没被会话领走的传输通道。
@@ -191,6 +223,12 @@ public class ServerListener implements AutoCloseable {
             if (kind == KIND_TRANSFER) {
                 return socket;
             }
+            if (kind == KIND_TRANSFER_BOUND) {
+                // 这条老路径（"随便来一条传输通道"）是没有报头概念的调用方在用：
+                // 报头已经被读掉了，交出去只会让对端从记录层中间开始解。
+                closeQuietly(socket);
+                continue;
+            }
             if (kind == KIND_CONTROL) {
                 PendingControl pending = new PendingControl(socket, takeHeader());
                 if (stashed.size() < MAX_STASHED) {
@@ -217,11 +255,37 @@ public class ServerListener implements AutoCloseable {
      * 连 192.168.3.117 时源地址一定在 192.168.3.0/24。对不上的先存起来，留给下一轮再取。
      */
     public SocketChannel takeTransferFor(java.net.InetAddress wanted, long timeoutMs) throws IOException {
+        SecureTransfer transfer = takeFor(wanted, timeoutMs, false);
+        return transfer == null ? null : transfer.socket;
+    }
+
+    /**
+     * 取一条**已经报过 HFXT 报头**的传输通道（配对开启时的正常路径）。
+     *
+     * <p>配套 {@link #wantBoundTransfers(int)}：没有挂号时 HFXT 连接按原语义当坏连接关掉，
+     * 挂号之后才被读齐 33 字节并留在这里等人来领。
+     *
+     * <p>返回的报头**还没有被信任**：调用方必须用 {@code PairChannelRegistry.open} 过一遍
+     * （kcommit / 盐 / 序号 / cid 冲突），解不开就关连接 —— 报头只是"这条连接自称是谁"。
+     */
+    public SecureTransfer takeSecureTransferFor(java.net.InetAddress wanted, long timeoutMs)
+            throws IOException {
+        return takeFor(wanted, timeoutMs, true);
+    }
+
+    private SecureTransfer takeFor(java.net.InetAddress wanted, long timeoutMs, boolean boundWanted)
+            throws IOException {
         long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
         while (System.currentTimeMillis() < deadline) {
             SocketChannel stashedSocket = takeStashed(wanted);
             if (stashedSocket != null) {
-                return stashedSocket;
+                if (boundWanted) {
+                    // 加密会话不认"静默传输通道"：那种连接没有报头，也就没有密钥。
+                    // 关掉而不是留着，否则下次取通道会把它当成本次的（错位）。
+                    closeQuietly(stashedSocket);
+                    continue;
+                }
+                return new SecureTransfer(stashedSocket, null);
             }
             SocketChannel socket = accept(deadline);
             if (socket == null) {
@@ -229,13 +293,36 @@ public class ServerListener implements AutoCloseable {
             }
             int kind = classify(socket);
             if (kind == KIND_TRANSFER) {
+                if (boundWanted) {
+                    // 加密会话里不该出现"一个字节都不发"的传输通道（319 的电脑端每条都会先报头）。
+                    // 出现只可能是另一端的实现退回明文 —— 留着它只会让本轮等满超时，
+                    // 于是先把话说明白：关掉，让调用方按"这条通道没连上"处理。
+                    closeQuietly(socket);
+                    continue;
+                }
                 if (sameSubnet(socket, wanted)) {
-                    return socket;
+                    return new SecureTransfer(socket, null);
                 }
                 // 不是这一条网卡的：先存着，等轮到它对应的网卡时再取
                 if (!stashTransfer(socket)) {
                     closeQuietly(socket);
                 }
+                continue;
+            }
+            if (kind == KIND_TRANSFER_BOUND) {
+                byte[] header = takeBoundHeader();
+                if (!boundWanted) {
+                    // 旧会话（配对关着）拿到一条新电脑端的加密通道：它没有明文可给旧协议，
+                    // 只能关掉。电脑端会按"这条通道没连上"处理，剩下的通道照常。
+                    closeQuietly(socket);
+                    continue;
+                }
+                if (sameSubnet(socket, wanted)) {
+                    return new SecureTransfer(socket, header);
+                }
+                // 报头已经读掉了，这条连接只能留给**同一个 cid 的网卡**用；
+                // 网段对不上就关掉 —— 塞进 spareTransfers 会让下一轮取到一条报头已丢的连接。
+                closeQuietly(socket);
                 continue;
             }
             if (kind == KIND_CONTROL) {
@@ -315,10 +402,36 @@ public class ServerListener implements AutoCloseable {
     }
 
     private byte[] takeHeader() {
+        // 控制通道只消费前 4 字节：缓冲已经是 33 字节，但 HFXC 后面的版本号（i32）
+        // 必须留在 socket 里给握手套接读 —— 这里多拷一个字节，握手就会读到错位的版本号。
         byte[] header = new byte[4];
         System.arraycopy(headerBuffer.array(), 0, header, 0, 4);
         headerBuffer.clear();
         return header;
+    }
+
+    /** 取走整个 33 字节 HFXT 报头（分类器已经读齐）。 */
+    private byte[] takeBoundHeader() {
+        byte[] header = new byte[PairHeader.LEN];
+        System.arraycopy(headerBuffer.array(), 0, header, 0, PairHeader.LEN);
+        headerBuffer.clear();
+        return header;
+    }
+
+    /**
+     * 宣布"接下来会有人来领加密通道"，条数与要建的传输通道数一致。
+     *
+     * <p>为什么要有这道挂号而不是无条件收 HFXT：配对开关关着时（或对端是 3.7.1），
+     * 一条说 HFXT 的连接**必须**和以前一样被当成坏连接关掉，否则旧电脑端会看到一条
+     * "连上了但没人说话"的通道。挂号只在真正要加密的那一轮里存在，退出去就恢复原语义。
+     */
+    public synchronized void wantBoundTransfers(int count) {
+        boundTransfersWanted = Math.max(boundTransfersWanted, Math.max(0, count));
+    }
+
+    /** 本轮结束：撤销挂号，HFXT 连接重新按"坏连接"处理。 */
+    public synchronized void endWantBoundTransfers() {
+        boundTransfersWanted = 0;
     }
 
     private SocketChannel accept(long deadline) throws IOException {
@@ -357,42 +470,22 @@ public class ServerListener implements AutoCloseable {
         // 全部失败，用户只能去手机上 force-stop 应用才能连回来（实测日志里连续 4 次）。
         long quietDeadline = start + CLASSIFY_WINDOW_MS;
         long headerDeadline = start + HEADER_COMPLETE_MS;
-        long lastRead = start;
+        long[] lastRead = {start};
         boolean closed = false;
+        boolean boundWanted = boundTransfersWanted() > 0;
         socket.configureBlocking(false);
         try {
-            while (headerBuffer.position() < 4) {
-                long now = System.currentTimeMillis();
-                if (headerBuffer.position() == 0) {
-                    if (now >= quietDeadline) {
-                        break;
-                    }
-                } else {
-                    // 已经开始说话了：只要还在陆续到达就一直等，最多 HEADER_COMPLETE_MS
-                    if (now >= headerDeadline || now - lastRead >= HEADER_STALL_MS) {
-                        break;
-                    }
-                }
-                int read;
-                try {
-                    read = socket.read(headerBuffer);
-                } catch (IOException e) {
-                    read = -1;
-                }
-                if (read == -1) {
-                    closed = true;
-                    break;
-                }
-                if (read == 0) {
-                    try {
-                        Thread.sleep(5);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("interrupted while classifying", e);
-                    }
-                } else {
-                    lastRead = System.currentTimeMillis();
-                }
+            // 阶段 1：先凑齐 4 字节，看清是谁先说话（HFXC / HFXT / 别的）。
+            closed = fill(socket, 4, 0, quietDeadline, headerDeadline, lastRead);
+            if (!closed && PairHeader.classify(headerBuffer.array(), headerBuffer.position(), boundWanted)
+                    == PairHeader.VERDICT_HFXT_PARTIAL) {
+                // 阶段 2：HFXT 的报头是 33 字节，必须一次读齐再交给会话层。
+                // 只读 4 字节就返回，等于把后面 29 字节留在 socket 里，
+                // 上层会从"报头的第 5 个字节"开始按记录层解析 —— 整条连接错位。
+                //
+                // 且这段计时必须沿用上面那套 HEADER_COMPLETE_MS / HEADER_STALL_MS：
+                // 报头比 4 字节长得多，退回单一 100ms 就会把"慢一点的正常连接"判成坏连接。
+                closed = fill(socket, PairHeader.LEN, 4, quietDeadline, headerDeadline, lastRead);
             }
         } finally {
             try {
@@ -401,18 +494,75 @@ public class ServerListener implements AutoCloseable {
                 // 连接已经断了，继续走下面的分支统一关掉
             }
         }
-        if (headerBuffer.position() == 4) {
-            return Arrays.equals(headerBuffer.array(), CLIENT_HEADER) ? KIND_CONTROL : KIND_INVALID;
+        int got = headerBuffer.position();
+        if (got == 0) {
+            return closed ? KIND_CLOSED : KIND_TRANSFER;
         }
-        if (closed) {
-            return KIND_CLOSED;
+        switch (PairHeader.classify(headerBuffer.array(), got, boundWanted)) {
+            case PairHeader.VERDICT_CONTROL:
+                // HFXC 只消费前 4 字节：版本号（i32）要留在 socket 里给握手套接读。
+                return KIND_CONTROL;
+            case PairHeader.VERDICT_TRANSFER_BOUND:
+                return KIND_TRANSFER_BOUND;
+            case PairHeader.VERDICT_SILENT:
+                return KIND_TRANSFER;
+            default:
+                // 说了话却没说清（半截 HFXC/HFXT、乱码）：头是定长 ASCII，这么久还半截
+                // 只可能是对端有问题，照旧当坏连接关掉。
+                return KIND_INVALID;
         }
-        if (headerBuffer.position() == 0) {
-            return KIND_TRANSFER;
+    }
+
+    /** 读挂号数（加锁读，避免和 wantBoundTransfers 抢出可见性）。 */
+    private synchronized int boundTransfersWanted() {
+        return boundTransfersWanted;
+    }
+
+    /**
+     * 非阻塞地把 socket 读到 {@code target} 个字节为止（{@code alreadyHave} 是阶段 1 已有的字节数）。
+     *
+     * <p>两套 deadline 的语义与原实现一致：一个字节都没来时只看 {@code quietDeadline}；
+     * 已经开始来了就只要"还在陆续到达"就一直等，最多 {@code headerDeadline}。
+     * 抽出来是因为 HFXT 要分两阶段读（先 4 字节认人、再 29 字节读齐），
+     * 而这两段的计时规则必须是同一套 —— 各写一份最容易让第二阶段退回单一 100ms，
+     * 那正是上面注释里那次事故的形状。
+     *
+     * @return true 表示对端先关了连接
+     */
+    private boolean fill(SocketChannel socket, int target, int alreadyHave,
+                         long quietDeadline, long headerDeadline, long[] lastRead) throws IOException {
+        while (headerBuffer.position() < target) {
+            long now = System.currentTimeMillis();
+            if (headerBuffer.position() == alreadyHave) {
+                if (now >= quietDeadline) {
+                    break;
+                }
+            } else {
+                if (now >= headerDeadline || now - lastRead[0] >= HEADER_STALL_MS) {
+                    break;
+                }
+            }
+            int read;
+            try {
+                read = socket.read(headerBuffer);
+            } catch (IOException e) {
+                read = -1;
+            }
+            if (read == -1) {
+                return true;
+            }
+            if (read == 0) {
+                try {
+                    Thread.sleep(5);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("interrupted while classifying", e);
+                }
+            } else {
+                lastRead[0] = System.currentTimeMillis();
+            }
         }
-        // 说了话却没在 HEADER_COMPLETE_MS 内说完 4 个字节：头是定长 ASCII，
-        // 这么久的半截头只可能是对端有问题，照旧当坏连接关掉。
-        return KIND_INVALID;
+        return false;
     }
 
     private static void closeQuietly(SocketChannel socket) {
