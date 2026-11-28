@@ -138,16 +138,22 @@ fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 fn emit(level: char, msg: &str, console: bool) {
     let (local_ts, utc_ts) = crate::util::timestamps();
-    if console && CONSOLE.load(Ordering::Relaxed) {
-        match level {
-            'E' => eprintln!("[{}] {}", local_ts, msg),
-            _ => println!("[{}] {}", local_ts, msg),
-        }
-    }
+    // **先写文件，再打控制台**。顺序不是随意的：控制台写是会阻塞的 ——
+    // Windows 控制台的 QuickEdit（在窗口里选中了文字）会把 stdout 冻住，
+    // 而 `println!` 一旦冻住，**调用它的线程就停在那里**：日志、心跳、断线判断
+    // 全部一起停，进程还活着、TCP 还 Established，从外面看就是「两边都静默」。
+    // 真机上「4 分钟一条日志都没有、12 秒心跳断线也没触发」正是这个形状：
+    // 那条断线日志本身就是被冻住的打印。先落盘之后，至少文件里的事实是全的。
     if let Ok(mut guard) = LOG_FILE.lock() {
         if let Some(file) = guard.as_mut() {
             let _ = writeln!(file, "[{}] [{}] {}", utc_ts, level, msg);
             let _ = file.flush();
+        }
+    }
+    if console && CONSOLE.load(Ordering::Relaxed) {
+        match level {
+            'E' => eprintln!("[{}] {}", local_ts, msg),
+            _ => println!("[{}] {}", local_ts, msg),
         }
     }
     if let Ok(guard) = ui_sink().lock() {
