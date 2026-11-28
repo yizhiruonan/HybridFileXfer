@@ -9,7 +9,9 @@
 //!    都会让两端算出不同的密钥，而现象只是"握手失败"，极难归因。
 //! 2. 每个原语都有 KAT（附录 A），**先跑通 KAT 再写协议流程**。
 //! 3. 整个功能挂在 `ENABLED` 开关后面（`Config::secure_pairing`，默认关）。
-//!    关闭时协议行为与 3.7.1（`VERSION_CODE = 309`）完全一致，
+//!    关闭时协议行为与**同为 319** 的对端完全一致：结构与 3.7.1（309）相同，
+//!    **只有版本字段从 309 变成 319**（`VERSION_CODE` 那一行有完整说明；
+//!    309 与 319 因为严格相等判定而**不互通**，这是有意打断的）。
 //!    这样真机上一旦出问题，改配置就能退回，不用回滚代码。
 
 pub mod bind;
@@ -38,8 +40,39 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
+/// 单测里的**线程局部**覆盖（只在 `cfg(test)` 下存在，产物里没有这条路径）。
+///
+/// 为什么不能直接 `set_enabled(true)`：`cargo test` 是并行的，而 `enabled()` 是全局量。
+/// 打开配对的用例一跑，同时进行的其它会话用例就会看到「配对开着」，拿着不演 PAIR 的
+/// 假手机去握手 —— 它们会随机变红，而且红的原因跟它们测的东西毫无关系。
+/// 线程局部之后，开关只对**发起 `Session::connect` 的那个线程**生效（握手本来就在
+/// 这个线程上跑，传输线程不读这个开关）。
+#[cfg(test)]
+thread_local! {
+    static TEST_ENABLED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_enabled_for_test(on: bool) {
+    TEST_ENABLED.with(|cell| cell.set(Some(on)));
+}
+
+/// 全局量本身（**不含**单测的线程局部覆盖）。
+///
+/// 存在的唯一理由：让用例能断言「`set_enabled_for_test` 没有顺手把全局也改了」——
+/// 改了全局就等于污染并行用例，而这个错误在单条用例里看不出来。
+#[cfg(test)]
+pub fn global_enabled_for_test() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 #[inline]
 pub fn enabled() -> bool {
+    // 单测可以按线程打开（见 `set_enabled_for_test`）；产物里这段不参与编译。
+    #[cfg(test)]
+    if let Some(on) = TEST_ENABLED.with(|cell| cell.get()) {
+        return on;
+    }
     ENABLED.load(Ordering::Relaxed)
 }
 

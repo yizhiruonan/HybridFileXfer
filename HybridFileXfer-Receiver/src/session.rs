@@ -283,7 +283,8 @@ impl Session {
         // 不会留下半截会话，也不需要动传输路径的一个字节。
         //
         // 三条纪律都在 pairing::wire 里守着：开关关的时候它一个字节都不写
-        // （3.7.1 的字节流逐字节一致）；认证压在 2s 级，只有用户显式发起配对才等 180s；
+        // （字节流与同为 319 的对端一致；结构与 3.7.1 相同，只有版本字段 309→319）；
+        // 认证压在 2s 级，只有用户显式发起配对才等 180s；
         // 失败时它已经写完 ABORT 并礼让关闭（L21：带着未读数据 close 会发 RST，
         // 把"我拒绝了你"变成"连接被重置"，手机会按断线 3 秒重连）。
         // 成功后它把读/写超时还给 HANDSHAKE_TIMEOUT，下面那几帧仍按老预算跑。
@@ -293,7 +294,8 @@ impl Session {
         // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
         let peer_version = proto::VERSION_CODE;
         // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
-        // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支，字节与 3.7.1 一致。
+        // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支；明文分支的字节与
+        // 同为 319 的对端一致（结构与 3.7.1 相同，只有版本字段 309→319）。
         let paired_keys = crate::pairing::wire::intercept_control_handshake(
             &mut reader,
             peer_version,
@@ -334,7 +336,8 @@ impl Session {
                         .map_err(pair_to_io)?,
                 )
             }
-            // 开关关着：这两个包装是纯转发，线上字节与 3.7.1 完全一致（有整条流的
+            // 开关关着：这两个包装是纯转发，线上字节与同为 319 的对端完全一致
+            // （结构与 3.7.1 相同，只有版本字段不同；有整条流的
             // 基线用例守着，见 control_stream_fixture 模块）。
             None => (
                 crate::pairing::stream::CtlReader::plain(reader),
@@ -545,7 +548,7 @@ impl Session {
             proto::write_utf(&mut cw, &attempt.name)?;
             let accepted = proto::read_bool(&mut reader)?;
             if accepted {
-                // 唯一决策点：开关关着时 open_transfer_channel 原样返回明文通道（3.7.1 基线），
+                // 唯一决策点：开关关着时 open_transfer_channel 原样返回明文通道（基线行为），
                 // 打开时发 HFXT 报头并接管记录层。这里直接写 DataChannel::plain 就等于
                 // 「只加密控制通道」—— 那正是本次要收口的那半截活（而且它在 pairing 之外
                 // 根本不可见，写错了是编译错误，不是线上才发现的明文）。
@@ -5081,8 +5084,14 @@ mod control_stream_fixture {
     //!
     //! 为什么要有它：记录层包装（CtlReader/CtlWriter）会改动控制通道的**每一条**读写路径。
     //! 开关关着时它们必须是纯转发 —— 这一条不能靠读代码时觉得「应该没变」，只能靠
-    //! 「录一次、之后逐字节比」。`testdata/control-stream-baseline.hex` 是 3.7.1 行为下
-    //! 录下来的那一份，改任何一处字节它都会红。
+    //! 「录一次、之后逐字节比」。`testdata/control-stream-baseline.hex` 是**本版**
+    //! （319）行为下录下来的那一份，改任何一处字节它都会红。
+    //!
+    //! 与 3.7.1 的关系（3.7.1 那份基线已经随版本号升级作废）：版本号 309 → 319 是
+    //! 一次**必然改字节**的改动，所以新保证不是「与 3.7.1 逐字节一致」，而是
+    //! **「配对关闭时，与同为 319 的对端字节一致；结构与 3.7.1 完全相同，
+    //! 只有版本字段从 309 变成 319」**。这份基线逐字节钉住了后半句：新旧两串只差
+    //! 版本那 4 个字节（`00 00 01 35` → `00 00 01 3f`），其余 31 个字节一字不差。
     //!
     //! 录制范围：首帧 → 版本 → 限速 → 网卡清单 → 通道握手 → 块大小 → 文件系统 id，
     //! 即 Session::connect 里电脑在控制通道上写出去的全部字节。
@@ -5218,7 +5227,7 @@ mod control_stream_fixture {
     fn control_stream_matches_recorded_baseline() {
         let _serial = rate_serial();
         // 记录层包装与 PAIR 接线都挂在这个开关后面；关着时必须是纯转发。
-        // 这里显式写成 false（而不是"指望默认值"）：这条用例守的就是「关着等于 3.7.1」。
+        // 这里显式写成 false（而不是"指望默认值"）：这条用例守的就是「关着 = 只多了版本字段」。
         crate::pairing::set_enabled(false);
         crate::ratelimit::set_configured_mb(0);
         let actual = to_hex(&record_plain_session());
@@ -5236,5 +5245,290 @@ mod control_stream_fixture {
             Err(_) => panic!("缺基线文件 {}：先设 HFX_FIXTURE_OUT 录一份", path.display()),
         };
         assert_eq!(actual, expected, "控制通道的字节流变了（左=实际，右=基线）");
+    }
+}
+
+#[cfg(test)]
+mod secure_session_e2e {
+    //! 端到端：**配对开启 → `Session::connect` 全程加密**。
+    //!
+    //! 记录层自己的单测只能证明「记录层是对的」，证明不了「`Session` 真的用了它」。
+    //! 这里拿一个真的 TCP 假手机走完整 PAIR 握手，然后交替验证两个方向：
+    //!   1. 手机侧**按记录层解密**电脑写出的每一个字节 —— 少包一帧、或某处仍写明文，
+    //!      这一侧当场解不开；
+    //!   2. 手机按记录层加密回去的帧，电脑必须解对（否则连接根本走不完，`connect` 会报错）；
+    //!   3. 传输通道上冒出来的第一个东西必须是 33 字节 HFXT 报头，且 `kcommit` 由**这一轮**
+    //!      握手的 prk 派生 —— 这条把「通道密钥」和「会话密钥」钉死在一起；
+    //!   4. 原始字节流里不许出现明文通道名/接收目录（只做第 1 条的实现里，
+    //!      「先写一遍明文再写一遍密文」也能过，所以必须有这一条）。
+    //!
+    //! 打开方式走的是**生产路径**：`pairing::enabled()` 开关 + `wire::pairing_dir()` 里的
+    //! 身份/信任表。测试不另开一条数据目录（那是 `pc_pair` 的做法，本分支不采用）。
+
+    use super::*;
+    use ring::rand::SystemRandom;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use crate::pairing::bind::{BindHeader, BIND_LEN};
+    use crate::pairing::channel::channel_record_keys;
+    use crate::pairing::identity::Identity;
+    use crate::pairing::kdf;
+    use crate::pairing::record::{RecordKey, RecordReader, RecordWriter};
+    use crate::pairing::trust::TrustStore;
+    use crate::pairing::wire::{self, TRUST_FILE};
+    use crate::pairing::{ecdh, message};
+
+    /// 控制通道的记录层 cid（和 `session` 里那个常量必须一致，这里独立写一遍当作对照）。
+    const CONTROL_CID: u8 = 0xFF;
+
+    /// 限速是**全局**量，这些用例会读它，所以要跟别的用例串行。
+    fn rate_serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 边读边抄：只有抄下来的才是电脑**真写出去**的字节（不是「我以为它写了什么」）。
+    struct Tee<R: Read> {
+        inner: R,
+        log: Vec<u8>,
+    }
+
+    impl<R: Read> Read for Tee<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.log.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// 把配对开关打开，**作用域结束（含 panic）就还原**。
+    ///
+    /// 为什么必须 RAII：写成「用例末尾再 set false」的话，中途 panic 那行永远执行不到，
+    /// 而开关是线程局部的、会跟着线程活到下一个用例（libtest 复用线程）——
+    /// 下一个用例就带着「配对开着」跑，红得跟它测的东西毫无关系。
+    struct PairingOn;
+
+    impl PairingOn {
+        fn new() -> PairingOn {
+            // 前提断言：进来的时候必须是关的。既防上一轮的残留，也防有人把
+            // `set_enabled_for_test` 当成「模拟配置」在别处乱调。
+            assert!(
+                !crate::pairing::enabled(),
+                "进用例时配对开关就是开着的：有别的用例没还原"
+            );
+            crate::pairing::set_enabled_for_test(true);
+            PairingOn
+        }
+    }
+
+    impl Drop for PairingOn {
+        fn drop(&mut self) {
+            crate::pairing::set_enabled_for_test(false);
+        }
+    }
+
+    #[test]
+    fn pairing_on_makes_the_whole_session_encrypted() {
+        let _serial = rate_serial();
+        crate::ratelimit::set_configured_mb(0);
+
+        // ---- 电脑侧：身份密钥与信任表就放在生产路径用的目录里 ----
+        //
+        // 已配对的设备走 `ConnectOnly`（2s 级、不弹 6 位码），所以要把手机的公钥指纹
+        // 先写进信任表 —— 这也正好把「信任表读得到」这件事一起验了。
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        {
+            let mut store = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+            store.add(*phone_identity.fingerprint(), "Pixel-319", 1_700_000_000);
+            store.save().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut sock = control;
+
+            // ---- 明文段：HFXC + 版本，回一个 bool ----
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(
+                proto::read_i32(&mut sock).unwrap(),
+                319,
+                "电脑必须报 319，配对门禁才可能打开（这是本用例的前提）"
+            );
+            proto::write_bool(&mut sock, true).unwrap();
+
+            // ---- PAIR：手机侧握手（附录 B 的流程）----
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let keys = kdf::derive(&z, &transcript).unwrap();
+            let sig = phone_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+
+            // ---- 从这一行起，控制通道上的每个字节都必须是记录 ----
+            let read_key =
+                RecordKey::new(&keys.c2s, keys.nprefix_c2s, CONTROL_CID, 0).unwrap();
+            let write_key =
+                RecordKey::new(&keys.s2c, keys.nprefix_s2c, CONTROL_CID, 1).unwrap();
+            let mut cr = RecordReader::new(
+                Tee {
+                    inner: sock.try_clone().unwrap(),
+                    log: Vec::new(),
+                },
+                read_key,
+            );
+            let mut cw = RecordWriter::new(sock.try_clone().unwrap(), write_key);
+
+            // 限速协商
+            let pc_limit = proto::read_i32(&mut cr).expect("限速那一帧必须是记录");
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            cw.flush().unwrap();
+
+            // 网卡清单
+            proto::write_i32(&mut cw, 1).unwrap();
+            proto::write_utf(&mut cw, "USB_ADB").unwrap();
+            proto::write_u8(&mut cw, 4).unwrap();
+            cw.write_all(&[127, 0, 0, 1]).unwrap();
+            proto::write_u8(&mut cw, 0).unwrap();
+            cw.flush().unwrap();
+
+            // 传输通道：电脑连上来之后，第一个东西必须是 33 字节 HFXT 报头
+            let (transfer, _) = listener.accept().unwrap();
+            // 5s 足够（报头在通道一建立就写出来了）；给短一点，坏掉时红得快。
+            transfer
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
+            assert_eq!(proto::read_utf(&mut cr).unwrap(), "USB_ADB");
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+
+            proto::write_i32(&mut cw, 512).unwrap();
+            cw.flush().unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+            let _fs = proto::read_i32(&mut cr).unwrap();
+            let seen_home = proto::read_utf(&mut cr).unwrap();
+
+            let mut bind_raw = [0u8; BIND_LEN];
+            {
+                let mut t: &TcpStream = &transfer;
+                t.read_exact(&mut bind_raw)
+                    .expect("传输通道的第一个东西必须是 HFXT 报头（明文），没读到就说明通道还是明文的");
+            }
+            let bind = BindHeader::decode(&bind_raw).unwrap();
+            (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared)
+        });
+
+        // ---- 电脑侧：走生产路径（`enabled()` + `pairing_dir()`）----
+        //
+        // 线程局部打开，只影响本测试线程：`cargo test` 是并行的，全局打开会让
+        // 同时跑的其它会话用例看到「配对开着」而随机变红（见 `set_enabled_for_test`）。
+        let home_dir = std::env::temp_dir().join("hfx-secure-session-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        // 「8 秒内别重试这个地址」的缓存是全局的，先清掉，否则这条通道可能被跳过。
+        unreachable_channels().lock().unwrap().clear();
+        // 开关只在这个块里开着：`connect` 走完，所有「要不要加密」的判断都已经落定。
+        let session = {
+            let _pairing_on = PairingOn::new();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 1)
+        };
+        // 还原之后再读一次：这个线程回到「关」，而且**全局量一点没动**
+        //（`set_enabled_for_test` 只写线程局部；写了全局就会污染并行用例）。
+        assert!(
+            !crate::pairing::enabled(),
+            "配对开关没还原：同一线程上后续用例会带着「开着」跑"
+        );
+        assert!(
+            !crate::pairing::global_enabled_for_test(),
+            "单测开关改到了全局量 —— 并行用例会被污染"
+        );
+
+        let (raw, bind, keys, seen_home, pc_limit, shared) = phone.join().unwrap();
+        assert!(
+            session.is_ok(),
+            "加密会话没跑通（配对开着时 connect 必须成功）：{:?}",
+            session.err()
+        );
+
+        // ① 手机解出来的明文就是电脑写的东西（说明整条流是同一条记录流，没漏帧）
+        assert_eq!(seen_home, home, "接收目录这一帧解出来不对");
+        assert_eq!(shared, pc_limit, "限速共用值解出来不对");
+
+        // ② 原始字节流里不许出现明文：只做 ① 的话，「先写一遍明文再写一遍密文」也能过
+        assert!(
+            !raw.windows(b"USB_ADB".len()).any(|w| w == b"USB_ADB"),
+            "控制通道上出现了明文通道名 —— 记录层漏了这一帧"
+        );
+        assert!(
+            !raw.windows(home.len()).any(|w| w == home.as_bytes()),
+            "控制通道上出现了明文接收目录 —— 记录层漏了这一帧"
+        );
+
+        // ③ 传输通道：HFXT 报头 + 由**这一轮**握手的 prk 派生的 kcommit
+        assert_eq!(bind.cid, 0, "cid 必须是网卡清单下标（0），不是 transfers 里的位置");
+        assert_eq!(
+            bind.kcommit,
+            kdf::kcommit(&keys.prk, 0, b"USB_ADB").unwrap(),
+            "kcommit 与握手 prk 对不上：传输通道用的不是这一轮会话的密钥"
+        );
+        assert!(bind.conn_seq >= 1, "conn_seq 从 1 起严格递增，0 是非法值");
+        assert_ne!(bind.csalt, [0u8; 16], "csalt 不能全 0（每条连接一个新盐）");
+        // 通道密钥真能派生出来（手机侧解得了这条通道的记录）；这条通道本轮没有数据，
+        // 所以只断言派生成功，不造流量。
+        let _ = channel_record_keys(
+            &keys.prk,
+            0,
+            b"USB_ADB",
+            &bind.csalt,
+            keys.nprefix_c2s,
+            keys.nprefix_s2c,
+            bind.conn_seq,
+        )
+        .unwrap();
     }
 }
