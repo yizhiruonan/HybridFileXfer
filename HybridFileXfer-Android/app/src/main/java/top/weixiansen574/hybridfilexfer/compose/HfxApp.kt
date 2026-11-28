@@ -1302,6 +1302,28 @@ private fun EnvironmentCard(state: UiState) {
     }
 }
 
+/**
+ * 「配对与加密（实验）」开关。
+ *
+ * <p>状态直接读写 [Config]（不绕 UiState）：这个开关只影响握手路径，不影响任何已渲染的列表，
+ * 所以没必要把整棵界面拖进重组。代价是它不走"改配置 → 广播"那条路，
+ * 但配对开关本来就只在下次连接时生效。
+ */
+@Composable
+private fun PairingSwitchPreference(activity: ComponentActivity) {
+    val config = remember { Config.getInstance(activity) }
+    var enabled by remember { mutableStateOf(config.isPairingEnabled()) }
+    SwitchPreference(
+        checked = enabled,
+        onCheckedChange = { on ->
+            enabled = on
+            config.isPairingEnabled = on
+        },
+        title = "配对与加密（实验）",
+        summary = "手机需在前台亮屏；锁屏或后台时配对请求会被拒绝，请解锁后重试。",
+    )
+}
+
 @Composable
 private fun SettingsPage(
     activity: ComponentActivity,
@@ -1371,6 +1393,12 @@ private fun SettingsPage(
                     title = "自动连接",
                     summary = "后台一直等待电脑连接（通知栏常驻）",
                 )
+                // 配对与加密（实验）：默认关。打开后连进来的电脑要先用六位码确认，
+                // 之后控制通道与传输通道都走 AES-256-GCM 记录层。
+                //
+                // 限制直接写在说明里，不藏在代码注释里：确认框是应用自己的界面，
+                // 手机锁屏或在别的页面时它根本不会显示 —— 用户必须知道这一点。
+                PairingSwitchPreference(activity)
                 // 全局悬浮窗：接收时在别的应用上也能看到进度（需要系统"显示在其他应用上层"权限）
                 SwitchPreference(
                     checked = android.provider.Settings.canDrawOverlays(activity),

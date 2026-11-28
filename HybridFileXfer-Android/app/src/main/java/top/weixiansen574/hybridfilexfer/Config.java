@@ -82,6 +82,23 @@ public class Config {
         preferences.edit().putBoolean("auto_connect", enabled).apply();
     }
 
+    /**
+     * 配对与加密（实验）：**默认关**。
+     *
+     * <p>默认关不是"不做"，而是因为确认框只存在于界面（见 PairingPromptHost）：打开之后
+     * 每台新电脑都要在手机亮屏时点一次六位码。默认开等于把用户推进一个他还不理解的流程。
+     *
+     * <p>关着时行为必须与 3.7.1 逐字节一致（明文、无 PAIR 帧、无 HFXT 报头）——
+     * 这条由 PairRecordGateTest 里对端 309 的那组用例守着。
+     */
+    public boolean isPairingEnabled() {
+        return preferences.getBoolean("pairing_enabled", false);
+    }
+
+    public void setPairingEnabled(boolean enabled) {
+        preferences.edit().putBoolean("pairing_enabled", enabled).apply();
+    }
+
     /** 已启用的网卡名称，逗号分隔，例如 "USB_ADB,wlan0" */
     public String getEnabledInterfaceNames() {
         return preferences.getString("enabled_interfaces", "");

@@ -26,11 +26,15 @@ class MiuixMainActivity : ComponentActivity() {
         super.onResume()
         // 前台时用应用内浮层；退到后台才显示全局悬浮窗
         top.weixiansen574.hybridfilexfer.ServerService.appVisible = true
+        // 配对确认框只存在于本界面：锁屏或用户在别的页面时它根本不会显示，
+        // 所以"在不在前台"直接决定配对请求是当场拒绝还是等人确认
+        top.weixiansen574.hybridfilexfer.core.pairing.PairingHub.onActivityStarted()
     }
 
     override fun onPause() {
         super.onPause()
         top.weixiansen574.hybridfilexfer.ServerService.appVisible = false
+        top.weixiansen574.hybridfilexfer.core.pairing.PairingHub.onActivityStopped()
     }
 
     // 点通知栏常驻通知回来：让界面把接收进度窗口重新弹出来
@@ -129,6 +133,8 @@ class MiuixMainActivity : ComponentActivity() {
                 dynamicColor = dynamicColor && uiStyle == 1,
                 dynamicEpoch = dynamicEpoch,
             ) {
+                // 六位码确认框挂在根布局：用户在文件列表、设置页任何地方都能看到它
+                PairingPromptHost()
                 HfxApp(
                     activity = this,
                     themeMode = themeMode,
