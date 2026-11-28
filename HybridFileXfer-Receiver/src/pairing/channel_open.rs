@@ -37,6 +37,14 @@ fn next_conn_seq() -> u32 {
     SEQ.fetch_add(1, Ordering::Relaxed) as u32
 }
 
+/// 地址为空时给个明确占位，别让日志出现 `None`（读日志的人要猜是哪个 None）。
+fn describe(addr: Option<std::net::SocketAddr>) -> String {
+    match addr {
+        Some(addr) => addr.to_string(),
+        None => "地址未知".to_string(),
+    }
+}
+
 /// 决定并构造一条传输通道。
 ///
 /// `keys` 的生命周期是**会话级**（随 `Session` 存活，握手时 clone 一次就够）：
@@ -53,6 +61,7 @@ pub fn open_transfer_channel(
     // 先记下对端地址：日志里必须写清「报头发到哪儿去了」（多网卡时四条记录全靠它区分），
     // 而 `stream` 后面会被 move 进通道。
     let peer = stream.peer_addr().ok();
+    let local = stream.local_addr().ok();
     let Some(keys) = keys else {
         // 开关关闭：这条路必须与 3.7.1 逐字节一致（有整条流的基线用例守着）。
         return DataChannel::plain(stream);
@@ -84,15 +93,30 @@ pub fn open_transfer_channel(
             // 首字节窗口，报头晚到就是「静默的旧式通道」被拒）、**发往哪个地址**（多网卡时
             // 四条日志里哪条对应哪张网卡）、**用哪个 cid/conn_seq**（手机说「这条通道解不开」
             // 时要能立刻对上是哪条）。
+            // 写完之后再补两样东西，都是为了**对账**：真机出现过「电脑说发了 33 字节、
+            // 平板 1.5 秒内一个字节都没收到」。要判断是「写错了 socket」还是「对端读错了
+            // fd」，日志里必须有本端端口（和平板的 `remote=…:9664` 对齐）和写完那一刻
+            // socket 上挂着的错误（RST 会是 10054；`take_error` 把错误取走，不影响后续）。
+            let sock_err = stream.take_error().ok().flatten();
+            // 再加一刀：写完那一刻**对端有没有把这条连接关掉**。
+            // 这是「谁的锅」的分水岭：
+            //   * `对端已关闭=false` ⇒ 连接当时还活着，33 字节已经进了内核发送队列，
+            //     对端只要在读这条连接就一定能拿到 —— 它读不到，就是它读错了 fd/缓冲；
+            //   * `对端已关闭=true` ⇒ 对端在我们写之前/写的同时就关了，这 33 字节去向不明。
+            // `probe_closed` 只 peek 不读（非阻塞翻一下再翻回来），不会吃掉任何字节。
+            let peer_closed = super::stream::probe_closed(&stream);
             log::info(&format!(
-                "已发 HFXT 报头（通道 {}，cid={}，conn_seq={}）→ {}",
+                "已发 HFXT 报头（通道 {}，cid={}，conn_seq={}）本端 {} → 对端 {}，写后 {}，对端已关闭={}",
                 name,
                 cid,
                 conn_seq,
-                match peer {
-                    Some(peer) => peer.to_string(),
-                    None => "对端地址未知".to_string(),
-                }
+                describe(local),
+                describe(peer),
+                match sock_err {
+                    Some(e) => format!("socket 报错 {:?}", e),
+                    None => "无错误".to_string(),
+                },
+                peer_closed
             ));
             channel
         }
