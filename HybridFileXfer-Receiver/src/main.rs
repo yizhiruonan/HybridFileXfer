@@ -174,11 +174,19 @@ fn run() -> i32 {
     };
     let options = engine::options_from_config(&cfg, mode, &exe_dir);
     let stop = Arc::new(AtomicBool::new(false));
-    engine::run(options, stop, Arc::new(|state: EngineState| {
-        if let EngineState::Retrying(message) = state {
-            let _ = message;
-        }
-    }));
+    engine::run(
+        options,
+        stop,
+        Arc::new(|state: EngineState| {
+            // 命令行版也要把「不会自动重试」那类结论打到屏幕上。
+            // 以前这个闭包什么都不做：Blocked 的说明只进了日志文件，用户在终端里
+            // 看到的是程序在不停重试、然后一声不响地退出 —— 等于没说。
+            if let EngineState::Blocked(message) = state {
+                println!();
+                println!(" {}{}", i18n::tr("无法连接：", "cannot connect: "), message);
+            }
+        }),
+    );
     0
 }
 

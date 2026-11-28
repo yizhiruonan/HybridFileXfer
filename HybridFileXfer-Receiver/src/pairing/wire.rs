@@ -371,6 +371,63 @@ fn to_io_error(err: PairError) -> io::Error {
     )
 }
 
+/// 「对端要求配对、本端没开」这条死路给用户看的话。
+///
+/// 为什么值得专门写一句：闸门关着时本端**一个字节都不写**（见 `intercept_at` 的纪律 1），
+/// 但 319 的手机一旦开了配对开关，就会**等着**电脑发 `PAIR_HELLO`；它把随后收到的普通
+/// 控制帧当成配对消息解析（`PairWire.read tag=0` 不识别）→ 判握手失败 → 关连接。
+/// 电脑这边只看到「第一帧就断」，以前一路折成 `failed to fill whole buffer` ——
+/// 那句话等于没说：用户不知道是自己手机上开了开关。
+///
+/// 判定依据（三条同时成立，缺一不可）：
+///   1. 本端闸门关着（没开 `secure_pairing`、也没传 `--pair`）；
+///   2. 对端版本 ≥ `PAIR_MIN_VERSION`（它**有能力**要求配对）；
+///   3. 版本交换之后**第一帧**就断（EOF / RST / 写失败）—— 还没进入任何应用层交换。
+///
+/// 这三条只是「很可能」，不是协议保证（协议里没有"我需要配对"这种帧），所以
+/// 文案末尾留了一句兜底：真出现误判，用户把日志发回来我们才知道。
+pub fn pairing_required_message(peer_version: i32) -> String {
+    format!(
+        "该设备已开启「配对与加密」，本端未开启配对，连接被拒绝。\
+         请在电脑端加 --pair 完成一次配对（手机需点确认），\
+         或关闭手机的「配对与加密（实验）」开关。\
+         （判定依据：对端协议 {} 支持配对，但在版本交换后立刻关闭了连接；\
+         若手机端其实没开这个开关，请把这条日志发给我们）",
+        peer_version
+    )
+}
+
+/// 这条 io 错误是不是上面那句「对端要求配对」。
+///
+/// 引擎用它区分两种 `PermissionDenied`：**对端要求配对**（文案已经是给用户看的了，
+/// 直接原样显示）和 **PE 拒绝**（技术文案，界面要换成更好懂的一句）。
+pub fn is_pairing_required(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        && err.to_string().starts_with("该设备已开启「配对与加密」")
+}
+
+/// 把「版本交换后第一帧就断」翻译成 `PermissionDenied`（若三条判据成立）。
+///
+/// 不成立时**原样返回**：绝不能把普通的网络抖动说成"你手机开了配对"。
+pub fn map_first_frame_error(err: io::Error, pairing_off: bool, peer_version: i32) -> io::Error {
+    use io::ErrorKind;
+    let looks_like_close = matches!(
+        err.kind(),
+        ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected
+    );
+    if !pairing_off || peer_version < PAIR_MIN_VERSION || !looks_like_close {
+        return err;
+    }
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        pairing_required_message(peer_version),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

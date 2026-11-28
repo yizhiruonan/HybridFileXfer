@@ -169,6 +169,76 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
+/// 重试退避：**1s → 2s → 4s → 8s → 15s 封顶**。
+///
+/// 以前是固定 1s 一次、无休止重试：日志被同一句话刷满，界面一直在转，用户以为程序在忙 ——
+/// 实际上对端根本没起来。退避让「等它自己好」这类失败越来越安静，同时**不放弃**重试
+/// （放弃重试是 `Attempt::Blocked` 的事，两者语义不同，见下面的注释）。
+///
+/// 纯计数实现、不读时钟：测试直接断言返回值序列，不用真等。
+#[derive(Debug, Default, Clone)]
+pub struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    pub fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    /// 取下一档延迟并推进。序列：1s, 2s, 4s, 8s, 15s, 15s, …
+    pub fn next_delay(&mut self) -> Duration {
+        let shift = self.attempt.min(4);
+        self.attempt = self.attempt.saturating_add(1);
+        let ms = 1000u64.saturating_mul(1u64 << shift).min(15_000);
+        Duration::from_millis(ms)
+    }
+
+    /// 成功了：下次失败从 1s 重新开始。
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
+/// 被手机明确拒绝时，日志抬头的第一句。
+///
+/// 两种 `PermissionDenied` 的含义完全不同，不能共用一句话：
+///   * **对端要求配对**（3.8.0 之前是「静默断开 1 Hz 重试」，见 PAIRING-PLAN §3.1.1）；
+///   * **PE 拒绝**（没配对/被吊销/用户拒绝/SAS 不符）。
+fn refused_headline(err: &std::io::Error) -> &'static str {
+    if crate::pairing::wire::is_pairing_required(err) {
+        tr(
+            "对端要求配对，本端未开启配对",
+            "the peer requires pairing but pairing is off here",
+        )
+    } else {
+        tr(
+            "无线连接被手机拒绝（未配对）",
+            "phone refused the wireless link (not paired)",
+        )
+    }
+}
+
+/// 界面上「不会自动重试」那句话。
+///
+/// 「对端要求配对」这条的文案由 session 侧写好（含 `--pair` 与「配对与加密」两个关键词），
+/// **原样显示**：那句话本身就是给用户看的，再套一层反而把可操作信息丢了。
+fn blocked_message(err: &std::io::Error) -> String {
+    if crate::pairing::wire::is_pairing_required(err) {
+        err.to_string()
+    } else {
+        tr(
+            "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
+            "this phone is not paired with this computer; the wireless link was refused and will not be retried",
+        )
+        .to_string()
+    }
+}
+
 enum Attempt {
     /// 没有可用的 adb 设备（没插线 / 没授权）
     NoDevice,
@@ -192,6 +262,9 @@ struct AdbCycle {
     last_start_ok: bool,
     /// 上一次打印「adb 连接没成功」的时间，避免每秒刷一行
     last_fail_log: Instant,
+    /// 上一次「连不上」的原因。**同一个原因只打一次**（换了原因立刻打）——
+    /// 1 Hz 重试时同一句话会把日志刷满，用户看不出「到底有没有变化」。
+    last_fail_reason: Option<String>,
     /// 这一轮「开始接收」里已经连上过手机了。连上过之后再断开（用户在手机上点「停止服务」
     /// 是最常见的情况）就不再自动拉起手机端服务 —— 否则手机上刚变「启动服务并等待连接」，
     /// 两三秒后又被电脑拉回来，用户看到的是「点了停止却停不下来」。
@@ -219,6 +292,7 @@ impl AdbCycle {
             seen: false,
             last_start_ok: true,
             last_fail_log: Instant::now() - Duration::from_secs(60),
+            last_fail_reason: None,
             connected_once: false,
             stop_notice_shown: false,
             start_fails: 0,
@@ -432,17 +506,11 @@ impl AdbCycle {
                     if e.kind() == std::io::ErrorKind::PermissionDenied {
                         log::warn(&format!(
                             "{} {}: {}",
-                            tr(
-                                "无线连接被手机拒绝（未配对）",
-                                "phone refused the wireless link (not paired)"
-                            ),
+                            refused_headline(&e),
                             device.serial,
                             e
                         ));
-                        on_state(EngineState::Blocked(tr(
-                            "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
-                            "this phone is not paired with this computer; the wireless link was refused and will not be retried",
-                        ).to_string()));
+                        on_state(EngineState::Blocked(blocked_message(&e)));
                         return Attempt::Blocked;
                     }
                     last_error = Some(e.to_string());
@@ -454,12 +522,14 @@ impl AdbCycle {
                 }
             }
         }
-        if self.last_fail_log.elapsed() >= Duration::from_secs(10) {
-            log::info(&format!(
-                "adb 连接没成功（稍后重试）：{}",
-                last_error.unwrap_or_else(|| "timeout".to_string())
-            ));
+        // 同一个原因只打一次（换了原因立刻打），另外仍然保留 10 秒节流：
+        // 退避把重试间隔拉到 15 秒之后，这一行本来也不会再刷屏。
+        let reason = last_error.unwrap_or_else(|| "timeout".to_string());
+        let changed = self.last_fail_reason.as_deref() != Some(reason.as_str());
+        if changed || self.last_fail_log.elapsed() >= Duration::from_secs(10) {
+            log::info(&format!("adb 连接没成功（稍后重试）：{}", reason));
             self.last_fail_log = Instant::now();
+            self.last_fail_reason = Some(reason);
         }
         // 一直连不上、手机上 App 也打不开：把真实原因说到界面上去。
         // 原来这里只有每 10 秒一行的日志，用户看到的是「检测到手机 … 等待中」一动不动，
@@ -495,18 +565,21 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
         ));
     }
     let mut cycle = AdbCycle::new();
+    // 失败退避：1s → 2s → 4s → 8s → 15s（连上就归零）。以前固定 1s，日志刷满还看不出变化。
+    let mut backoff = Backoff::new();
 
     while !stop.load(Ordering::Relaxed) {
         if let Some(adb) = &adb {
             match cycle.attempt(options, adb, stop, on_state) {
                 Attempt::Ran => {
+                    backoff.reset();
                     if !sleep_unless_stopped(stop, Duration::from_millis(500)) {
                         break;
                     }
                     continue;
                 }
                 Attempt::Retry => {
-                    if !sleep_unless_stopped(stop, Duration::from_millis(1000)) {
+                    if !sleep_unless_stopped(stop, backoff.next_delay()) {
                         break;
                     }
                     // adb 不通时也给局域网发现一次机会
@@ -525,8 +598,11 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
             }
         }
 
-        match try_discovery(&discovery, options, stop, on_state) {
-            DiscoveryAttempt::Ran => continue,
+        match try_discovery(&discovery, options, stop, on_state, &mut backoff) {
+            DiscoveryAttempt::Ran => {
+                backoff.reset();
+                continue;
+            }
             // 局域网那边同样可能被拒：一样不再重试，别把 800ms 的节拍当心跳
             DiscoveryAttempt::Blocked => break,
             DiscoveryAttempt::NoPeer => {}
@@ -543,9 +619,13 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
         "using LAN discovery only (UDP broadcast)",
     ));
     let discovery = Discovery::shared(DISCOVERY_PORT);
+    let mut backoff = Backoff::new();
     while !stop.load(Ordering::Relaxed) {
-        match try_discovery(&discovery, options, stop, on_state) {
-            DiscoveryAttempt::Ran => continue,
+        match try_discovery(&discovery, options, stop, on_state, &mut backoff) {
+            DiscoveryAttempt::Ran => {
+                backoff.reset();
+                continue;
+            }
             // 被手机拒了（没配对）：广播再发现同一台也只是再被拒一次
             DiscoveryAttempt::Blocked => break,
             DiscoveryAttempt::NoPeer => {}
@@ -572,6 +652,7 @@ fn try_discovery(
     options: &EngineOptions,
     stop: &Arc<AtomicBool>,
     on_state: &StateSink,
+    backoff: &mut Backoff,
 ) -> DiscoveryAttempt {
     let Some(peer) = discovery.best() else {
         return DiscoveryAttempt::NoPeer;
@@ -600,23 +681,13 @@ fn try_discovery(
         }
         Err(e) => {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
-                log::warn(&format!(
-                    "{} {}: {}",
-                    tr(
-                        "无线连接被手机拒绝（未配对）",
-                        "phone refused the wireless link (not paired)"
-                    ),
-                    peer.ip,
-                    e
-                ));
-                on_state(EngineState::Blocked(tr(
-                    "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
-                    "this phone is not paired with this computer; the wireless link was refused and will not be retried",
-                ).to_string()));
+                log::warn(&format!("{} {}: {}", refused_headline(&e), peer.ip, e));
+                on_state(EngineState::Blocked(blocked_message(&e)));
                 return DiscoveryAttempt::Blocked;
             }
+            // 连不上：按退避等（1s → 2s → … → 15s），别 1 Hz 刷同一句话
             log::debug(&format!("connect to discovered peer: {}", e));
-            sleep_unless_stopped(stop, Duration::from_millis(1000));
+            sleep_unless_stopped(stop, backoff.next_delay());
             DiscoveryAttempt::NoPeer
         }
     }
@@ -647,19 +718,8 @@ fn run_ip(ip: IpAddr, options: &EngineOptions, stop: &Arc<AtomicBool>, on_state:
                 // 手机明确拒绝（没配对/被吊销）：3 秒一拍的自动重连到此为止。
                 // 日志留技术版（io::Error 里带着 PE 码），界面只给人话。
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    log::warn(&format!(
-                        "{} {}: {}",
-                        tr(
-                            "无线连接被手机拒绝（未配对）",
-                            "phone refused the wireless link (not paired)"
-                        ),
-                        ip,
-                        e
-                    ));
-                    on_state(EngineState::Blocked(tr(
-                        "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
-                        "this phone is not paired with this computer; the wireless link was refused and will not be retried",
-                    ).to_string()));
+                    log::warn(&format!("{} {}: {}", refused_headline(&e), ip, e));
+                    on_state(EngineState::Blocked(blocked_message(&e)));
                     break;
                 }
                 if last_warn.elapsed() >= Duration::from_secs(10) {
@@ -826,5 +886,94 @@ pub fn options_from_config(
         adb_search_dir: adb_search_dir.to_path_buf(),
         local_port: config.port,
         pinned: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAIR_V: i32 = crate::pairing::wire::PAIR_MIN_VERSION;
+
+    /// 退避序列：1s → 2s → 4s → 8s → 15s 封顶，之后再怎么失败都是 15s。
+    ///
+    /// 断言的是 `next_delay()` 的返回值序列 —— 这个函数不读系统时钟、也不睡，
+    /// 所以「用注入时钟别真等」在这里等于「纯计数」，测试毫秒级跑完。
+    #[test]
+    fn backoff_grows_then_caps() {
+        let mut b = Backoff::new();
+        let seq: Vec<u64> = (0..7).map(|_| b.next_delay().as_millis() as u64).collect();
+        assert_eq!(seq, vec![1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+        assert!(
+            seq.windows(2).all(|w| w[0] <= w[1]),
+            "重试间隔必须单调不减：{:?}",
+            seq
+        );
+    }
+
+    /// 连上之后重新从 1s 开始 —— 否则一次抖动会让后面每一轮都白等 15 秒。
+    #[test]
+    fn backoff_resets_after_success() {
+        let mut b = Backoff::new();
+        assert_eq!(b.next_delay().as_millis(), 1000);
+        assert_eq!(b.next_delay().as_millis(), 2000);
+        b.reset();
+        assert_eq!(b.attempt(), 0);
+        assert_eq!(b.next_delay().as_millis(), 1000);
+    }
+
+    /// 「对端要求配对」这条例外：必须落在「不会自动重试」那一类，且文案里
+    /// **同时**带 `--pair` 与「配对与加密」两个可操作关键词。
+    #[test]
+    fn pairing_required_message_is_actionable() {
+        let err = crate::pairing::wire::map_first_frame_error(
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ),
+            true,
+            PAIR_V,
+        );
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "必须是引擎会停下来问用户的那一类（Blocked），不能继续 1 Hz 重试"
+        );
+        let text = blocked_message(&err);
+        assert!(text.contains("--pair"), "文案里要有可操作的入口：{}", text);
+        assert!(
+            text.contains("配对与加密"),
+            "文案里要点名手机上那个开关：{}",
+            text
+        );
+        assert!(crate::pairing::wire::is_pairing_required(&err));
+        // 英文语境下也必须带同样的关键词（这条文案故意不走 tr：两句都能照做）
+        assert!(text.contains("--pair"));
+    }
+
+    /// 判据不成立时**一个字都不改**：普通断线不能被说成「你手机开了配对」。
+    #[test]
+    fn ordinary_disconnect_is_not_blamed_on_pairing() {
+        let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        // 1) 本端开了配对（--pair / 配置里开着）：不归这条判据管
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(eof(), false, PAIR_V).kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // 2) 对端版本太老：它根本没有配对能力，别冤枉它
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(eof(), true, 309).kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // 3) 不是断线类错误（超时）：原样返回
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
+                true,
+                PAIR_V
+            )
+            .kind(),
+            std::io::ErrorKind::TimedOut
+        );
     }
 }

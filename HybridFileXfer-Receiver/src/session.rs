@@ -320,6 +320,11 @@ impl Session {
         // 下面的 match 会把 paired_keys move 进控制通道，而传输通道（建连循环和
         // 之后的 rebuild_transfers）同样需要它 —— 因此在这里留一份会话级的副本。
         let session_keys = paired_keys.clone();
+        // 闸门关着 = 这次一个字节都没走配对。下面第一帧就断的话，最可能的解释是
+        // 「对端开了配对开关、正等着 PAIR_HELLO」——那时它会把我们的普通控制帧当成
+        // 配对消息解析然后关连接。把这个判断记在这里，好让断线时能说清原因
+        // （见 pairing::wire::map_first_frame_error 的三条判据）。
+        let pairing_off = paired_keys.is_none();
 
         // ---- 从这一行起，控制通道的每个字节都要走记录层（IS-4） ----
         //
@@ -386,10 +391,18 @@ impl Session {
         // 定下来之后两端都存这个数、都按这个数跑，界面上显示的也是它 ——
         // 以前是「电脑写 20、手机写 5，实际跑 5，但两边界面各写各的」。
         let local_limit_mb = crate::ratelimit::configured_mb();
-        proto::write_i32(&mut writer, local_limit_mb)?;
-        writer.flush()?;
+        // 这三处是"配对之后的第一帧"。用 map_first_frame_error 而不是裸 ?：
+        // 对端要求配对时它会立刻关连接，以前这里折成 failed to fill whole buffer，
+        // 用户看不到"你的手机开了配对"。判据不成立时这个函数原样返回，一个字都不改。
+        proto::write_i32(&mut writer, local_limit_mb).map_err(|e| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        })?;
+        writer
+            .flush()
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         // 手机读完会把它认下来的共用值写回来（可能等于它自己的值）。
-        let shared_mb = proto::read_i32(&mut reader)?;
+        let shared_mb = proto::read_i32(&mut reader)
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         // adopt 内部含 set_limit（会 reset_window），这里不用再调一次。
         crate::ratelimit::adopt_configured_mb(shared_mb as i64);
         // limit_text 自己带单位（"5 MB/s" / "不限速"），所以格式串里不要再写 MB/s ——
@@ -402,26 +415,33 @@ impl Session {
         // 这一帧已经把值对齐了。代次不用在这里记：Session 结构体就是在握手之后
         // 构造的，limit_epoch 的初值取的就是此刻的代次，刚连上不会多发一帧。
 
-        let count = proto::read_i32(&mut reader)?;
+        let count = proto::read_i32(&mut reader)
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         if count <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the phone is not offering any network interface",
             ));
         }
+        // 这一段同样属于「配对之后的第一段交换」：手机在我们写完限速帧之后就把连接关掉时，
+        // 断点可能落在其中任何一处（实测落在网卡数量那一帧）。所以逐处过同一个翻译器，
+        // 判据不成立时它原样返回，行为与改动前完全一致。
+        let first_exchange = |e: std::io::Error| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        };
         let mut interfaces = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let name = proto::read_utf(&mut reader)?;
-            let address_length = proto::read_u8(&mut reader)? as usize;
+            let name = proto::read_utf(&mut reader).map_err(first_exchange)?;
+            let address_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let mut address_bytes = vec![0u8; address_length];
-            reader.read_exact(&mut address_bytes)?;
+            reader.read_exact(&mut address_bytes).map_err(first_exchange)?;
             let address = ip_from_bytes(&address_bytes)?;
-            let bind_length = proto::read_u8(&mut reader)? as usize;
+            let bind_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let bind = if bind_length == 0 {
                 None
             } else {
                 let mut bind_bytes = vec![0u8; bind_length];
-                reader.read_exact(&mut bind_bytes)?;
+                reader.read_exact(&mut bind_bytes).map_err(first_exchange)?;
                 Some(ip_from_bytes(&bind_bytes)?)
             };
             interfaces.push(PeerInterface {
