@@ -133,6 +133,17 @@ fn run() -> i32 {
     log::init(Some(exe_dir.join("receiver.log")), args.verbose);
     // 命令行版虽然能看见 stderr，但开机脚本里那点输出没人看；落盘才查得到
     log::install_panic_hook();
+    // 首次配对时电脑必须把 6 位配对码显示出来：手机那头显示了、这头什么都没有，
+    // 「两边对着看」就只剩一边，SAS 防中间人的意义归零。这里打到 stdout（宽度固定，
+    // 一眼能圈出来），日志里另有一份（wire::run 里那句 info）。
+    hfx_receiver::pairing::wire::set_sas_reporter(Some(Arc::new(|code: &str| {
+        println!();
+        println!("  ┌── 配对码 ────────────────────┐");
+        println!("  │         {}         │", code);
+        println!("  └──────────────────────────────┘");
+        println!("   手机上显示的数字必须与它一致。不一致就是有人在中间拦截，请点取消。");
+        println!();
+    })));
     print_banner(&cfg, &config_path, &exe_dir, args.ip, limit_from_cli);
 
     let mode = if args.discover {

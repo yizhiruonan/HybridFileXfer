@@ -257,6 +257,21 @@ impl Session {
             CONNECT_TIMEOUT,
             None,
         )?;
+        // 真机排查要的：这条连接到底是从「哪个本机地址、哪个源端口」出去的。
+        // 走本地代理和直连在 PC 侧能看到的差别只有这一个 + 下面那行网卡清单，
+        // 否则「代理能通、直连超时」就只能靠猜。
+        match (control.local_addr(), control.peer_addr()) {
+            (Ok(local), Ok(remote)) => log::info(&format!(
+                "控制通道已连接 {} → {}（本机非回环网卡：{:?}）",
+                local,
+                remote,
+                crate::netif::local_ipv4()
+                    .iter()
+                    .filter(|ip| !ip.is_loopback())
+                    .collect::<Vec<_>>()
+            )),
+            _ => log::debug("控制通道已连接（本端/对端地址取不到）"),
+        }
         control.set_nodelay(true)?;
         control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         control.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
@@ -400,6 +415,21 @@ impl Session {
                 bind,
             });
         }
+        // 真机排查要的：手机到底报了几张网卡、每张是什么地址。
+        // 「4 条传输通道全超时」这种故障，第一件要排除的就是「四个名字其实指向同一个地址」
+        // 或者「地址不在本机任何网卡的网段里」—— 这两件事这一行就能看出来。
+        log::info(&format!(
+            "手机报了 {} 张网卡：{}",
+            interfaces.len(),
+            interfaces
+                .iter()
+                .map(|i| match i.bind {
+                    Some(bind) => format!("{}({}，指定源 {})", i.name, i.address, bind),
+                    None => format!("{}({})", i.name, i.address),
+                })
+                .collect::<Vec<_>>()
+                .join("，")
+        ));
         if expected_interfaces > 0 && expected_interfaces != interfaces.len() {
             log::debug(&format!(
                 "interface count changed: expected {} got {}",
@@ -533,14 +563,25 @@ impl Session {
                             .unwrap()
                             .insert(attempt.address, Instant::now());
                         log::warn(&format!(
-                            "cannot reach transfer channel {} ({}) : {} — skipped",
-                            attempt.name, attempt.address, reason
+                            "cannot reach transfer channel {} ({}:{}，目标 {}) : {} — skipped",
+                            attempt.name,
+                            attempt.address,
+                            attempt.target.port(),
+                            attempt.target,
+                            reason
                         ));
                     }
                     continue;
                 }
             };
             unreachable_channels().lock().unwrap().remove(&attempt.address);
+            match (stream.local_addr(), stream.peer_addr()) {
+                (Ok(local), Ok(remote)) => log::debug(&format!(
+                    "传输通道 {} 已连接 {} → {}（目标 {}）",
+                    attempt.name, local, remote, attempt.target
+                )),
+                _ => log::debug(&format!("传输通道 {} 已连接", attempt.name)),
+            }
             stream.set_nodelay(true)?;
             stream.set_read_timeout(Some(TRANSFER_TIMEOUT))?;
             stream.set_write_timeout(Some(TRANSFER_TIMEOUT))?;
@@ -5530,5 +5571,156 @@ mod secure_session_e2e {
             bind.conn_seq,
         )
         .unwrap();
+    }
+
+    /// 首次配对：电脑必须在「等用户比对」的那段时间里把 6 位数交出来。
+    ///
+    /// 这条用例专门盯一个真实缺口：以前电脑侧从头到尾没有那 6 个数字
+    /// （`Established::summary()` 只有「已配对（指纹 …）」，而且是握手**成功之后**才打），
+    /// 于是手机上显示了、电脑上什么都没有 ——「两边对着看」退化成「只看一边」，
+    /// SAS 防中间人的意义直接归零。
+    ///
+    /// 「在等待期间」怎么验：假手机在**收到电脑交出的配对码之后**才发自己的 CONFIRM。
+    /// 顺序反了、或者压根没交出来，`recv_timeout` 直接超时，用例红。
+    #[test]
+    fn first_pairing_reports_the_six_digit_code_before_confirm() {
+        let _serial = rate_serial();
+
+        // 空信任表 = 首次配对（180s 那一档，Mode 必须是 RequestPairing）。
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path.clone())
+            .save()
+            .unwrap();
+
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        let phone_fingerprint = *phone_identity.fingerprint();
+
+        // 电脑交出来的码：>0 条就说明回调真的走了，值是几由下面的断言管。
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_tx = Arc::new(Mutex::new(go_tx));
+
+        /// 用例结束（含 panic）就注销出口，别把回调留给同一线程上的后续用例。
+        struct SasHook;
+        impl Drop for SasHook {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+            }
+        }
+        let hook = {
+            let reported = reported.clone();
+            let go_tx = go_tx.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+                let _ = go_tx.lock().unwrap().send(());
+            })));
+            SasHook
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+            proto::write_bool(&mut sock, true).unwrap();
+
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let keys = kdf::derive(&z, &transcript).unwrap();
+
+            // ★ 这里就是「用户比对」那 180 秒：手机已经显示了码，电脑也必须在同一时刻显示。
+            go_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("电脑没有把配对码交出来（密码只显示在手机上 = SAS 失效）");
+
+            let sig = phone_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+            // 握手两侧都完成了。关掉连接让 connect 立刻收场：这条用例只关心
+            // 配对码与信任表，不关心后面的传输通道。
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            keys.sas_code
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-first-pairing-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        let session = {
+            let _pairing_on = PairingOn::new();
+            // 一次性开关（用完即清）：必须紧挨着 connect 之前设置。
+            wire::request_pairing();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+        };
+        let phone_sas = phone.join().unwrap();
+        drop(hook);
+
+        let codes = reported.lock().unwrap().clone();
+        assert_eq!(
+            codes.len(),
+            1,
+            "首次配对必须正好交出来一次配对码，实际 {:?}",
+            codes
+        );
+        assert_eq!(codes[0].len(), 6, "配对码必须是 6 位：{:?}", codes[0]);
+        assert_eq!(
+            codes[0], phone_sas,
+            "电脑显示的码与手机算出来的不一致 —— 那 SAS 就白做了"
+        );
+
+        // 首次配对的副作用：信任表里必须留下这台手机。
+        let store = TrustStore::load(&trust_path);
+        assert!(
+            store.is_trusted(&phone_fingerprint),
+            "首次配对成功之后信任表里没有这台手机"
+        );
+
+        // 手机在握手之后立刻关了连接，所以 connect 必然报错；但**不能是配对错误**。
+        if let Err(err) = session {
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "配对本身被拒了（{:?}），不是握手之后的断开",
+                err
+            );
+        }
     }
 }

@@ -24,6 +24,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::SystemRandom;
@@ -71,6 +72,34 @@ pub fn peer_supports_pairing(peer_version: i32) -> bool {
 /// 默认 false：自动重连、无线回退、发现流程拿到的陌生设备一律 PE_UNKNOWN_DEVICE 拒绝。
 /// 只有界面「配对手机」或 CLI 参数会把它置上，用完即清（一次一句话，不是常开开关）。
 static PAIR_REQUEST: AtomicBool = AtomicBool::new(false);
+
+/// 6 位配对码的去处：CLI 直接打到 stdout，GUI 拿去弹窗/写日志。
+///
+/// 为什么是"推"而不是"拉"：配对码只在首次配对的那 180 秒里有用（见
+/// `handshake::SasObserver`），而 CLI/GUI 在这段时间里正好**在等** `connect` 返回。
+/// 它们没法"轮询一个还没返回的结果"，所以必须由握手路径主动交出去。
+static SAS_REPORTER: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+
+/// 注册配对码出口（`None` = 注销）。可以不注册：不注册时配对码只进日志。
+pub fn set_sas_reporter(reporter: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+    match SAS_REPORTER.lock() {
+        Ok(mut slot) => *slot = reporter,
+        // 锁中毒 = 别的线程在上报时 panic 了。配对码不能因为这件事丢掉，
+        // 所以直接换掉内容继续用（这里没有"半个写入"的风险）。
+        Err(poisoned) => *poisoned.into_inner() = reporter,
+    }
+}
+
+fn report_sas(code: &str) {
+    let reporter = match SAS_REPORTER.lock() {
+        Ok(slot) => slot.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    };
+    if let Some(reporter) = reporter {
+        // 回调里出 panic 不该把整条配对搞死：撞坏了就只丢这一次显示，日志里还有一份。
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reporter(code)));
+    }
+}
 
 /// 登记"下一条控制连接允许人工配对（180s）"。
 pub fn request_pairing() {
@@ -172,6 +201,13 @@ fn intercept_at<H: Handshaker>(
     restore: Duration,
     dir: &Path,
 ) -> io::Result<Option<DerivedKeys>> {
+    // 每个连接只可能走到这里一次，所以这一行是「这次序号到底有没有走配对」的唯一凭据。
+    // 用 debug：开关关着时自动重连每 20 秒一次，info 会把日志刷满。
+    crate::log::debug(&format!(
+        "配对门禁：enabled={} mode={:?} 对端版本={}（需 ≥{}）",
+        gate.enabled, gate.mode, peer_version, PAIR_MIN_VERSION
+    ));
+
     // ---- 纪律 1：开关关 = 一字不差 ----
     // 这里必须**立刻**返回：不 create_dir、不读身份/信任表、不改超时、不写一个字节。
     // 3.7.1 的字节流不允许因为"多了个功能"而多出任何东西。
@@ -193,7 +229,18 @@ fn intercept_at<H: Handshaker>(
         // 握手成功 = 这次连接从下一条消息起必须走记录层。keys 交给调用方，
         // 这里不持有：本函数返回之后它就不该再有任何"忘记关掉加密"的机会。
         Ok(keys) => Ok(Some(keys)),
-        Err(err) => Err(to_io_error(err)),
+        Err(err) => {
+            // **必须**把变体打出来。以前这里只把错误折成 io::Error 往上抛，
+            // 真机上用户看到的是 "failed to fill whole buffer" —— 那句话等于没说：
+            // 分不清是「对方不回」「签名不对」还是「码不一致」。
+            crate::log::info(&format!(
+                "配对失败：{:?}（错误码 {}）—— {}",
+                err,
+                err.code(),
+                err.msg_zh()
+            ));
+            Err(to_io_error(err))
+        }
     }
 }
 
@@ -208,7 +255,20 @@ fn run<H: Handshaker>(
     // 生产值：auth_reply/auth_confirm 2s、pair_pending 180s、abort_drain 500ms。
     // 两种 Mode 用的是同一份 Timeouts，区别在握手内部走哪一档（见 handshake::run）。
     let timeouts = Timeouts::default();
-    let done = handshake::pc_handshake(io, &identity, &trust, gate.mode, &timeouts, &rng)?;
+    // 首次配对时 pc_handshake 会回调这里（在第一对 CONFIRM 之前、进 180s 等待之前）：
+    // 日志留一份，再交给 CLI/GUI 显示。
+    let on_sas = |code: &str| {
+        report_sas(code);
+    };
+    let done = handshake::pc_handshake(
+        io,
+        &identity,
+        &trust,
+        gate.mode,
+        &timeouts,
+        &rng,
+        Some(&on_sas),
+    )?;
     // 握手成功 -> 把预算还给 session 后续的字节（纪律 2 的另一半）。
     io.set_rw_timeout(restore).map_err(PairError::from)?;
     persist(io, &mut trust, &done)?;

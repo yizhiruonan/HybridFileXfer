@@ -194,6 +194,15 @@ impl Handshaker for TcpStream {
     }
 }
 
+/// 首次配对时把 6 位配对码交给调用方（电脑侧必须让用户看见）。
+///
+/// 为什么必须在**握手内部**回调，而不是等 `Established` 返回之后再取：
+/// 配对码唯一有用的时间窗是「用户比对的那 180 秒」，而那 180 秒发生在握手**进行中**
+/// （等手机回 CONFIRM）。等握手返回时窗口已经关了 —— 那时用户早就确认过了。
+///
+/// 只在首次配对（对端原本不在信任表里）时回调：已配对的重连没有可比对的东西。
+pub type SasObserver<'a> = Option<&'a dyn Fn(&str)>;
+
 /// 电脑侧握手（认证 + 首次配对同一入口，靠 Mode 区分）。
 ///
 /// 失败时**尽力**把 PAIR_ABORT 送给对端再返回错误：手机需要知道"是它被拒了"而不是
@@ -205,8 +214,9 @@ pub fn pc_handshake<H: Handshaker>(
     mode: Mode,
     timeouts: &Timeouts,
     rng: &SystemRandom,
+    on_sas: SasObserver<'_>,
 ) -> PairResult<Established> {
-    match run(io, identity, trust, mode, timeouts, rng) {
+    match run(io, identity, trust, mode, timeouts, rng, on_sas) {
         Ok(done) => Ok(done),
         Err(err) => {
             // 顺序不能反：先尽力把 ABORT 送出去，再礼让关连接。反了就是"先 RST 后送信"。
@@ -224,6 +234,7 @@ fn run<H: Handshaker>(
     mode: Mode,
     timeouts: &Timeouts,
     rng: &SystemRandom,
+    on_sas: SasObserver<'_>,
 ) -> PairResult<Established> {
     // ---- 第一步：HELLO（A1 上半段） ----
     let (eph_private, eph_public) = ecdh::generate(rng)?;
@@ -239,12 +250,23 @@ fn run<H: Handshaker>(
     io.set_rw_timeout(timeouts.auth_reply)?;
     io.write_all(&hello.encode()?)?;
     io.flush()?;
+    // 真机上「配对到底走到哪一步」只能靠这几行日志回答：一个字节都没发出去、
+    // 发出去了但对方不回、对方回了但不认 —— 三种故障的现象完全不同，日志必须能分开。
+    crate::log::debug(&format!(
+        "配对：已发 PAIR_HELLO（flags={}，等 PAIR_REPLY，预算 {:?}）",
+        mode.flags(),
+        timeouts.auth_reply
+    ));
 
     // ---- 第二步：REPLY（A1 下半段） ----
     let reply = match next_message(io)? {
         Incoming::Reply(raw) => raw,
         _ => return Err(PairError::BadRecord),
     };
+    crate::log::debug(&format!(
+        "配对：收到 PAIR_REPLY（对端「{}」，err={}）",
+        reply.value.name, reply.value.err
+    ));
     if reply.value.err != ERR_NONE {
         // 手机明确说了不继续（例如它已经有一个 PendingPairing，回 PE_BUSY）：
         // 此时它不会再看我们后面发的任何东西，直接按它给的码收尾。
@@ -271,6 +293,21 @@ fn run<H: Handshaker>(
         return Err(PairError::UnknownDevice);
     }
 
+    // ---- 首次配对：现在就把 6 位配对码交给用户，抢在那 180 秒之前 ----
+    //
+    // 电脑侧以前只打「已配对（指纹 …）」，而那行是**握手成功之后**才打的 —— 也就是说
+    // 用户从头到尾没在电脑上看见过那 6 个数字。手机上显示了、电脑上什么都没有，
+    // 「两边对着看」就退化成「只看一边」，SAS 防中间人的意义直接归零。
+    if !trusted {
+        crate::log::info(&format!(
+            "配对码 {}（手机上显示的数字必须与它一致；一致才在手机上确认）",
+            keys.sas_code
+        ));
+        if let Some(cb) = on_sas {
+            cb(&keys.sas_code);
+        }
+    }
+
     // ---- 第四步：CONFIRM 互换（A2 / P2） ----
     //
     // 预算在这里换挡：已配对 = 2s；首次配对 = 180s（等用户比对 6 位数）。
@@ -281,6 +318,10 @@ fn run<H: Handshaker>(
     let my_signature = identity.sign(&transcript, rng)?;
     io.write_all(&Confirm { sig: my_signature, err: ERR_NONE }.encode()?)?;
     io.flush()?;
+    crate::log::debug(&format!(
+        "配对：已发 PAIR_CONFIRM（等对端 CONFIRM，预算 {:?}）",
+        wait
+    ));
 
     let confirm = match next_message(io)? {
         Incoming::Confirm(raw) => raw,
@@ -293,6 +334,7 @@ fn run<H: Handshaker>(
     // 关键一步（IS-8）：用对端**长期**公钥验它对 T 的签名。
     // 不验这一步，整个握手就退化成了"对面随便给了个公钥"，配对等于没做。
     identity::verify(&peer_public, &transcript, &confirm.value.sig)?;
+    crate::log::debug("配对：对端 CONFIRM 验签通过（身份密钥确属该指纹）");
 
     Ok(Established {
         keys,
@@ -560,7 +602,7 @@ mod tests {
     ) -> PairResult<Established> {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let rng = SystemRandom::new();
-        pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng)
+        pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng, None)
     }
 
     /// 两台设备的身份 + 一张（可能空的）信任表。
