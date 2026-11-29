@@ -341,8 +341,28 @@ fn run<H: Handshaker>(
 
     // ---- 第四步：CONFIRM 互换（A2 / P2） ----
     //
-    // 预算在这里换挡：已配对 = 2s；首次配对 = 180s（等用户比对 6 位数）。
-    let wait = if trusted { timeouts.auth_confirm } else { timeouts.pair_pending };
+    // 预算在这里换挡，判据是「**这次连接要不要人工配对**」，不是「本端信不信它」。
+    //
+    // 反例就在真机上（2026-11-29 16:1x）：本端信任表里已经有这台手机（trusted = true），
+    // 但手机那边没有本机 —— 它收到带 FLAG_REQUEST_PAIRING 的 HELLO 之后弹了配对框，
+    // 等用户在两块屏上看清 6 位数再点同意（手机侧预算 60s）。本端却按"已信任"选了
+    // 2 秒的 auth_confirm，于是**每 2 秒一拍**「配对失败：Timeout（错误码 1）」，
+    // 用户根本来不及看清，重试又换一个新码。
+    //
+    // 判据（任一成立就是配对轮）：
+    //   * 本端 HELLO 带了 FLAG_REQUEST_PAIRING（= 告诉对端"用户在场，可以弹框"。
+    //     对端正是**据此**才去找用户确认的，所以它才是"要不要等人工"的真凭据）；
+    //   * 对端自己在 REPLY 的 flags 里要求配对（bit0）。当前手机端恒填 0，
+    //     读它不多花一个字节，只是别让对面将来一打开就退化成 2 秒。
+    //
+    // 已配对设备的重连（两边 bit0 都是 0）仍然走 2 秒 —— 纪律 2 的「认证压在 2s 级」没变。
+    let pairing_round = hello.flags & FLAG_REQUEST_PAIRING != 0
+        || reply.value.flags & FLAG_REQUEST_PAIRING != 0;
+    let wait = if trusted && !pairing_round {
+        timeouts.auth_confirm
+    } else {
+        timeouts.pair_pending
+    };
     io.set_rw_timeout(wait)?;
 
     // 自己的签名先发出去，再把读留给对端（双端都"先写后读"，见文件头第 1 条）。
@@ -462,6 +482,21 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
     use std::time::Instant;
+
+    /// 跑真握手的用例要串行（和会话、接线层那两边**同一把**锁）。
+    ///
+    /// 为什么：全局的「取消」请求是进程级的，而 `cargo test` 并行 —— 一条用例点了「取消」
+    /// 就会打断另一条用例正在等的 CONFIRM；反过来的现象更难查：`run()` 开头的
+    /// `clear_abort_request()` 会把这条用例刚点下的「取消」擦掉，于是它等满 180 秒
+    /// （整轮测试卡死，真发生过）。
+    ///
+    /// 锁必须在 `Instant::now()` **之前**拿：拿在计时里面的话，等锁的时间会被算进
+    /// "握手花了多久"，那两条时间断言就变成了测"前面还有几条用例在排队"。
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     /// 测试用的超时：全在几十~几百毫秒量级，这样"真跑一遍超时路径"是可行的。
     fn fast_timeouts() -> Timeouts {
@@ -687,6 +722,7 @@ mod tests {
     /// 认证路径（已配对重连）：0 次交互、2s 级预算，两边密钥一致、签名互验通过。
     #[test]
     fn auth_success_with_trusted_device() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(
             phone,
@@ -714,6 +750,7 @@ mod tests {
     /// 配对路径（首次）：手机要人工确认，电脑按 pair_pending 的预算等。
     #[test]
     fn pairing_success_waits_for_user() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(false);
         let (port, handle) = spawn_phone(
             phone,
@@ -737,6 +774,7 @@ mod tests {
     /// 只重连 + 陌生设备：必须拒，并如实通知对端（这样它不会 3 秒后自动重连）。
     #[test]
     fn connect_only_rejects_unknown_device() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(false);
         let (port, handle) = spawn_phone(
             phone,
@@ -754,6 +792,7 @@ mod tests {
     /// 超时 1：对端连 REPLY 都不发 → auth_reply 预算内报 Timeout。
     #[test]
     fn silent_phone_times_out() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(
             phone,
@@ -773,6 +812,7 @@ mod tests {
     /// 超时 2：回了 REPLY 但从不发 CONFIRM → auth_confirm 预算内报 Timeout。
     #[test]
     fn phone_never_confirms_times_out() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(
             phone,
@@ -794,6 +834,7 @@ mod tests {
     /// 这条才会红。
     #[test]
     fn pairing_uses_pair_pending_budget() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(false);
         let (port, handle) = spawn_phone(
             phone,
@@ -815,6 +856,64 @@ mod tests {
         let _ = handle.join();
     }
 
+    /// 真机 2026-11-29 16:1x：本端信任表里**已经有**这台手机（trusted = true），但手机那边没有本机 ——
+    /// 它收到带 FLAG_REQUEST_PAIRING 的 HELLO 之后弹了配对框，等用户在两块屏上看清 6 位数再点同意。
+    /// 以前预算按「本端信不信它」选，已信任就只等 auth_confirm（2 秒），于是**每 2 秒一拍**
+    /// 「配对失败：Timeout（错误码 1）」，用户根本来不及看清，重试又换一个新码。
+    ///
+    /// 判据改成「这次连接要不要人工配对」：只要 HELLO 带了 FLAG_REQUEST_PAIRING
+    /// （= 本端告诉对端"用户在场，可以弹框"，对端正是据此去找用户确认的），或者对端自己在
+    /// REPLY 的 flags 里要求配对，确认预算就用 pair_pending。
+    ///
+    /// ③ 是反例：两边都没要求配对（自动重连的形状）时**必须**还是 2 秒级 ——
+    /// 否则「认证压在 2s 级」这条纪律就被这次改动悄悄破了（自适应重连会卡 3 分钟）。
+    #[test]
+    fn trusted_peer_gets_pair_budget_when_pairing_is_requested() {
+        let _serial = serial();
+        // 用户 250ms 后才点「一致」：比 auth_confirm（120ms）长，比 pair_pending（400ms）短。
+        let confirm_after = Duration::from_millis(250);
+        let timeouts = Timeouts {
+            auth_confirm: Duration::from_millis(120),
+            pair_pending: Duration::from_millis(400),
+            ..fast_timeouts()
+        };
+
+        // ---- ① 本端的 HELLO 带了 FLAG_REQUEST_PAIRING（CLI --pair / GUI「配对手机…」）----
+        let (pc, phone, trust) = setup(true);
+        let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::Normal { confirm_after });
+        let done = pc_connect_and_handshake(port, &pc, &trust, Mode::RequestPairing, &timeouts)
+            .expect("本端已信任、这次是配对：不许按 2 秒判超时（PE 1 会每 2 秒一拍）");
+        assert!(!done.newly_paired, "已信任的设备不该被当成首次配对");
+        let report = handle.join().unwrap();
+        assert_eq!(report.pc_signature, Some(true), "手机侧验电脑签名失败");
+
+        // ---- ② 对端在 REPLY 里要求配对（bit0）：本端只做认证也必须等得起 ----
+        let (pc, phone, trust) = setup(true);
+        let (port, handle) = spawn_phone(
+            phone,
+            "Pixel-Test",
+            FLAG_REQUEST_PAIRING,
+            Behaviour::Normal { confirm_after },
+        );
+        let done = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &timeouts)
+            .expect("对端要求配对：确认预算必须是配对预算，不是 2 秒");
+        assert!(!done.newly_paired);
+        let report = handle.join().unwrap();
+        assert_eq!(report.pc_signature, Some(true), "手机侧验电脑签名失败");
+
+        // ---- ③ 反例：两边都没要求配对 —— 仍是 2 秒级（纪律 2 没破）----
+        let (pc, phone, trust) = setup(true);
+        let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::Normal { confirm_after });
+        let err = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &timeouts)
+            .unwrap_err();
+        assert_eq!(
+            err,
+            PairError::Timeout,
+            "自动重连（两边都没要求配对）必须还是 2 秒级，不许把 180 秒带进去"
+        );
+        let _ = handle.join();
+    }
+
     /// 默认值与文档 §5.14.3 一致（生产值不许在别处再写一遍）。
     #[test]
     fn default_timeouts_match_doc() {
@@ -829,6 +928,7 @@ mod tests {
     /// IS-8：对端签名没覆盖 T 时必须拒（这里让手机签一个改过一字节的 T）。
     #[test]
     fn bad_signature_is_rejected() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::BadSignature);
         let err = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &fast_timeouts())
@@ -840,6 +940,7 @@ mod tests {
     /// 对端用 ABORT 报的错要原样上抛（用户点拒绝 = 2）。
     #[test]
     fn peer_abort_user_declined() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(
             phone,
@@ -856,6 +957,7 @@ mod tests {
     /// 失败后必须主动发 ABORT，别让对端傻等（§5.14.3 的"如实通知"）。
     #[test]
     fn failure_sends_abort_to_peer() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(
             phone,
@@ -872,6 +974,7 @@ mod tests {
     /// REPLY 里的 err 要上抛（7 = 尝试次数过多 / 手机那边已经有配对在等）。
     #[test]
     fn reply_error_is_propagated() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::ReplyErr(7));
         let err = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &fast_timeouts())
@@ -883,6 +986,7 @@ mod tests {
     /// 类型错位（该来 REPLY 却来了 HELLO）必须当协议错误拒掉。
     #[test]
     fn wrong_message_type_is_rejected() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::HelloInsteadOfReply);
         let err = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &fast_timeouts())
@@ -894,6 +998,7 @@ mod tests {
     /// 配对消息版本不一致 → Version（文案是"两端都要升级"，不是"被篡改"）。
     #[test]
     fn pair_proto_mismatch_is_version_error() {
+        let _serial = serial();
         let (pc, phone, trust) = setup(true);
         let (port, handle) = spawn_phone(phone, "Pixel-Test", 0, Behaviour::BadProto);
         let err = pc_connect_and_handshake(port, &pc, &trust, Mode::ConnectOnly, &fast_timeouts())

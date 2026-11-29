@@ -413,11 +413,20 @@ impl Session {
         // 所以此刻对端版本就是本机版本 —— "能不能发 PAIR"这个能力判定只需要这一个数：
         // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
         let peer_version = proto::VERSION_CODE;
+        // 叫停闸门按**设备**保存（wire::pairing_stopped_message），而"这台停过没有"
+        // 必须在发出第一个字节之前就判掉 —— 那时还没握手、拿不到对端指纹，所以设备标识
+        // 只能用**对端地址**：同一台手机重连时它稳定不变（局域网是 手机IP:5740，
+        // USB 走 adb 转发时是 127.0.0.1 + 各自不同的转发端口，也不会撞）。
+        let peer_device = reader
+            .peer_addr()
+            .map(|remote| remote.to_string())
+            .unwrap_or_else(|_| format!("{}:{}", address, control_port));
         // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
         // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支；明文分支的字节与
         // 同为 319 的对端一致（结构与 3.7.1 相同，只有版本字段 309→319）。
         let paired_keys = crate::pairing::wire::intercept_control_handshake(
             &mut reader,
+            &peer_device,
             peer_version,
             HANDSHAKE_TIMEOUT,
         )?;

@@ -20,11 +20,12 @@
 //!    `drain_before_close`，而漏了就会让"我拒绝了你"变成"连接被重置"，
 //!    手机会按断线 3 秒重连、两台设备反复连反复断。
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::SystemRandom;
@@ -124,9 +125,9 @@ pub(crate) fn clear_abort_request() {
     ABORT_REQUEST.store(false, Ordering::SeqCst);
 }
 
-
-/// 「本轮配对已经停过」的闩：配对类失败（PE 1 / 2 / 4 / 7）或用户主动取消之后，
-/// **不再自动发起下一次配对**。
+/// 「这台设备已经停过」的闩（key = 设备标识，见 `intercept_at` 的 `device`）。
+/// 配对类失败（PE 1 / 2 / 4 / 7）或用户主动取消之后，**这台设备的**后续自动重连
+/// 不再发起新的配对。
 ///
 /// 为什么必须这么狠：对端说"不行"的时候，重试不是努力，是自杀 ——
 /// 每试一次就换一个新码、把对方的限流器再推一格，用户看到的是一个永远好不了、
@@ -135,24 +136,57 @@ pub(crate) fn clear_abort_request() {
 /// 所以这里存住那句话，后续连接**直接照原样返回**，一个字节都不发（不会产生新码）。
 /// 只有用户的下一次主动发起（点「配对手机…」/ `--pair`）或重开进程才解开。
 ///
-/// 用 **thread_local** 而不是全局：一条连接/一个引擎线程自己重连才需要它，
-/// 跨线程反而会误伤（测试并行跑时，一条用例叫停会让别的用例一起被挡在门外）。
-thread_local! {
-    static PAIRING_STOPPED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+/// **必须是进程级**，不能是 thread-local：真机 2026-11-29 16:17 证明自动重连是
+/// **另起一个连接线程**，线程内那张"已停"的票在新线程里根本不存在 —— 于是用户点了取消，
+/// 0.9 秒后又冒出一个新码 971085，平板屏幕又弹一个"还剩 45 秒"的新框。
+/// 当初按"别误伤并行测试"选了 thread-local，是把测试的方便当成了正确性。
+///
+/// **必须按设备区分**，不能只有一个值：同一个真机现场，用户在平板上点了取消，
+/// 手机 B 也就再也配不上了。用户对 A 做的决定，不许替 B 也做一遍。
+///
+/// 生命周期只由**用户主动发起**结束（见 `clear_pairing_stopped`），
+/// 绝不按"重连次数/过了多久"自动解除 —— 那又是替用户做决定。
+static PAIRING_STOPPED: LazyLock<Mutex<HashMap<String, StopInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 一台设备被叫停时的存档。
+#[derive(Clone, Debug)]
+pub struct StopInfo {
+    /// 当时给用户看的那句话。后续连接**原样**返回它：用户第一次就看到过这句话，
+    /// 也已经在里面被告知该点哪儿，重新措辞只会让他以为出了新问题。
+    pub message: String,
+    /// 停下来的时刻。**只给日志/排障用**，绝不用来算 TTL（见上面那段"不许自动解开"）。
+    pub stopped_at: SystemTime,
 }
 
-/// 本轮配对是不是已经被叫停（失败或用户取消）。返回当时那句给人看的话。
-pub fn pairing_stopped_message() -> Option<String> {
-    PAIRING_STOPPED.with(|g| g.borrow().clone())
+fn stopped_map() -> std::sync::MutexGuard<'static, HashMap<String, StopInfo>> {
+    // 锁中毒 = 别的线程在持有期间 panic 了。叫停这件事不能因此失效
+    // （失效 = 用户点了取消，自动重连却还在发新码），直接取回内容继续用。
+    PAIRING_STOPPED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn note_pairing_stopped(text: &str) {
-    PAIRING_STOPPED.with(|g| *g.borrow_mut() = Some(text.to_string()));
+/// 这台设备是不是已经被叫停（配对类失败或用户取消）。返回当时那句给人看的话。
+pub fn pairing_stopped_message(device: &str) -> Option<String> {
+    stopped_map().get(device).map(|info| info.message.clone())
+}
+
+fn note_pairing_stopped(device: &str, text: &str) {
+    stopped_map().insert(
+        device.to_string(),
+        StopInfo {
+            message: text.to_string(),
+            stopped_at: SystemTime::now(),
+        },
+    );
 }
 
 /// 用户主动发起配对时解开（点「配对手机…」或 `--pair`）。
+///
+/// 解开**全部**设备：用户按这个按钮时还没挑设备（GUI 是先点「配对手机…」再等手机连上来），
+/// 命令行 `--pair` 更是"这次运行就是要配对"。要只解开一台，得先知道是哪台，
+/// 而那时连接还没建立 —— 满足不了"解除只能靠用户主动发起"这条，就没有别的入口。
 pub fn clear_pairing_stopped() {
-    PAIRING_STOPPED.with(|g| *g.borrow_mut() = None);
+    stopped_map().clear();
 }
 
 /// 登记"下一条控制连接允许人工配对（180s）"。
@@ -280,16 +314,22 @@ pub fn gate() -> Gate {
 ///
 /// 为什么把 keys 从这里返回、而不是让 session 自己再算一遍：密钥树只该有**一个**来源。
 /// 让调用方另走一道路由，等于把「同一次握手算出两棵树」的机会摆在代码里。
+///
+/// `device` 是**设备标识**（叫停按设备保存，见 `PAIRING_STOPPED`）。必须是调用方给的：
+/// 判"这台停过没有"要在**发第一个字节之前**做完，而那时还没握手、拿不到对端指纹，
+/// 所以可用且稳定的标识只有对端地址（同一台手机重连时它不变）。
 pub fn intercept_control_handshake<H: Handshaker>(
     io: &mut H,
+    device: &str,
     peer_version: i32,
     restore: Duration,
 ) -> io::Result<Option<DerivedKeys>> {
-    intercept_at(io, gate(), peer_version, restore, &pairing_dir())
+    intercept_at(io, device, gate(), peer_version, restore, &pairing_dir())
 }
 
 fn intercept_at<H: Handshaker>(
     io: &mut H,
+    device: &str,
     gate: Gate,
     peer_version: i32,
     restore: Duration,
@@ -308,10 +348,15 @@ fn intercept_at<H: Handshaker>(
     if !gate.enabled {
         return Ok(None);
     }
-    // ---- 纪律 2：这一轮已经叫停，就不再发第二个字节 ----
+    // ---- 纪律 2：这台设备已经叫停，就不再发第二个字节 ----
     // 必须在读身份/信任表之前、更要在算码之前返回：用户点了取消（或对端刚说过"不行"）之后
     // 自动重连还会来敲门，这里直接原样回那句话 —— 不发帧、不算码、不惊动对端。
-    if let Some(text) = pairing_stopped_message() {
+    // 按**设备**查：别的设备被叫停不该连坐这一台（真机 16:2x：取消了平板，手机也配不上了）。
+    if let Some(text) = pairing_stopped_message(device) {
+        crate::log::debug(&format!(
+            "配对门禁：设备 {} 本轮已叫停（{}），本次一个字节都不发",
+            device, text
+        ));
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
     }
     // ---- 能力门禁：版本说了算，开关不算 ----
@@ -339,7 +384,14 @@ fn intercept_at<H: Handshaker>(
                 err.code(),
                 err.msg_zh()
             ));
-            Err(to_io_error(err))
+            let io_err = to_io_error(err);
+            // 配对类失败 / 用户取消：存住这句话（**按设备**），让这台设备后续的自动重连
+            // 不再发起新的配对。PE 1（配对超时）同样叫停：真机上"对端在等用户点、
+            // 本端预算先到"会退化成 2 秒一拍的重试，用户还在看那 6 位数，码就已经换了。
+            if stops_retrying(err) {
+                note_pairing_stopped(device, &io_err.to_string());
+            }
+            Err(io_err)
         }
     }
 }
@@ -457,12 +509,21 @@ fn to_io_error(err: PairError) -> io::Error {
         ),
         _ => format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
     };
-    // 配对类失败 / 用户取消：存住这句话，让后续自动重连不再发起新的配对
-    // （PE 1 未配对、PE 2 用户拒绝、PE 4 未知设备、PE 7 试太多次 —— 都是"再试也一样"）。
-    if kind == io::ErrorKind::PermissionDenied {
-        note_pairing_stopped(&text);
-    }
     io::Error::new(kind, text)
+}
+
+/// 这类失败要不要**叫停这台设备**（后续自动重连不再发起新的配对）。
+///
+/// 判据沿用原来的口径（`PermissionDenied` = 重试一万次也不会变），再补上 PE 1（配对超时）：
+/// 真机 2026-11-29 16:1x 的现场是「对端在等用户点头、本端预算先到」，退化成
+/// **2 秒一拍**的 Timeout（错误码 1）—— 用户还没来得及看清那 6 位数，码就换了一个。
+/// 所以超时也不再自动重试，和 PE 2/4/7 一样：配对类失败**一律**不重试。
+///
+/// 单独一个函数（而不是塞进 `to_io_error` 里）是为了让翻译保持**纯**：
+/// 错误文案与「要不要停」是两件事，混在一起之后，任何只想拿一句文案的地方
+/// 都会顺手把「叫停」打开。
+fn stops_retrying(err: PairError) -> bool {
+    to_io_error(err).kind() == io::ErrorKind::PermissionDenied || err == PairError::Timeout
 }
 
 /// 这句是不是「本机开着配对、但这台设备没配过」。
@@ -605,8 +666,15 @@ mod tests {
     #[test]
     fn off_switch_touches_nothing() {
         let mut io = Recorder::default();
-        intercept_at(&mut io, Gate::OFF, PAIR_MIN_VERSION, Duration::from_secs(15), &temp_dir("off"))
-            .unwrap();
+        intercept_at(
+            &mut io,
+            "192.168.3.100:5740",
+            Gate::OFF,
+            PAIR_MIN_VERSION,
+            Duration::from_secs(15),
+            &temp_dir("off"),
+        )
+        .unwrap();
         assert!(io.written.is_empty(), "开关关时写了字节：{:?}", io.written);
         assert!(io.timeouts.is_empty(), "开关关时改了超时：{:?}", io.timeouts);
         assert!(!io.drained, "开关关时不该有关连接的动作");
@@ -725,6 +793,7 @@ mod tests {
     /// 握手成功后把预算还给 session（不是留着 2s，更不是 180s）。
     #[test]
     fn on_switch_inserts_two_frames_and_restores_budget() {
+        let _serial = pair_serial();
         let dir = temp_dir("on");
         let rng = SystemRandom::new();
         let (phone, _) = Identity::generate(&rng).unwrap();
@@ -745,7 +814,15 @@ mod tests {
             mode: Mode::ConnectOnly,
         };
         // restore 故意给 50ms：下面用"150ms 后才到的字节读不到"来证明它真的生效了。
-        intercept_at(&mut sock, gate, PAIR_MIN_VERSION, Duration::from_millis(50), &dir).unwrap();
+        intercept_at(
+            &mut sock,
+            "192.168.3.101:5740",
+            gate,
+            PAIR_MIN_VERSION,
+            Duration::from_millis(50),
+            &dir,
+        )
+        .unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
 
         // 立刻读：手机还在睡（150ms 后才发），50ms 的预算必须把它读成超时。
@@ -804,6 +881,7 @@ mod tests {
     /// 未配对设备 + 认证模式（自动重连的样子）：必须拒，且**要让手机知道原因**。
     #[test]
     fn unknown_device_is_refused_with_reason() {
+        let _serial = pair_serial();
         let dir = temp_dir("unknown");
         let rng = SystemRandom::new();
         let (phone, _) = Identity::generate(&rng).unwrap();
@@ -814,6 +892,7 @@ mod tests {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let err = intercept_at(
             &mut sock,
+            "192.168.3.102:5740",
             Gate {
                 enabled: true,
                 mode: Mode::ConnectOnly,
@@ -872,6 +951,7 @@ mod tests {
         let mut io = Recorder::default();
         intercept_at(
             &mut io,
+            "192.168.3.103:5740",
             Gate {
                 enabled: true,
                 mode: Mode::ConnectOnly,
@@ -998,6 +1078,7 @@ mod tests {
     /// 也不能是"本端没开配对"那句 —— 用户明明开着配对，不能被教去关手机的开关。
     #[test]
     fn removed_device_is_refused_with_a_pair_button_hint() {
+        let _serial = pair_serial();
         let dir = temp_dir("removed");
         let rng = SystemRandom::new();
         let (phone, _) = Identity::generate(&rng).unwrap();
@@ -1022,6 +1103,7 @@ mod tests {
         let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let err = intercept_at(
             &mut io,
+            "192.168.3.104:5740",
             Gate {
                 enabled: true,
                 mode: Mode::ConnectOnly,
@@ -1045,6 +1127,7 @@ mod tests {
     /// 否则手机端会一直停在"等待确认"，留下僵尸会话。
     #[test]
     fn cancelling_a_pending_pair_sends_abort_and_returns_at_once() {
+        let _serial = pair_serial();
         assert!(!pairing_mode());
         let dir = temp_dir("cancel");
         let rng = SystemRandom::new();
@@ -1061,6 +1144,7 @@ mod tests {
         let started = std::time::Instant::now();
         let err = intercept_at(
             &mut io,
+            "192.168.3.105:5740",
             Gate {
                 enabled: true,
                 mode: Mode::RequestPairing,
@@ -1089,65 +1173,396 @@ mod tests {
         );
     }
 
-    /// 真机 2026-11-29 15:50 的复现：对端连续回"不行"时，引擎**每秒**发一次新码，
-    /// 平板限流器永远等不到复位，用户看到一个永远好不了、还会自己冒码的配对。
+    // ---- 按设备保存的叫停：真机 2026-11-29 16:2x（取消 A，B 也连不上） ----
+
+    /// 跑**真握手**的用例要串行（和会话那边用同一把）。
     ///
-    /// 这条用例钉住两件事：① 配对类失败之后**不再发第二次**（一个字节都不发、不出第二个码）；
-    /// ② 「用户点取消」同样叫停 —— 决定不能重试。
+    /// 为什么：叫停表、取消请求、配对码出口都是**进程级**的，而 `cargo test` 是并行的。
+    /// 具体会怎么坏：一条用例的 `run()` 开头会 `clear_abort_request()`，它会正好把
+    /// 另一条用例刚点下的「取消」擦掉 —— 那条用例于是等满 180 秒（真发生过：整轮
+    /// 测试卡在 `cancelling_a_pending_pair_sends_abort_and_returns_at_once` 上不动）。
+    /// 只锁**真的走握手**的用例；开关关着 / 版本门禁挡住的那些提前返回，不占锁。
+    fn pair_serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 再连一次同一台设备：对端必须**一个字节都收不到**，而错误原样还回来。
+    fn reconnect_and_expect_silence(device: &str, dir: &Path) -> io::Error {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let watcher = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+            let mut buf = [0u8; 64];
+            sock.read(&mut buf).unwrap_or(0)
+        });
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let err = intercept_at(
+            &mut io,
+            device,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(5),
+            dir,
+        )
+        .unwrap_err();
+        assert_eq!(
+            watcher.join().unwrap(),
+            0,
+            "叫停之后又给对端发了字节 —— 真机上这就是它 0.9 秒后冒出第二个码的原因"
+        );
+        err
+    }
+
+    /// 真机 2026-11-29 15:50 / 16:1x 的复现：对端说"不行"（PE 7）或者干脆不说话（PE 1 超时）时，
+    /// 引擎会**每 2 秒一拍**地重连、每拍换一个新码，平板限流器永远等不到复位，
+    /// 用户看到一个永远好不了、还会自己冒码的配对。
+    ///
+    /// 这条用例钉住三件事：① 配对类失败之后**不再发第二次**（手机侧一个字节都收不到）；
+    /// ② 第二次返回的是**当时那句话**，不是新造一句；③ PE 1（超时）也在叫停名单里。
     #[test]
-    fn pairing_failures_and_user_cancel_never_retry_on_their_own() {
+    fn pairing_failures_never_retry_on_their_own() {
+        let _serial = pair_serial();
         clear_pairing_stopped();
-        let dir = temp_dir("stop-latch");
 
-        // ---- ① 对端回「试太多次」（PE 7）/「没配过」（PE 4）：都算配对类失败 ----
-        for err in [PairError::TooManyAttempts, PairError::UnknownDevice] {
-            clear_pairing_stopped();
-            let e = super::to_io_error(err);
-            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{:?}", e);
-            let stopped = pairing_stopped_message().expect("配对类失败必须叫停本轮");
-            assert_eq!(stopped, e.to_string());
+        // ---- ① PE 1：对端连 PAIR_REPLY 都不发（auth_reply 2 秒到点） ----
+        let dir = temp_dir("stop-pe1");
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_port = silent.local_addr().unwrap().port();
+        let silent_phone = thread::spawn(move || {
+            let (mut sock, _) = silent.accept().unwrap();
+            // 一个字节都不发，一直读到对端放弃（= 电脑超时后关连接），线程才不会挂着。
+            let mut buf = [0u8; 256];
+            while let Ok(n) = sock.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+        let device_pe1 = "192.168.3.106:5740";
+        let mut io = TcpStream::connect(("127.0.0.1", silent_port)).unwrap();
+        let first = intercept_at(
+            &mut io,
+            device_pe1,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(5),
+            &dir,
+        )
+        .unwrap_err();
+        assert_eq!(first.kind(), io::ErrorKind::TimedOut, "PE 1 应当是 TimedOut：{:?}", first);
+        silent_phone.join().unwrap();
+        let stopped = pairing_stopped_message(device_pe1).expect("PE 1（配对超时）也必须叫停这台设备");
+        assert_eq!(stopped, first.to_string(), "存住的必须是当时那句话");
+        let again = reconnect_and_expect_silence(device_pe1, &dir);
+        assert_eq!(again.kind(), io::ErrorKind::PermissionDenied, "{:?}", again);
+        assert_eq!(again.to_string(), stopped, "第二次数落要把原话还回去");
+        let _ = fs::remove_dir_all(&dir);
 
-            // 再连一次：应在算码之前就被挡回去（手机侧一个字节都收不到）
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let watcher = thread::spawn(move || {
-                let (mut sock, _) = listener.accept().unwrap();
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
-                let mut buf = [0u8; 64];
-                let n = sock.read(&mut buf).unwrap_or(0);
-                n
-            });
-            let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
-            let again = intercept_at(
+        // ---- ② PE 7：对端直接回 ABORT（码 7 = 试太多次） ----
+        let dir = temp_dir("stop-pe7");
+        let aborter = TcpListener::bind("127.0.0.1:0").unwrap();
+        let aborter_port = aborter.local_addr().unwrap().port();
+        let phone = thread::spawn(move || {
+            let (mut sock, _) = aborter.accept().unwrap();
+            // 先读完 HELLO，再回 ABORT —— 顺序反了电脑那边看到的是"协议错位"。
+            let _ = message::read_message(&mut sock);
+            let _ = sock.write_all(&message::encode_abort(PairError::TooManyAttempts));
+            let _ = sock.flush();
+            thread::sleep(Duration::from_millis(200));
+        });
+        let device_pe7 = "192.168.3.107:5740";
+        let mut io = TcpStream::connect(("127.0.0.1", aborter_port)).unwrap();
+        let first = intercept_at(
+            &mut io,
+            device_pe7,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(5),
+            &dir,
+        )
+        .unwrap_err();
+        assert_eq!(first.kind(), io::ErrorKind::PermissionDenied, "{:?}", first);
+        phone.join().unwrap();
+        let stopped = pairing_stopped_message(device_pe7).expect("PE 7 必须叫停这台设备");
+        let again = reconnect_and_expect_silence(device_pe7, &dir);
+        assert_eq!(again.to_string(), stopped, "第二次数落要把原话还回去");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 真机缺陷的复现（2026-11-29 16:17）：用户点了取消，0.9 秒后又冒出一个新配对码 971085，
+    /// 平板屏幕又弹一个"还剩 45 秒"的新框。
+    ///
+    /// 为什么重连**必须在新线程里做**：自动重连是另起一个连接线程（真机日志就是这么走的）。
+    /// 用 thread_local 存"已停"那张票时，同线程的用例是绿的、真机是坏的 —— 所以这一条
+    /// 一旦退回 thread-local，只有"新线程重连"能把它测红。
+    #[test]
+    fn cancelled_device_gets_zero_bytes_when_another_thread_reconnects() {
+        let _serial = pair_serial();
+        clear_pairing_stopped();
+        let dir = temp_dir("stop-x-thread");
+        let device = "192.168.3.117:5740";
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+
+        // 电脑交出去的所有配对码：重连时"不许产生新码"就靠它数（码只从握手内部出来）。
+        let codes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let reporter: Arc<dyn Fn(&str) + Send + Sync> = {
+            let codes = Arc::clone(&codes);
+            Arc::new(move |code: &str| {
+                codes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(code.to_string())
+            })
+        };
+        /// 用例结束（含 panic）就注销出口，别把回调留给同进程的其它用例。
+        struct SasHook;
+        impl Drop for SasHook {
+            fn drop(&mut self) {
+                set_sas_reporter(None);
+            }
+        }
+        let _hook = SasHook;
+        set_sas_reporter(Some(reporter));
+
+        // ---- ① 线程 A：配对等待中，用户在界面上点了「取消」 ----
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone_thread = phone_waiting_for_user(listener, phone);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let clicker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(600));
+            request_abort();
+        });
+        let first = intercept_at(
+            &mut io,
+            device,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        clicker.join().unwrap();
+        assert!(
+            first.to_string().starts_with("已取消配对"),
+            "用户自己点的取消不该被报成失败：{}",
+            first
+        );
+        assert_eq!(
+            phone_thread.join().unwrap(),
+            Some(PairError::UserDeclined),
+            "手机端必须收到 ABORT（码 3 用户拒绝）"
+        );
+        let stopped = pairing_stopped_message(device).expect("用户取消之后必须叫停这台设备");
+        assert_eq!(stopped, first.to_string(), "存住的必须是当时那句话");
+        let first_codes = codes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(first_codes.len(), 1, "第一次配对应当正好交出一个码：{:?}", first_codes);
+
+        // ---- ② **真正新起一个线程**重连同一台设备（自动重连的形状） ----
+        let watcher_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let watcher_port = watcher_listener.local_addr().unwrap().port();
+        let watcher = thread::spawn(move || {
+            let (mut sock, _) = watcher_listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+            let mut buf = [0u8; 64];
+            sock.read(&mut buf).unwrap_or(0)
+        });
+        let dir_for_thread = temp_dir("stop-x-thread");
+        // 新线程里重连：thread_local 的票在这里**不存在**，只有进程级按设备保存的那张能用。
+        let reconnect = thread::spawn(move || {
+            let mut io = TcpStream::connect(("127.0.0.1", watcher_port)).unwrap();
+            intercept_at(
                 &mut io,
+                device,
                 Gate {
                     enabled: true,
                     mode: Mode::RequestPairing,
                 },
                 PAIR_MIN_VERSION,
                 Duration::from_secs(5),
-                &dir,
+                &dir_for_thread,
             )
-            .unwrap_err();
-            assert_eq!(again.kind(), io::ErrorKind::PermissionDenied);
-            assert_eq!(again.to_string(), stopped, "第二次数落要把原话还回去");
-            assert_eq!(watcher.join().unwrap(), 0, "叫停之后不许再发一个字节（不许产生第二个码）");
-        }
+            .map(|_| ())
+        });
+        let again = reconnect.join().unwrap().unwrap_err();
+        assert_eq!(again.kind(), io::ErrorKind::PermissionDenied, "{:?}", again);
+        assert_eq!(again.to_string(), stopped, "重连必须原样把当时那句话还回去");
+        assert_eq!(
+            watcher.join().unwrap(),
+            0,
+            "叫停之后又给对端发了字节 —— 这就是它 0.9 秒后冒出第二个码的原因"
+        );
+        let after = codes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(after, first_codes, "叫停之后不许再产生新的配对码");
+        let _ = fs::remove_dir_all(&dir);
+    }
 
-        // ---- ② 用户点取消：同样是叫停，不是"失败重试" ----
+    /// 按设备隔离：取消 A 之后，B 必须**照常配对**（真机 16:2x：平板点了取消，手机也连不上）。
+    #[test]
+    fn cancelling_one_device_leaves_the_other_pairing_intact() {
+        let _serial = pair_serial();
         clear_pairing_stopped();
-        let e = super::to_io_error(PairError::UserDeclined);
-        assert!(e.to_string().starts_with("已取消配对"), "{}", e);
+        let dir = temp_dir("stop-per-device");
+        let rng = SystemRandom::new();
+        let device_a = "192.168.3.121:5740";
+        let device_b = "192.168.3.122:5740";
+
+        // ---- ① 设备 A 上点了取消 ----
+        let (phone_a, _) = Identity::generate(&rng).unwrap();
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let phone_a_thread = phone_waiting_for_user(listener_a, phone_a);
+        let mut io_a = TcpStream::connect(("127.0.0.1", port_a)).unwrap();
+        let clicker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(600));
+            request_abort();
+        });
+        let _ = intercept_at(
+            &mut io_a,
+            device_a,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        clicker.join().unwrap();
+        let _ = phone_a_thread.join().unwrap();
         assert!(
-            pairing_stopped_message().unwrap().starts_with("已取消配对"),
-            "用户取消之后必须安静下来，不许再自动配"
+            pairing_stopped_message(device_a).is_some(),
+            "取消 A 之后 A 必须被叫停"
+        );
+        assert!(
+            pairing_stopped_message(device_b).is_none(),
+            "取消 A 把 B 也一起停了 —— 真机上就是「取消了平板，手机也连不上」"
         );
 
-        // ---- ③ 用户下一次主动发起才解开 ----
-        request_pairing();
-        assert!(pairing_stopped_message().is_none(), "点「配对手机…」之后要能重新开始");
-        let _ = take_pairing_request();
+        // ---- ② 设备 B 照常配对，而且要**完整走完**（不是"没被挡"就算数） ----
+        let (phone_b, _) = Identity::generate(&rng).unwrap();
+        let phone_b_fp = *phone_b.fingerprint();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let phone_b_thread = phone_auth(listener_b, phone_b, None);
+        let mut io_b = TcpStream::connect(("127.0.0.1", port_b)).unwrap();
+        let keys = intercept_at(
+            &mut io_b,
+            device_b,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap();
+        assert!(keys.is_some(), "B 必须拿到密钥（照常配对）");
+        let (received, abort) = phone_b_thread.join().unwrap();
+        assert!(abort.is_none(), "B 的手机侧收到了 ABORT：{:?}", abort);
+        assert!(!received.is_empty(), "B 的手机侧一个字节都没收到");
+        // B 的配对必须真的落盘：A 的取消不许影响 B 的信任记录。
+        let saved = TrustStore::load(&dir.join(TRUST_FILE));
+        assert!(saved.is_trusted(&phone_b_fp), "B 配对成功却没写进信任表");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 可解开：取消之后，用户再主动发起一次配对（GUI 点「配对手机…」/ CLI `--pair`）
+    /// 必须能正常开始并完成。否则"点一次取消，这台设备就再也配不上"，用户只能重启程序。
+    ///
+    /// 这里走 `request_pairing()`（GUI 那个按钮）：它和 CLI 的 `set_pairing_mode(true)`
+    /// 最终都调 `clear_pairing_stopped()`，而 CLI 那个是**进程级粘住**的开关，
+    /// 在这个用例里掀起来会污染并行用例（那要再借一把全局锁），所以只钉 GUI 这条。
+    #[test]
+    fn user_initiated_pairing_reopens_after_a_cancel() {
+        let _serial = pair_serial();
         clear_pairing_stopped();
+        let dir = temp_dir("stop-reopen");
+        let device = "192.168.3.123:5740";
+        let rng = SystemRandom::new();
+
+        // ---- ① 先取消一次：这台设备被叫停 ----
+        let (phone, pkcs8) = Identity::generate(&rng).unwrap();
+        let phone_fp = *phone.fingerprint();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone_thread = phone_waiting_for_user(listener, phone);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let clicker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(600));
+            request_abort();
+        });
+        let _ = intercept_at(
+            &mut io,
+            device,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        clicker.join().unwrap();
+        let _ = phone_thread.join().unwrap();
+        // 对照：叫停真的生效了（重连一个字节都发不出去）。
+        let blocked = reconnect_and_expect_silence(device, &dir);
+        assert_eq!(blocked.kind(), io::ErrorKind::PermissionDenied, "{:?}", blocked);
+
+        // ---- ② 用户主动发起（GUI 的「配对手机…」） ----
+        request_pairing();
+        assert!(
+            pairing_stopped_message(device).is_none(),
+            "用户点了「配对手机…」之后必须能重新开始"
+        );
+        // 一次性的请求：用完取走，别留给并行用例。
+        let _ = take_pairing_request();
+
+        // ---- ③ 同一台设备（同一把身份密钥）重新配对，必须走完整条链路 ----
+        let same_phone = Identity::from_pkcs8(&pkcs8, &rng).unwrap();
+        assert_eq!(same_phone.fingerprint(), &phone_fp, "重建的必须还是那台设备");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone_thread = phone_auth(listener, same_phone, None);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let keys = intercept_at(
+            &mut io,
+            device,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap();
+        assert!(keys.is_some(), "解开之后必须能正常配对");
+        let (received, abort) = phone_thread.join().unwrap();
+        assert!(abort.is_none(), "手机侧收到了 ABORT：{:?}", abort);
+        assert!(!received.is_empty(), "手机侧一个字节都没收到");
+        let saved = TrustStore::load(&dir.join(TRUST_FILE));
+        assert!(saved.is_trusted(&phone_fp), "重新配对成功却没写进信任表");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。
