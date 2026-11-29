@@ -1253,14 +1253,15 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         padding-left: 2px;
                                         padding-right: 4px;
-                                        spacing: 8px;
+                                        spacing: 6px;
+                                        // 文字和箭头**挨着**：早先把 Text 设成 horizontal-stretch: 1，
+                                        // 箭头就被推到卡片最右缘，孤零零挂在那儿像个装饰物，
+                                        // 看不出这行能点。改成「文字 + 箭头一组，后面塞吸收余量的空块」。
                                         Text {
                                             text: root.more-open ? "收起更多设置" : "更多设置（端口、连接方式、开机启动）";
                                             font-size: 12px;
                                             color: HfxTheme.accent;
                                             vertical-alignment: center;
-                                            horizontal-stretch: 1;
-                                            overflow: elide;
                                         }
                                         // 箭头用 Path 画：字体里没有 ▾ / ▴（Segoe UI + 微软雅黑都没有），
                                         // 直接写字符会画成一个空心小方块，和本仓库「勾选框用 Path 不用 ✓」是同一条理由。
@@ -1276,6 +1277,7 @@ export component AppWindow inherits Window {
                                             commands: "M 0 6 L 10 6 L 5 0 Z";
                                             fill: HfxTheme.text-3;
                                         }
+                                        Rectangle { horizontal-stretch: 1; }
                                     }
 
                                     more-row := TouchArea {
