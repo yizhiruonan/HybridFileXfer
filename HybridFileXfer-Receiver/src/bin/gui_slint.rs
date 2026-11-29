@@ -4833,7 +4833,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
                 let scale = ui.window().scale_factor();
                 let current = ui.window().size();
-                let width = current.width as f32 / scale;
+                // 宽度照抄当前值（用户拉宽了就保持），但**必须兜底**：
+                // 第一帧的 size() 有时候还停在布局的自然宽（实测 286 = 标签栏
+                // 3×88 + 间距 + 内边距），照抄会把窗口锁成 286 —— 比 min-width
+                // 还窄，右侧全被裁掉，而且此后永远改不回来（每次 set_size 都抄回它自己）。
+                // 这一帧和 winit 应用初始尺寸的顺序是赛跑，实测同一次编译两种结果都出现过，
+                // 所以不能指望「第一帧已经是最小宽」。
+                let width = (current.width as f32 / scale).max(520.0);
                 ui.window()
                     .set_size(slint::LogicalSize::new(width, want_h));
             }
