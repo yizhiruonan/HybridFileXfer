@@ -2162,6 +2162,47 @@ fn transfer_window_cap(screen_h: i32) -> f32 {
     }
 }
 
+/// 读一遍本机信任表，填进配对窗口的「已信任设备」列表。
+///
+/// 每次都要重读（不是启动时读一次）：用户在别处配对 / 移除了记录，这里得跟着变；
+/// 文件只有几行，重读的代价可以忽略。
+fn refresh_trusted(win: &PairWindow) {
+    let path = hfx_receiver::pairing::wire::pairing_dir()
+        .join(hfx_receiver::pairing::wire::TRUST_FILE);
+    let store = hfx_receiver::pairing::trust::TrustStore::load(&path);
+    let mut rows: Vec<TrustedRow> = Vec::new();
+    for device in store.devices() {
+        rows.push(TrustedRow {
+            name: device.name.clone().into(),
+            // 指纹前 8 位：同名设备靠它区分，也方便用户对着日志核对
+            hint: store.fingerprint_hint(&device.fingerprint).into(),
+            seen: format_seen(device.last_seen).into(),
+        });
+    }
+    win.set_trusted(slint::ModelRc::new(slint::VecModel::from(rows)));
+}
+
+/// 「最近一次配对时间」写成相对说法（"3 小时前"）。
+///
+/// 不用绝对日期：那要引入日期库并处理时区/夏令时，而这里要回答的只是
+/// 「这条记录是不是今天刚配的」。
+fn format_seen(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "未知".to_string();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let delta = now.saturating_sub(unix_secs);
+    match delta {
+        0..=90 => "刚刚".to_string(),
+        s if s < 3600 => format!("{} 分钟前", s / 60),
+        s if s < 86_400 => format!("{} 小时前", s / 3600),
+        s => format!("{} 天前", s / 86_400),
+    }
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -2283,6 +2324,128 @@ fn main() -> Result<(), slint::PlatformError> {
     // 「发送到手机」小窗：右键推送只弹它，不再把整个接收器主界面弹出来。
     // 三屏：选设备 / 发送中 / 已发送（见 app.slint 的 PushWindow + 上面的 PushRound）。
     let push_win = PushWindow::new()?;
+    // 配对窗口（独立窗口）：6 位码 + 已信任设备列表。
+    //
+    // 为什么不塞进主窗口：主窗口高度是按基线卡死的（设置卡每多一行就把「开始接收」
+    // 顶出可视区），所以配对这类"偶尔用一次"的东西一律走独立窗口。
+    let pair_win = PairWindow::new()?;
+    // 6 位配对码的出口：握手线程（等手机确认的那 180 秒里）回调 → 投到 UI 线程显示。
+    // 用的是 wire 里**现成的**槽，和命令行 --pair 走同一个出口（不另写一套握手）。
+    {
+        let weak = pair_win.as_weak();
+        hfx_receiver::pairing::wire::set_sas_reporter(Some(std::sync::Arc::new(
+            move |code: &str| {
+                let code = code.to_string();
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.set_sas(code.as_str().into());
+                        win.set_phase(0);
+                        win.set_status_text("".into());
+                        refresh_trusted(&win);
+                        let _ = win.show();
+                    }
+                });
+            },
+        )));
+    }
+    // ---- 「配对手机…」：入口按钮 ----
+    //
+    // 和命令行 `--pair` **完全相同的三件套**（main.rs 里也是这三行）：
+    //   ① 打开配对总开关（协议层允许 PAIR）；② 本次运行都按配对模式连接（粘住的开关，
+    //   否则第一次超时之后就再也回不到配对模式）；③ 登记一次性的"允许人工配对"。
+    // GUI 只是换了个入口，握手路径一行没改。
+    ui.on_pair_clicked({
+        let ui_weak = ui.as_weak();
+        let pair_weak = pair_win.as_weak();
+        let st = Arc::clone(&state);
+        move || {
+            hfx_receiver::pairing::set_enabled(true);
+            hfx_receiver::pairing::wire::set_pairing_mode(true);
+            hfx_receiver::pairing::wire::request_pairing();
+            log::info("[PAIR] 界面上点了「配对手机…」：已打开配对开关并进入配对模式");
+            if let Some(win) = pair_weak.upgrade() {
+                win.set_phase(0);
+                win.set_sas("------".into());
+                win.set_status_text("".into());
+                refresh_trusted(&win);
+                let _ = win.show();
+            }
+            // 用户点「配对手机」时多半还没点「开始接收」：顺手把引擎开起来。
+            // 已经在跑就不重复启动（那会变成两个引擎抢同一个端口）。
+            let running = st.lock().map(|s| s.engine.is_some()).unwrap_or(false);
+            if !running {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.invoke_start_clicked();
+                }
+            }
+        }
+    });
+
+    // ---- 配对窗口：取消 / 关闭 / 移除 ----
+    pair_win.on_cancel_clicked({
+        let weak = pair_win.as_weak();
+        move || {
+            // 真的给手机发 PAIR_ABORT（码 3 = 用户拒绝）：只关窗口不发帧的话，
+            // 手机那边会一直停在"等待确认"，用户以为电脑取消了、手机还挂着 —— 就是个僵尸会话。
+            hfx_receiver::pairing::wire::request_abort();
+            log::info("[PAIR] 用户取消配对：已请求 PAIR_ABORT（码 3）");
+            if let Some(win) = weak.upgrade() {
+                // 界面上要有**看得见**的结果，不许静默关窗
+                win.set_phase(2);
+                win.set_status_text(
+                    "已取消配对。已通知手机端（它那边会显示配对已取消）。".into(),
+                );
+            }
+        }
+    });
+    pair_win.on_close_clicked({
+        let weak = pair_win.as_weak();
+        move || {
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        }
+    });
+    pair_win.on_remove_clicked({
+        let weak = pair_win.as_weak();
+        move |index: i32| {
+            let path = hfx_receiver::pairing::wire::pairing_dir()
+                .join(hfx_receiver::pairing::wire::TRUST_FILE);
+            let mut store = hfx_receiver::pairing::trust::TrustStore::load(&path);
+            let entry = store
+                .devices()
+                .get(index as usize)
+                .map(|d| (d.name.clone(), d.fingerprint));
+            let Some((name, fingerprint)) = entry else {
+                return;
+            };
+            if !store.remove(&fingerprint) {
+                return;
+            }
+            let note = match store.save() {
+                Ok(()) => {
+                    log::info(&format!(
+                        "[PAIR] 已移除信任设备 {}（记录已从 trusted.json 删除）",
+                        name
+                    ));
+                    format!(
+                        "已移除 {}。它再连会被拒绝；手机那边仍需在「配对与加密」里清除这条记录。",
+                        name
+                    )
+                }
+                Err(e) => {
+                    log::warn(&format!("[PAIR] 移除信任设备后写盘失败：{}", e));
+                    format!("移除 {} 失败：写不进 trusted.json（{}）", name, e)
+                }
+            };
+            if let Some(win) = weak.upgrade() {
+                refresh_trusted(&win);
+                win.set_status_text(note.as_str().into());
+            }
+        }
+    });
+
     // 小窗的落位 / 置顶状态（Slint 回调和主循环共用）
     #[cfg(windows)]
     let push_state = Arc::new(Mutex::new(PushWinState::default()));
@@ -2939,6 +3102,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_pending = Arc::clone(&ui_pending);
         // 取消确认框那个独立窗口
         let ask_weak = ask_win.as_weak();
+        // 配对窗口：等手机确认期间要显示 6 位码，结局（连上 / 被拒）也由这里翻页
+        let pair_weak = pair_win.as_weak();
         // tick 耗时统计（HFX_TICK_STAT=1 时每秒往日志写一行）：
         // 用来确认「卡」到底是 tick 太重，还是渲染跟不上。
         // env 查询放到循环外：std::env::var 每拍都做一次是白烧（虽然不贵，但没必要）
@@ -3143,6 +3308,34 @@ fn main() -> Result<(), slint::PlatformError> {
                     .values()
                     .filter(|st| matches!(st, EngineState::Connected(_)))
                     .count();
+                // ---- 配对窗口的结局 ----
+                // 用户点了「配对手机…」之后，窗口先是「等手机确认」；
+                //   * 引擎连上了 → 配对成功，这台设备已经写进信任表；
+                //   * 引擎报错（未配对 / 用户取消 / 超时）→ 把那句话原样显示，
+                //     用户不必去翻日志才知道发生了什么。
+                // 只在 phase == 0（还在等）时翻页：用户已经点了「取消配对」的话，
+                // 「已取消配对」那句不能被后面的错误覆盖成"失败"。
+                if let Some(pw) = pair_weak.upgrade() {
+                    if pw.get_phase() == 0 {
+                        if connected_devices > 0 {
+                            pw.set_phase(1);
+                            pw.set_status_text(
+                                "配对成功，这台设备已加入下面的「已信任设备」。如果这台手机一直开着「配对与加密」，下次启动电脑端仍要点一次「配对手机…」，或者把 config.ini 里的 secure_pairing 改成 1。".into(),
+                            );
+                            refresh_trusted(&pw);
+                            // 配完这一台就不再接受"新设备"：粘住的配对模式关掉，
+                            // 否则任何一台陌生手机连上来都会被当成"用户要配它"。
+                            // 总开关保持开着（已配对的设备每次连接都要走加密认证）。
+                            hfx_receiver::pairing::wire::set_pairing_mode(false);
+                            log::info("[PAIR] 配对成功：已退出配对模式（后续连接只做认证）");
+                        } else if let Some(reason) = retrying.as_ref() {
+                            if reason.contains("配对") {
+                                pw.set_phase(3);
+                                pw.set_status_text(reason.as_str().into());
+                            }
+                        }
+                    }
+                }
                 let waiting_devices = count.saturating_sub(connected_devices);
                 let (kind, title, sub) = if !engine_running {
                     // 没在接收就是没在接收，别让残留的设备状态把界面顶回「已连接」

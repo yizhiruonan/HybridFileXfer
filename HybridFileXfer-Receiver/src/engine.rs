@@ -215,6 +215,10 @@ fn refused_headline(err: &std::io::Error) -> &'static str {
             "对端要求配对，本端未开启配对",
             "the peer requires pairing but pairing is off here",
         )
+    } else if crate::pairing::wire::is_unpaired_device(err) {
+        tr("本机开着配对，这台设备没配过", "pairing is on but this device is not paired")
+    } else if crate::pairing::wire::is_user_cancelled(err) {
+        tr("已取消配对", "pairing was cancelled")
     } else {
         tr(
             "无线连接被手机拒绝（未配对）",
@@ -228,7 +232,10 @@ fn refused_headline(err: &std::io::Error) -> &'static str {
 /// 「对端要求配对」这条的文案由 session 侧写好（含 `--pair` 与「配对与加密」两个关键词），
 /// **原样显示**：那句话本身就是给用户看的，再套一层反而把可操作信息丢了。
 fn blocked_message(err: &std::io::Error) -> String {
-    if crate::pairing::wire::is_pairing_required(err) {
+    // 三种带动作句的错误原样显示：对端要求配对（教他加 --pair）、
+    // 本机开着配对但这台没配过（教他点「配对手机…」）、用户自己点了取消。
+    // 套模板会把"该点哪儿"这层信息丢掉。
+    if crate::pairing::wire::has_actionable_message(err) {
         err.to_string()
     } else {
         tr(

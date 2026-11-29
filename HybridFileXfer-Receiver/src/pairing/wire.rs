@@ -101,6 +101,29 @@ fn report_sas(code: &str) {
     }
 }
 
+/// 用户在本机点了「取消」。
+///
+/// 只在**首次配对等待那 180 秒**里有意义：置位之后握手那边（pc_handshake 的
+/// CONFIRM 轮询）会在 200ms 内看到，主动放弃并按既有失败路径发 PAIR_ABORT 给手机 ——
+/// 手机端因此不会留下"一直停在等待确认"的僵尸会话。协议里本来就有 ABORT（码 3 = 用户拒绝），
+/// 所以这条取消走的是**现成的**协议路径，没有新帧。
+static ABORT_REQUEST: AtomicBool = AtomicBool::new(false);
+
+/// 界面上的「取消」：请求放弃本次配对。
+pub fn request_abort() {
+    ABORT_REQUEST.store(true, Ordering::SeqCst);
+}
+
+/// 取走一次取消请求（取一次就清，避免影响下一次连接）。
+pub(crate) fn take_abort_request() -> bool {
+    ABORT_REQUEST.swap(false, Ordering::SeqCst)
+}
+
+/// 清掉残留的取消请求（每次握手开始时调，别让上一次的取消把这一次打死）。
+pub(crate) fn clear_abort_request() {
+    ABORT_REQUEST.store(false, Ordering::SeqCst);
+}
+
 /// 登记"下一条控制连接允许人工配对（180s）"。
 pub fn request_pairing() {
     PAIR_REQUEST.store(true, Ordering::SeqCst);
@@ -173,6 +196,17 @@ impl Gate {
             mode: Mode::ConnectOnly,
         }
     }
+}
+
+/// 「这台设备没配对过」这句话。
+///
+/// 与 pairing_required_message 是**两种不同的原因**，必须分开说：
+///   * 本端闸门关着（默认 = 没开 secure_pairing、也没点「配对手机」）→ 那句教用户
+///     "加 --pair 或关掉手机开关"；
+///   * 本端闸门开着、但这台设备不在信任表里 → 这句，教用户点界面上的「配对手机…」。
+/// 两种情况混成一句，会出现"用户明明开着配对，却被教去关手机的开关"。
+pub fn unpaired_device_message() -> String {
+    "这台设备还没配对。请在电脑端设置里点「配对手机…」完成一次配对（手机需点确认）".to_string()
 }
 
 /// 读一次配置决定这次连接要不要配对。
@@ -365,10 +399,38 @@ fn to_io_error(err: PairError) -> io::Error {
         | PairError::SasMismatch => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::InvalidData,
     };
-    io::Error::new(
-        kind,
-        format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
-    )
+    // 四种原因的文案必须分得开（用户照着做的动作完全不同）：
+    //   * 未配对（UnknownDevice）→ 教他点电脑端的「配对手机…」；
+    //   * 用户取消（UserDeclined）→ 说"已取消"，不要说"配对失败"（那是他自己点的）；
+    //   * 被移出信任表（Revoked）→ 重新配对；
+    //   * 其余 → 保留原来的技术描述，方便查日志。
+    let text = match err {
+        PairError::UnknownDevice => {
+            format!("{}（本机信任表里没有这台设备，PE {}）", unpaired_device_message(), err.code())
+        }
+        PairError::UserDeclined => format!(
+            "已取消配对：{}（已通知手机端，PE {}）",
+            err.msg_zh(),
+            err.code()
+        ),
+        _ => format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
+    };
+    io::Error::new(kind, text)
+}
+
+/// 这句是不是「本机开着配对、但这台设备没配过」。
+pub fn is_unpaired_device(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied && err.to_string().starts_with("这台设备还没配对")
+}
+
+/// 这句是不是「用户在本机点了取消」（不是失败，别报成失败）。
+pub fn is_user_cancelled(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied && err.to_string().starts_with("已取消配对")
+}
+
+/// 这条错误有没有自带的、给用户看的动作句（有就原样显示，别套模板）。
+pub fn has_actionable_message(err: &io::Error) -> bool {
+    is_pairing_required(err) || is_unpaired_device(err) || is_user_cancelled(err)
 }
 
 /// 「对端要求配对、本端没开」这条死路给用户看的话。
@@ -463,6 +525,11 @@ mod tests {
         fn set_rw_timeout(&mut self, timeout: Duration) -> io::Result<()> {
             self.timeouts.push(timeout);
             Ok(())
+        }
+        // 假 socket 永远"没有数据"：用 WouldBlock 而不是 Ok(0)，
+        // 否则会被当成对端关闭（这个假 socket 不该走到等 CONFIRM 那一步）。
+        fn peek(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::new(io::ErrorKind::WouldBlock, "recorder"))
         }
         fn drain_before_close(&mut self) {
             self.drained = true;
@@ -828,6 +895,151 @@ mod tests {
         let g = gate();
         assert!(!g.enabled, "总开关关着，`--pair` 不许绕过它");
         assert_eq!(g.mode, Mode::ConnectOnly);
+    }
+
+    /// 手机的"等待用户确认版"：回 REPLY、**不发 CONFIRM**（用户还在手机上比对 6 位数），
+    /// 然后一直等电脑那边的消息 —— 应当收到 ABORT（码 3 = 用户拒绝）。
+    fn phone_waiting_for_user(
+        listener: TcpListener,
+        phone: Identity,
+    ) -> thread::JoinHandle<Option<PairError>> {
+        thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut recorded = RecordingStream {
+                inner: sock.try_clone().unwrap(),
+                received: &mut received,
+            };
+            let rng = SystemRandom::new();
+            let hello = match message::read_message(&mut recorded) {
+                Ok(super::super::message::Incoming::Hello(raw)) => raw,
+                _ => return None,
+            };
+            let (eph_private, eph_public) = super::super::ecdh::generate(&rng).unwrap();
+            let reply = super::super::message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone.public(),
+                nonce: [0x5au8; super::super::message::NONCE_LEN],
+                name: "Pixel-Wire".to_string(),
+                err: super::super::message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = super::super::ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = super::super::kdf::transcript(&hello.body, &reply.body().unwrap());
+            let _ = super::super::kdf::derive(&z, &transcript).unwrap();
+            // 用户还在看那 6 位数字：这里**不写** CONFIRM
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(10)));
+            match message::read_message(&mut recorded) {
+                // 电脑先发它那张 CONFIRM，再等我们；取消之后应当收到 ABORT
+                Ok(super::super::message::Incoming::Confirm(_)) => {
+                    match message::read_message(&mut recorded) {
+                        Ok(super::super::message::Incoming::Abort(code)) => {
+                            Some(PairError::from_code(code))
+                        }
+                        _ => None,
+                    }
+                }
+                Ok(super::super::message::Incoming::Abort(code)) => Some(PairError::from_code(code)),
+                _ => None,
+            }
+        })
+    }
+
+    /// 验收（§4.3 第 3 条）：界面上「移除」之后，这台设备再连必须被拒，
+    /// 而且说的是**能照着做的那句话**（点「配对手机…」），不是「未知设备（PE 1）」原文；
+    /// 也不能是"本端没开配对"那句 —— 用户明明开着配对，不能被教去关手机的开关。
+    #[test]
+    fn removed_device_is_refused_with_a_pair_button_hint() {
+        let dir = temp_dir("removed");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        let fp = *phone.fingerprint();
+        let mut trust = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+        trust.add(fp, "Pixel-Wire", 1);
+        trust.save().unwrap();
+        assert!(
+            TrustStore::load(&dir.join(TRUST_FILE)).is_trusted(&fp),
+            "配对成功后这台设备必须在信任表里"
+        );
+
+        // 用户在「已信任设备」里点了「移除」
+        let mut trust = TrustStore::load(&dir.join(TRUST_FILE));
+        assert!(trust.remove(&fp), "移除必须真的删掉这一条");
+        trust.save().unwrap();
+        assert!(TrustStore::load(&dir.join(TRUST_FILE)).devices().is_empty());
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone_thread = phone_auth(listener, phone, None);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let err = intercept_at(
+            &mut io,
+            Gate {
+                enabled: true,
+                mode: Mode::ConnectOnly,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(5),
+            &dir,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{:?}", err);
+        let text = err.to_string();
+        assert!(!text.contains("未知设备（PE 1）"), "不该把技术原文丢给用户：{}", text);
+        assert!(text.starts_with("这台设备还没配对"), "文案要教用户点按钮：{}", text);
+        assert!(text.contains("配对手机"), "文案要教用户点按钮：{}", text);
+        assert!(!text.starts_with("该设备已开启"), "开着配对却被教去关开关：{}", text);
+        let _ = phone_thread.join();
+    }
+
+    /// 验收（§4.3 第 2 条）：用户在界面上点「取消」，必须
+    ///   ① 秒级生效（不等到 180 秒预算用完）；② 真的给手机发 PAIR_ABORT（码 3），
+    /// 否则手机端会一直停在"等待确认"，留下僵尸会话。
+    #[test]
+    fn cancelling_a_pending_pair_sends_abort_and_returns_at_once() {
+        assert!(!pairing_mode());
+        let dir = temp_dir("cancel");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone_thread = phone_waiting_for_user(listener, phone);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        // 600ms 之后模拟用户点界面上的「取消」
+        let clicker = thread::spawn(|| {
+            thread::sleep(Duration::from_millis(600));
+            request_abort();
+        });
+        let started = std::time::Instant::now();
+        let err = intercept_at(
+            &mut io,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+        clicker.join().unwrap();
+        assert!(
+            err.to_string().starts_with("已取消配对"),
+            "用户自己点的取消不该被报成失败：{}",
+            err.to_string()
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "点了取消必须秒级生效，实际 {:?}",
+            elapsed
+        );
+        assert_eq!(
+            phone_thread.join().unwrap(),
+            Some(PairError::UserDeclined),
+            "手机端必须收到 ABORT（码 3 用户拒绝）"
+        );
     }
 
     /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。

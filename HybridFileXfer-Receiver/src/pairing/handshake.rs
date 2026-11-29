@@ -24,7 +24,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ring::rand::{SecureRandom, SystemRandom};
 
@@ -171,12 +171,24 @@ pub trait Handshaker: Read + Write {
     ///
     /// 默认实现什么都不做：内存里的假 socket 没有这个语义。
     fn drain_before_close(&mut self) {}
+
+    /// 不消费字节地看一眼「对端有没有消息在队里」。
+    ///
+    /// 只为一件事存在：首次配对要等手机那边 180 秒的人工确认，而界面上的「取消」必须
+    /// 能在这 180 秒里**立刻**生效。做法是拿一个很短的超时反复 peek：队里没有整条消息
+    /// 就继续等，队里有了才用剩下的预算去正式读 —— 这样既不会把一条读到一半的消息丢掉
+    /// （peek 不消费），也不用把「取消」做成协议里的新帧。
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize>;
 }
 
 impl Handshaker for TcpStream {
     fn set_rw_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         self.set_read_timeout(Some(timeout))?;
         self.set_write_timeout(Some(timeout))
+    }
+
+    fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        TcpStream::peek(self, buf)
     }
 
     fn drain_before_close(&mut self) {
@@ -206,6 +218,18 @@ impl Handshaker for TcpStream {
 ///
 /// 只在首次配对（对端原本不在信任表里）时回调：已配对的重连没有可比对的东西。
 pub type SasObserver<'a> = Option<&'a dyn Fn(&str)>;
+
+/// 等对端 CONFIRM 时的轮询粒度。只决定「用户点了取消之后最多多久生效」，
+/// 不影响协议里的任何预算（180 秒还是 180 秒）。
+const CONFIRM_POLL: Duration = Duration::from_millis(200);
+
+/// 是不是"没数据"这一类超时（peek 的短超时就属于这种，不是故障）。
+fn is_timeoutish(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+    )
+}
 
 /// 电脑侧握手（认证 + 首次配对同一入口，靠 Mode 区分）。
 ///
@@ -240,6 +264,9 @@ fn run<H: Handshaker>(
     rng: &SystemRandom,
     on_sas: SasObserver<'_>,
 ) -> PairResult<Established> {
+    // 上一次连接里用户点过「取消」的话，那个请求已经没意义了：每次握手开始时清掉，
+    // 否则第一个 200ms 轮询就会把这一次也顺手打断（"点一次取消，之后再也配不上"）。
+    crate::pairing::wire::clear_abort_request();
     // ---- 第一步：HELLO（A1 上半段） ----
     let (eph_private, eph_public) = ecdh::generate(rng)?;
     let hello = Hello {
@@ -327,9 +354,43 @@ fn run<H: Handshaker>(
         wait
     ));
 
-    let confirm = match next_message(io)? {
-        Incoming::Confirm(raw) => raw,
-        _ => return Err(PairError::BadRecord),
+    // 等对端的 CONFIRM：**首次配对时这一步最长 180 秒**，界面上的「取消」必须能在这段
+    // 时间里立刻生效（GUI 调 wire::request_abort() 置位），否则用户点了取消、手机还停在
+    // "等待确认"，两边都以为自己没错。
+    //
+    // 做法（不改协议）：拿 200ms 的短超时反复 peek，队里没有**整条**消息就继续等；
+    // 一旦看到 ≥2 字节，说明这条消息不会再被别的读取者拿走，才用剩下的预算正式读。
+    // peek 不消费字节，所以"读到一半超时"那种丢帧情况不会发生。
+    let deadline = Instant::now() + wait;
+    let confirm = loop {
+        if crate::pairing::wire::take_abort_request() {
+            crate::log::info("配对：用户在本机点了取消，已发 PAIR_ABORT（码 3 用户拒绝）");
+            // 这里 return 之后由 pc_handshake 统一发 ABORT + 礼让关连接，
+            // 和所有其它失败路径走同一段收尾代码。
+            return Err(PairError::UserDeclined);
+        }
+        let mut probe = [0u8; 2];
+        let _ = io.set_rw_timeout(CONFIRM_POLL);
+        let ready = match io.peek(&mut probe) {
+            // 对端关连接 / 只有半个帧头：交给下面正式读去报错或继续等
+            Ok(n) if n < 2 => false,
+            Ok(_) => true,
+            Err(e) if is_timeoutish(&e) => false,
+            // 其它错误（RST 等）：也走正式读，让 read_message 归一到同一个错误上
+            Err(_) => true,
+        };
+        if !ready {
+            if Instant::now() >= deadline {
+                return Err(PairError::Timeout);
+            }
+            continue;
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        let _ = io.set_rw_timeout(left.max(Duration::from_millis(1)));
+        match next_message(io)? {
+            Incoming::Confirm(raw) => break raw,
+            _ => return Err(PairError::BadRecord),
+        }
     };
     if confirm.value.err != ERR_NONE {
         // 用户拒绝（2）、码不一致（5）等：这是**对端**的结论，原样上抛。
