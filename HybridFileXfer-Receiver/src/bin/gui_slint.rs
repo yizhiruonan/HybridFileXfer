@@ -4818,7 +4818,11 @@ fn main() -> Result<(), slint::PlatformError> {
                 + if ui.get_message().is_empty() { 0.0 } else { 26.0 }
                 + if ui.get_notice_text().is_empty() { 0.0 } else { 26.0 }
                 + dev_grow
-                + if ui.get_more_open() {
+                // 「更多设置」只在**设置页自己**身上长这 90：
+                // 折叠状态是全局的，但页面不是 —— 摊开折叠后切到「接收」页，
+                // 那 90 就变成正文底下一条空白（2026-11-29 真机 337 高的接收页，
+                // 卡片只到 190，底栏在 293）。宁可切页时跳一下，也不留那块空白。
+                + if ui.get_more_open() && ui.get_tab() == 2 {
                     90.0 + if ui.get_mode_index() == 1 { 38.0 } else { 0.0 }
                 } else {
                     0.0
