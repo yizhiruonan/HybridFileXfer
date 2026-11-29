@@ -150,20 +150,23 @@ component PrimaryButton inherits Rectangle {
 
 component SecondaryButton inherits Rectangle {
     in property <string> label;
+    // 「停止接收」这种「做了就中断」的动作：文字与描边走 HfxTheme.danger。
+    // 默认 false，其它调用点（配对手机…）行为一字不变。
+    in property <bool> danger: false;
     callback clicked;
 
     width: 92px;
     height: 32px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: HfxTheme.border-strong-3;
+    border-color: danger ? HfxTheme.danger : HfxTheme.border-strong-3;
     background: ta.has-hover ? HfxTheme.hover-surface : HfxTheme.surface;
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: HfxTheme.text-dim;
+        color: danger ? HfxTheme.danger : HfxTheme.text-dim;
         font-size: 13px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -768,7 +771,7 @@ export component AppWindow inherits Window {
     //   设置页        ：外观 / 限速 / 关窗行为 /「更多设置」折叠（端口、连接方式、启动项）
     //
     // 三条硬规矩：
-    //  1. 底栏（配对手机… / 停止接收 / 开始接收）在 ScrollView **外面**，结构上不可能被裁。
+    //  1. 底栏（配对手机… / 右侧主位：开始接收 或 停止接收）在 ScrollView **外面**，结构上不可能被裁。
     //     老注释里「设置卡每多一行，主按钮就被顶到可视区外」的问题到此为止。
     //  2. 三页的页体高度都等于 page-h，**切标签页窗口高度不变**（不会跳）。
     //     只有内容真的变多（设备增加、折叠展开、有新版、有提示）才长高，
@@ -1419,15 +1422,21 @@ export component AppWindow inherits Window {
                 clicked => { root.pair-clicked(); }
             }
             Rectangle { horizontal-stretch: 1; }
-            // 用 if 而不是 visible：不接收时这颗按钮不该占位（占位会把「开始接收」往左挤）。
-            if root.running : SecondaryButton {
-                label: "停止接收";
-                clicked => { root.stop-clicked(); }
-            }
-            PrimaryButton {
+            // 右侧那个位置是「你现在最该点的按钮」，运行态和空闲态各放各的：
+            //   · 空闲：「开始接收」主色实心，把手机接进来；
+            //   · 运行：「停止接收」**占同一个位置**，用次要+危险的描边红，
+            //     而不是让一颗置灰的「开始接收」占着主位（2026-11-29 真机：
+            //     主位放死按钮，想停的人得往左找一个不显眼的按钮，
+            //     我自己点错过一次 —— 点在置灰的开始接收上，界面一帧都没动）。
+            // 用 if 而不是 visible：visible:false 的元素照样占位。
+            if (!root.running) : PrimaryButton {
                 label: "开始接收";
-                enabled: !root.running;
                 clicked => { root.start-clicked(); }
+            }
+            if (root.running) : SecondaryButton {
+                label: "停止接收";
+                danger: true;
+                clicked => { root.stop-clicked(); }
             }
         }
     }
