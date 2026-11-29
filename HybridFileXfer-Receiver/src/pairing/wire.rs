@@ -124,8 +124,41 @@ pub(crate) fn clear_abort_request() {
     ABORT_REQUEST.store(false, Ordering::SeqCst);
 }
 
+
+/// 「本轮配对已经停过」的闩：配对类失败（PE 1 / 2 / 4 / 7）或用户主动取消之后，
+/// **不再自动发起下一次配对**。
+///
+/// 为什么必须这么狠：对端说"不行"的时候，重试不是努力，是自杀 ——
+/// 每试一次就换一个新码、把对方的限流器再推一格，用户看到的是一个永远好不了、
+/// 还会自己冒码的配对（真机 2026-11-29 15:50 就是这样：15 秒内 8 个码，全部 PE 7）。
+/// 而"用户点取消"根本不是失败，是**决定**：失败可以重试，决定不能重试。
+/// 所以这里存住那句话，后续连接**直接照原样返回**，一个字节都不发（不会产生新码）。
+/// 只有用户的下一次主动发起（点「配对手机…」/ `--pair`）或重开进程才解开。
+///
+/// 用 **thread_local** 而不是全局：一条连接/一个引擎线程自己重连才需要它，
+/// 跨线程反而会误伤（测试并行跑时，一条用例叫停会让别的用例一起被挡在门外）。
+thread_local! {
+    static PAIRING_STOPPED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 本轮配对是不是已经被叫停（失败或用户取消）。返回当时那句给人看的话。
+pub fn pairing_stopped_message() -> Option<String> {
+    PAIRING_STOPPED.with(|g| g.borrow().clone())
+}
+
+fn note_pairing_stopped(text: &str) {
+    PAIRING_STOPPED.with(|g| *g.borrow_mut() = Some(text.to_string()));
+}
+
+/// 用户主动发起配对时解开（点「配对手机…」或 `--pair`）。
+pub fn clear_pairing_stopped() {
+    PAIRING_STOPPED.with(|g| *g.borrow_mut() = None);
+}
+
 /// 登记"下一条控制连接允许人工配对（180s）"。
 pub fn request_pairing() {
+    // 用户主动发起：解开上一轮的"停"闩（否则点一次失败之后这个按钮就永远失效了）
+    clear_pairing_stopped();
     PAIR_REQUEST.store(true, Ordering::SeqCst);
 }
 
@@ -147,6 +180,9 @@ static PAIR_MODE: AtomicBool = AtomicBool::new(false);
 
 /// 打开/关闭「本次运行都按配对模式连接」。CLI `--pair` 用它。
 pub fn set_pairing_mode(on: bool) {
+    if on {
+        clear_pairing_stopped();
+    }
     PAIR_MODE.store(on, Ordering::SeqCst);
 }
 
@@ -271,6 +307,12 @@ fn intercept_at<H: Handshaker>(
     // 3.7.1 的字节流不允许因为"多了个功能"而多出任何东西。
     if !gate.enabled {
         return Ok(None);
+    }
+    // ---- 纪律 2：这一轮已经叫停，就不再发第二个字节 ----
+    // 必须在读身份/信任表之前、更要在算码之前返回：用户点了取消（或对端刚说过"不行"）之后
+    // 自动重连还会来敲门，这里直接原样回那句话 —— 不发帧、不算码、不惊动对端。
+    if let Some(text) = pairing_stopped_message() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, text));
     }
     // ---- 能力门禁：版本说了算，开关不算 ----
     //
@@ -415,6 +457,11 @@ fn to_io_error(err: PairError) -> io::Error {
         ),
         _ => format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
     };
+    // 配对类失败 / 用户取消：存住这句话，让后续自动重连不再发起新的配对
+    // （PE 1 未配对、PE 2 用户拒绝、PE 4 未知设备、PE 7 试太多次 —— 都是"再试也一样"）。
+    if kind == io::ErrorKind::PermissionDenied {
+        note_pairing_stopped(&text);
+    }
     io::Error::new(kind, text)
 }
 
@@ -1040,6 +1087,67 @@ mod tests {
             Some(PairError::UserDeclined),
             "手机端必须收到 ABORT（码 3 用户拒绝）"
         );
+    }
+
+    /// 真机 2026-11-29 15:50 的复现：对端连续回"不行"时，引擎**每秒**发一次新码，
+    /// 平板限流器永远等不到复位，用户看到一个永远好不了、还会自己冒码的配对。
+    ///
+    /// 这条用例钉住两件事：① 配对类失败之后**不再发第二次**（一个字节都不发、不出第二个码）；
+    /// ② 「用户点取消」同样叫停 —— 决定不能重试。
+    #[test]
+    fn pairing_failures_and_user_cancel_never_retry_on_their_own() {
+        clear_pairing_stopped();
+        let dir = temp_dir("stop-latch");
+
+        // ---- ① 对端回「试太多次」（PE 7）/「没配过」（PE 4）：都算配对类失败 ----
+        for err in [PairError::TooManyAttempts, PairError::UnknownDevice] {
+            clear_pairing_stopped();
+            let e = super::to_io_error(err);
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{:?}", e);
+            let stopped = pairing_stopped_message().expect("配对类失败必须叫停本轮");
+            assert_eq!(stopped, e.to_string());
+
+            // 再连一次：应在算码之前就被挡回去（手机侧一个字节都收不到）
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let watcher = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let _ = sock.set_read_timeout(Some(Duration::from_millis(400)));
+                let mut buf = [0u8; 64];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                n
+            });
+            let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let again = intercept_at(
+                &mut io,
+                Gate {
+                    enabled: true,
+                    mode: Mode::RequestPairing,
+                },
+                PAIR_MIN_VERSION,
+                Duration::from_secs(5),
+                &dir,
+            )
+            .unwrap_err();
+            assert_eq!(again.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(again.to_string(), stopped, "第二次数落要把原话还回去");
+            assert_eq!(watcher.join().unwrap(), 0, "叫停之后不许再发一个字节（不许产生第二个码）");
+        }
+
+        // ---- ② 用户点取消：同样是叫停，不是"失败重试" ----
+        clear_pairing_stopped();
+        let e = super::to_io_error(PairError::UserDeclined);
+        assert!(e.to_string().starts_with("已取消配对"), "{}", e);
+        assert!(
+            pairing_stopped_message().unwrap().starts_with("已取消配对"),
+            "用户取消之后必须安静下来，不许再自动配"
+        );
+
+        // ---- ③ 用户下一次主动发起才解开 ----
+        request_pairing();
+        assert!(pairing_stopped_message().is_none(), "点「配对手机…」之后要能重新开始");
+        let _ = take_pairing_request();
+        clear_pairing_stopped();
     }
 
     /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。

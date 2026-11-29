@@ -2175,7 +2175,14 @@ fn refresh_trusted(win: &PairWindow) {
         rows.push(TrustedRow {
             name: device.name.clone().into(),
             // 指纹前 8 位：同名设备靠它区分，也方便用户对着日志核对
-            hint: store.fingerprint_hint(&device.fingerprint).into(),
+            // 指纹**只取前 8 位**：界面上没人念得出 32 位（真机 2026-11-29 截图里那串
+            // `b126182de51e8de86696d0ed0db8f50b` 就是错的）；日志里仍保留完整指纹可对。
+            hint: store
+                .fingerprint_hint(&device.fingerprint)
+                .chars()
+                .take(8)
+                .collect::<String>()
+                .into(),
             seen: format_seen(device.last_seen).into(),
         });
     }
