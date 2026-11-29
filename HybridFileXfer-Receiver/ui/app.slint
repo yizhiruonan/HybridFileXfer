@@ -552,24 +552,91 @@ export component PairWindow inherits Window {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 标签栏里的一颗标签。
+//
+// 选中态只用「强调色文字 + 下方一条 2px 强调色下划线」，**不用色块**：
+// 色块要额外管「块上的字用黑还是白」那套对比度分支（HfxTheme.on-accent，只有主按钮需要），
+// 下划线不用 —— 浅色 / 深色 / 跟随系统 / 系统强调色 四种组合直接取现成 token，不用另算。
+//
+// 宽度写死 88px 而不是按文字量：三个标签都是两个汉字，88 够宽，
+// 520 最小宽度下三颗一共只占 3*88 + 2*2 + 16 = 284px，绝不会换行；
+// 而按文字宽算要引用 Text 的 preferred-width，Text 的宽又要吃满父级，两处会成环。
+// ---------------------------------------------------------------------------
+component TabItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    // 右上角一个小圆点（有新版本时挂在「设置」标签上）
+    in property <bool> dot: false;
+    callback clicked;
+
+    width: 88px;
+    height: 32px;
+    border-radius: 6px;
+    // 选中态不铺底色，只有 hover 才给一层很淡的面
+    background: ta.has-hover ? HfxTheme.hover-surface : transparent;
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? HfxTheme.accent : HfxTheme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 选中下划线：居中 28px，贴在标签底边
+    Rectangle {
+        x: (parent.width - 28px) / 2;
+        y: parent.height - 4px;
+        width: 28px;
+        height: 2px;
+        border-radius: 1px;
+        background: root.active ? HfxTheme.accent : transparent;
+    }
+
+    if (root.dot) : Rectangle {
+        x: parent.width - 20px;
+        y: 6px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: HfxTheme.accent;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "多轨快传";
     icon: @image-url("logo-accent.png");
     default-font-family: "Segoe UI, Microsoft YaHei UI";
     default-font-size: 13px;
 
-    preferred-width: 560px;
-    min-width: 520px;
-    // 高度：给的是「最小」而不是「首选」。
+    // ---- 窗口尺寸：**只认 min-width / min-height** ----
     //
-    // 只给 preferred-width 时窗口按系统默认开（实测 536x439），底部
-    // 「停止接收 / 开始接收」正好被裁在窗口外、右边还挂一条滚动条 —— 用户
-    // 2026-11-21 的截图就是这个。preferred-height 也不行：整块内容包在
-    // ScrollView 里，首选高度由内容算，ScrollView 会把它盖掉。把最小高度定成
-    // 内容实测需要的 464（状态卡 66 + 设置卡 + 分隔线 + 按钮行 32 + 边距）。
-    // 464 是逐个像素试出来的：463 还差一点、右侧挂滚动条，464 刚好放下。
-    // 打开就是完整的，往下拖也不会裁按钮（再矮才出滚动条）。
-    min-height: 435px;
+    // Slint（winit 后端）建窗时拿的是最小值当初始尺寸，preferred-width /
+    // preferred-height **完全被忽略**。2026-11-29 实测：把 preferred-width
+    // 从 560 改成 600 重新编译，窗口开出来还是 520 宽 —— 520 正好是 min-width。
+    // （所以「默认 560 宽」这件事从来没成立过，真机看到的 560 是用户自己拉大的。）
+    //
+    // 推论，也是这里唯一要记住的一条：
+    //   **min-* 就是第一帧的真实尺寸，必须和 Rust 算出来的那一帧完全相等。**
+    //   写小了第一帧右侧闪一条滚动条，写大了底下多一条白边。
+    //
+    // 主窗口是「标签栏 + 页体 + 常驻底栏」三段的固定结构，高度由 gui_slint.rs
+    // 每帧算出来设进去（见那里 PAGE_H 的推导）：
+    //
+    //    标签栏 33 + 页体内边距 24 + page-h + 底栏 44 = page-h + 101 = 247
+    //
+    // 老版写的是 min-height: 435，而内容实测 461 —— 差的 26px 就是第一帧那条
+    // 滚动条。别再按 preferred 去算，也别把这里当「下限」随便写小。
+    in-out property <length> page-h: 146px;
+    min-height: 247px;
     background: HfxTheme.sunken-3;
 
     in-out property <string> status-title: "未开始接收";
@@ -591,8 +658,12 @@ export component AppWindow inherits Window {
     // 边输边转 int 会把中间态吞掉（用户输 10 时先清空，那一瞬会被当成 0 存下来）。
     in-out property <string> speed-limit-text: "0";
     // 限速输入框现在有没有焦点。LineEdit 的 has-focus 是 out property，
-    // 不能直接在上面挂 changed，所以先绑到这个本地属性上，由下面的 changed 监听。
-    out property <bool> limit-focus: limit-edit.has-focus;
+    // 不能直接在上面挂 changed，所以先写到这个本地属性上，由下面的 changed 监听。
+    //
+    // 注意：这个框现在住在「设置」页里，if 里的元素 id 不能从根上引用
+    // （Slint 报 Cannot access id），所以改成由 LineEdit 自己回写 ——
+    // 见设置页里那段 changed has-focus。
+    out property <bool> limit-focus: false;
     // 用户在这个框里**真的打了字、但还没提交**。公开给 Rust：
     // 308 起两端共用一个值，手机端改了要写回这个框 —— 用户正在打字时不能抢，
     // 所以 tick 用这个标志判断「现在能不能改他的输入」。
@@ -604,6 +675,14 @@ export component AppWindow inherits Window {
     // 刚写进框、用户随手点一下别处，就被旧文本原样覆盖回去了。
     changed limit-focus => {
         if (!limit-focus && root.limit-typed) {
+            root.limit-typed = false;
+            root.speed-limit-changed(root.speed-limit-text);
+        }
+    }
+    // 换页时补一次提交：限速框住在「设置」页里，切页时它被 if 销毁，
+    // 销毁不会再发一次 has-focus 变化 —— 不在这里补一刀，用户打完字直接换页就把那个值丢了。
+    changed tab => {
+        if (root.limit-typed) {
             root.limit-typed = false;
             root.speed-limit-changed(root.speed-limit-text);
         }
@@ -629,15 +708,21 @@ export component AppWindow inherits Window {
     in-out property <float> file-progress: 0.0;
     in-out property <string> file-text: "";
     in-out property <string> session-text: "";
-    // 多设备列表（点状态卡展开）
+    // ---- 标签页 ----
+    // 0 = 接收（默认）/ 1 = 设备 / 2 = 设置。
+    // 纯界面状态，Rust 不读它 —— 窗口高度**不随标签页变**（见 TAB_BASE_H），
+    // 所以切页时窗口不会跳，也不需要把「现在在第几页」告诉 Rust。
+    in-out property <int> tab: 0;
+    // 设置页「更多设置」折叠行展开了没有（端口 / 连接方式 / 启动项）。
+    // Rust 要读它算窗口高度（折叠展开后内容会长高）。
+    in-out property <bool> more-open: false;
+
+    // 多设备列表（「设备」页 + 「选接收设备」横幅都用它）
     in-out property <[DeviceRow]> devices: [];
     // 两两配对后的行（一行两个小卡片）
     in-out property <[DevicePair]> device-rows: [];
-    in-out property <bool> devices-expanded: false;
     // 多台设备时，有文件要推送但没指定目标 → 让用户选一台
     in-out property <bool> ask-target: false;
-    // 有设备可展开时才让状态卡可点
-    private property <bool> has-devices: root.devices.length > 0;
 
     // ---- 更新检查：0 检查中 / 1 已是最新 / 2 有新版 / 3 正在下载 / 4 出错 ----
     in-out property <int> update-state: 0;
@@ -671,177 +756,40 @@ export component AppWindow inherits Window {
     private property <color> status-color: root.status-kind == 2 ? HfxTheme.success : root.status-kind == 3 ? HfxTheme.warning : HfxTheme.text-3;
     private property <string> status-text: root.status-kind == 2 ? "已连接" : root.status-kind == 3 ? "重试中" : root.status-kind == 1 ? "等待中" : "未启动";
 
-    ScrollView {
+    // ======================================================================
+    // 主窗口布局：标签栏 + 页体 + 常驻底栏
+    //
+    // 用户 2026-11-29 的反馈：「电脑端 GUI 有点冗杂，加标签页区分功能，简洁化」。
+    // 原来是一根 461 高的竖列（状态卡 + 11 件事挤在一张设置卡里 + 按钮行），
+    // 最常用的「开始接收」被顶在最底下。现在按「每次都看」/「装一次就不再碰」切成三页：
+    //
+    //   接收页（默认）：状态卡一行 + 接收文件夹
+    //   设备页        ：设备列表独占一页（原来是状态卡里点「展开」才露出来）
+    //   设置页        ：外观 / 限速 / 关窗行为 /「更多设置」折叠（端口、连接方式、启动项）
+    //
+    // 三条硬规矩：
+    //  1. 底栏（配对手机… / 停止接收 / 开始接收）在 ScrollView **外面**，结构上不可能被裁。
+    //     老注释里「设置卡每多一行，主按钮就被顶到可视区外」的问题到此为止。
+    //  2. 三页的页体高度都等于 page-h，**切标签页窗口高度不变**（不会跳）。
+    //     只有内容真的变多（设备增加、折叠展开、有新版、有提示）才长高，
+    //     长高量的算式在 src/bin/gui_slint.rs 的 TAB_BASE_H 那一块，两边必须同步。
+    //  3. 页体用 if 切，不用 visible：visible:false 的元素照样在布局里占位，
+    //     用它切页会把另外两页的高度白留出来（端口 / IP 那一行踩过这个坑）。
+    // ======================================================================
     VerticalLayout {
-        padding: 12px;
-        spacing: 9px;
+        padding: 0px;
+        spacing: 0px;
 
-        // ---------------- 状态（点击展开设备） ----------------
-        Card {
-            vertical-stretch: 0;
+        // ---------------- 选设备横幅（跨页） ----------------
+        // 多设备时手机推文件但没指定目标：这是「现在就得回答」的打断式询问，
+        // 不该被标签页藏起来，所以放在标签栏之上，三页都看得见。
+        if (root.ask-target) : Rectangle {
+            height: 60px;
+            background: HfxTheme.surface;
+
             VerticalLayout {
-            HorizontalLayout {
                 padding-left: 14px;
                 padding-right: 14px;
-                padding-top: 12px;
-                padding-bottom: 12px;
-                spacing: 12px;
-
-                Rectangle {
-                    width: 40px;
-                    height: 40px;
-                    border-radius: 20px;
-                    background: HfxTheme.sunken-3;
-
-                    // 已连接用对勾（与手机端一致），其它状态用手机图标
-                    Image {
-                        visible: root.status-kind == 2;
-                        source: @image-url("status-check.png");
-                        colorize: root.status-color;
-                        width: 22px;
-                        height: 22px;
-                        x: 9px;
-                        y: 9px;
-                    }
-                    Image {
-                        visible: root.status-kind != 2;
-                        source: @image-url("status-phone.png");
-                        colorize: root.status-color;
-                        width: 22px;
-                        height: 22px;
-                        x: 9px;
-                        y: 9px;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    Text { text: root.status-title; font-size: 17px; font-weight: 600; color: HfxTheme.text-dim; }
-                    Text {
-                        text: root.devices-expanded ? root.status-sub-full : root.status-sub;
-                        font-size: 11px;
-                        color: HfxTheme.text-2;
-                        // 收起时单行省略；展开后换行显示完整通道列表
-                        wrap: root.devices-expanded ? word-wrap : no-wrap;
-                        overflow: root.devices-expanded ? clip : elide;
-                    }
-                }
-
-                Rectangle { horizontal-stretch: 1; }
-
-                Text {
-                    text: root.status-text;
-                    font-size: 12px;
-                    font-weight: 400;
-                    color: root.status-color;
-                    vertical-alignment: center;
-                }
-
-                if root.has-devices : Text {
-                    text: root.devices-expanded ? "收起" : "展开";
-                    font-size: 11px;
-                    color: HfxTheme.text-3;
-                    vertical-alignment: center;
-                }
-            }
-
-            // 取消接收之后的一句结果提示（保留进度 / 已删除未完成文件），
-            // 下一次传输开始、或重新点「开始接收」时自动消失
-            if root.notice-text != "" : VerticalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-bottom: 10px;
-                Text {
-                    text: root.notice-text;
-                    font-size: 12px;
-                    color: HfxTheme.success;
-                    wrap: word-wrap;
-                }
-            }
-
-            // 展开后的设备：一行两个小卡片（和手机端首页的卡片风格一致）
-            if (root.devices-expanded) : VerticalLayout {
-                spacing: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-bottom: 10px;
-                for p in root.device-rows : HorizontalLayout {
-                    spacing: 6px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 46px;
-                                border-radius: 10px;
-                                background: HfxTheme.page-2;
-                                VerticalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 2px;
-                                    alignment: center;
-                                    Text {
-                                        text: p.left.name;
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        color: HfxTheme.text-dim;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: p.left.state + "  ·  " + p.left.rate;
-                                        font-size: 11px;
-                                        color: HfxTheme.text-2;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                    if (p.has-right) : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 46px;
-                        border-radius: 10px;
-                        background: HfxTheme.page-2;
-                        VerticalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 2px;
-                            alignment: center;
-                            Text {
-                                text: p.right.name;
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: HfxTheme.text-dim;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: p.right.state + "  ·  " + p.right.rate;
-                                font-size: 11px;
-                                color: HfxTheme.text-2;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                    if (!p.has-right) : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 46px;
-                        background: transparent;
-                    }
-                }
-            }
-            }
-            TouchArea {
-                clicked => {
-                    if (root.has-devices) {
-                        root.devices-expanded = !root.devices-expanded;
-                    }
-                }
-            }
-        }
-
-        // ---------------- 选择接收设备 ----------------
-        if (root.ask-target) : Card {
-            vertical-stretch: 0;
-            VerticalLayout {
-                width: parent.width;
-                padding-left: 12px;
-                padding-right: 12px;
                 padding-top: 8px;
                 padding-bottom: 8px;
                 spacing: 4px;
@@ -867,286 +815,619 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: HfxTheme.divider-soft;
+            }
         }
 
-        // 进度卡已经从主界面删掉（用户：「接收器里的进度条 ui 直接去掉」）。
-        // 传输进度只在独立的 TransferWindow 里看 —— 那里才是主角，主窗口只留设备 / 设置 / 提示。
-        // 下面的 file-text / session-text / xfer-visible 这些属性和回调还留着：
-        // gui_slint.rs 还在往里喂（一张卡换一种画法时不用改协议层），只是没人画了。
+        // ---------------- 标签栏 ----------------
+        // 背景取窗口底色（不是卡片白）：标签是「浮在页面上」的那一排。
+        // 选中态只靠文字颜色 + 下划线（不用色块）—— 色块要额外管「块上的字用黑还是白」，
+        // 下划线不用，浅色 / 深色 / 跟随系统 / 系统强调色 四种组合直接取现成 token。
+        Rectangle {
+            height: 33px;
+            background: HfxTheme.sunken-3;
 
-        // ---------------- 设置 ----------------
-        Card {
-            vertical-stretch: 0;
-            VerticalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-top: 10px;
-                padding-bottom: 10px;
-                spacing: 6px;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 2px;
+                alignment: start;
 
-                // 接收文件夹：标签在上，输入框自适应
-                Text { text: "接收文件夹"; font-size: 11px; color: HfxTheme.text-3; }
-                HorizontalLayout {
-                    height: 30px;
-                    vertical-stretch: 0;
-                    spacing: 6px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> root.dir-text;
-                        placeholder-text: "D:\\接收文件夹";
-                    }
-                    Button { text: "浏览…"; clicked => { root.browse-clicked(); } }
-                    Button { text: "打开"; clicked => { root.open-dir(); } }
+                TabItem {
+                    label: "接收";
+                    active: root.tab == 0;
+                    clicked => { root.tab = 0; }
                 }
+                TabItem {
+                    label: "设备";
+                    active: root.tab == 1;
+                    clicked => { root.tab = 1; }
+                }
+                TabItem {
+                    label: "设置";
+                    active: root.tab == 2;
+                    // 更新提示搬到了设置页：不给个记号，用户永远看不到「有新版本」。
+                    dot: root.update-state == 2;
+                    clicked => { root.tab = 2; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
 
-                Divider { }
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: HfxTheme.border;
+            }
+        }
 
-                // 明暗：跟随系统 / 浅色 / 深色。
-                // 用户要的是 WinUI 3 的浅色/暗色主题，电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
-                // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的底色和描边，
-                // 自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
-                // 明暗和「使用系统强调色」放**同一行**，不是上下两行。
-                // 原因很实际：设置卡每多一行，整窗内容就高一截，主按钮会被顶到可视区外
-                // （就是 THEME_ROW_H 那一串实测要解决的同一件事）。这一行本来就比下拉框矮，
-                // 塞进去不增加行高。
-                HorizontalLayout {
-                    spacing: 12px;
-                    vertical-stretch: 0;
-                    VerticalLayout {
-                        width: 170px;
-                        spacing: 3px;
-                        Text { text: "主题"; font-size: 11px; color: HfxTheme.text-3; }
-                            ComboBox {
-                            model: ["跟随系统", "浅色", "深色"];
-                            // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
-                            // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0 写回全局，
-                            // 把 Rust 刚设好的 2（深色）覆盖掉 —— 表现就是"配置存了深色，界面还是浅色"。
-                            current-index: HfxTheme.mode;
-                            // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
-                            // 对不回的值一律当"跟随系统"，免得以后改文案时出现越界。
-                            selected(text) => {
-                                HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
-                                HfxTheme.appearance-changed(HfxTheme.mode);
+        // ---------------- 页体 ----------------
+        // 页体高度锁成 page-h：三页一样高，切页窗口不跳。
+        // 外面仍然套一层 ScrollView 兜底 —— 正常状态内容 <= 视口，不出滚动条；
+        // 万一将来字号 / DPI 变化让它溢出，这里是滚动，而不是把底栏裁掉。
+        ScrollView {
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 0px;
+
+                Rectangle {
+                    height: root.page-h;
+                    background: transparent;
+
+                    // ============ 第 1 页：接收（默认打开） ============
+                    if (root.tab == 0) : VerticalLayout {
+                        spacing: 9px;
+
+                        // ---- 状态卡：只剩一行 ----
+                        // 设备明细搬到了「设备」页，所以这里不再有「展开 / 收起」：
+                        // 设备已经独占一页，再要一次「展开」就是多一次点击。
+                        // 右侧那颗「未启动 / 等待中 / 已连接」状态字也删了 ——
+                        // 它和左边的主标题是同义重复，颜色意义由图标承担。
+                        Card {
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 12px;
+
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: 20px;
+                                        background: HfxTheme.sunken-3;
+
+                                        // 已连接用对勾（与手机端一致），其它状态用手机图标
+                                        Image {
+                                            visible: root.status-kind == 2;
+                                            source: @image-url("status-check.png");
+                                            colorize: root.status-color;
+                                            width: 22px;
+                                            height: 22px;
+                                            x: 9px;
+                                            y: 9px;
+                                        }
+                                        Image {
+                                            visible: root.status-kind != 2;
+                                            source: @image-url("status-phone.png");
+                                            colorize: root.status-color;
+                                            width: 22px;
+                                            height: 22px;
+                                            x: 9px;
+                                            y: 9px;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: root.status-title; font-size: 17px; font-weight: 600; color: HfxTheme.text-dim; }
+                                        Text {
+                                            text: root.status-sub;
+                                            font-size: 11px;
+                                            color: HfxTheme.text-2;
+                                            wrap: no-wrap;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+
+                                // 点「开始接收」时的校验提示（端口 / 文件夹不对）和取消后的结果提示，
+                                // 都贴在状态卡里：用户刚按下的就是那颗按钮，提示就该出现在它旁边。
+                                if (root.message != "") : VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-bottom: 10px;
+                                    Text {
+                                        text: root.message;
+                                        font-size: 12px;
+                                        color: HfxTheme.warning;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if (root.notice-text != "") : VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-bottom: 10px;
+                                    Text {
+                                        text: root.notice-text;
+                                        font-size: 12px;
+                                        color: HfxTheme.success;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- 接收文件夹 ----
+                        Card {
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                Text { text: "接收文件夹"; font-size: 11px; color: HfxTheme.text-3; }
+                                HorizontalLayout {
+                                    height: 30px;
+                                    vertical-stretch: 0;
+                                    spacing: 6px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.dir-text;
+                                        placeholder-text: "D:\\接收文件夹";
+                                    }
+                                    Button { text: "浏览…"; clicked => { root.browse-clicked(); } }
+                                    Button { text: "打开"; clicked => { root.open-dir(); } }
+                                }
                             }
                         }
                     }
 
-                    // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
-                    //
-                    // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力，能取的就是系统强调色，
-                    // 写成「动态取色」用户会以为界面跟着壁纸变。
-                    // 默认关（配置项 use_system_accent 默认 false）：开着它以后同一台机器上两份 bug
-                    // 截图可能因为强调色不同长得不一样，反而不利于排查。
-                    // checked 用单向绑定 + toggled 回写，理由同上面那个 ComboBox
-                    // （双向绑定会让控件在初始化时把自己的默认值写回全局，覆盖刚读出来的配置）。
-                    use-accent-check := CheckBox {
-                        text: "使用系统强调色";
-                        checked: HfxTheme.use-accent;
-                        toggled => {
-                            HfxTheme.use-accent = use-accent-check.checked;
-                            HfxTheme.use-accent-toggled(use-accent-check.checked);
+                    // ============ 第 2 页：设备 ============
+                    if (root.tab == 1) : VerticalLayout {
+                        spacing: 9px;
+
+                        Card {
+                            // 撑满整页：一台设备都没有时也不留半张空卡
+                            vertical-stretch: 1;
+
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    height: 22px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "已连接的设备";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: HfxTheme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.devices.length == 0 ? "" : "\{root.devices.length} 台";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                Divider { }
+
+                                // 零设备：给一句「怎么才会有」，不留白板
+                                if (root.devices.length == 0) : VerticalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: 4px;
+                                    Rectangle { vertical-stretch: 1; }
+                                    Text {
+                                        text: "还没有设备连接";
+                                        font-size: 12px;
+                                        color: HfxTheme.text-2;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "点「开始接收」后，手机连上来就会出现在这里";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+
+                                // 有设备：一行两个小卡片（和手机端首页的卡片风格一致）
+                                if (root.devices.length > 0) : VerticalLayout {
+                                    spacing: 6px;
+                                    for p in root.device-rows : HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            border-radius: 10px;
+                                            background: HfxTheme.page-2;
+                                            VerticalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                Text {
+                                                    text: p.left.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: HfxTheme.text-dim;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.left.state + "  ·  " + p.left.rate;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-2;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        if (p.has-right) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            border-radius: 10px;
+                                            background: HfxTheme.page-2;
+                                            VerticalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                Text {
+                                                    text: p.right.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: HfxTheme.text-dim;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.right.state + "  ·  " + p.right.rate;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-2;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        if (!p.has-right) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            background: transparent;
+                                        }
+                                    }
+                                    // 通道总览（Rust 一直在喂 status-sub-full，就是「通道：a, b」那串）。
+                                    // 一台设备都没连上时 Rust 给的是光秃秃的「通道：」，那行不画 ——
+                                    // 否则界面上会留一根没有内容的「通道：」。
+                                    if (root.status-sub-full != "通道：" && root.status-sub-full != "") : Text {
+                                        text: root.status-sub-full;
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
                         }
                     }
-                    Text {
-                        text: "Windows 个性化里的颜色";
-                        font-size: 11px;
-                        color: HfxTheme.text-3;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                }
 
-                Divider { }
+                    // ============ 第 3 页：设置 ============
+                    if (root.tab == 2) : VerticalLayout {
+                        spacing: 9px;
 
-                // 端口 / 连接方式
-                HorizontalLayout {
-                    spacing: 14px;
-                    vertical-stretch: 0;
+                        Card {
+                            vertical-stretch: 1;
 
-                    VerticalLayout {
-                        width: 110px;
-                        spacing: 3px;
-                        Text { text: "端口"; font-size: 11px; color: HfxTheme.text-3; }
-                        // fluent 样式的 LineEdit 自带 `min-width: 160px`：放进 110px 宽的栏里
-                        // 它不会缩，而是往右溢出 51px —— 被后面的「连接方式」下拉框压住，
-                        // 看起来就是「端口输入框的底板和连接方式重叠了」。这里显式覆盖掉
-                        // 这个最小宽度（端口号就四位数，110px 足够），底板才不会再外溢。
-                        LineEdit { min-width: 110px; text <=> root.port-text; }
-                    }
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
 
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 3px;
-                        Text { text: "连接方式"; font-size: 11px; color: HfxTheme.text-3; }
-                        ComboBox {
-                            model: ["自动发现（USB / 局域网）", "指定 IP"];
-                            current-index <=> root.mode-index;
+                                // ---- 外观 ----
+                                // 明暗：跟随系统 / 浅色 / 深色。用户要的是 WinUI 3 的浅色/暗色主题，
+                                // 电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
+                                // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的
+                                // 底色和描边，自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 10px;
+                                    vertical-stretch: 0;
+
+                                    Text {
+                                        text: "主题";
+                                        font-size: 12px;
+                                        color: HfxTheme.text-2b;
+                                        vertical-alignment: center;
+                                    }
+                                    ComboBox {
+                                        width: 150px;
+                                        model: ["跟随系统", "浅色", "深色"];
+                                        // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
+                                        // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0
+                                        // 写回全局，把 Rust 刚设好的 2（深色）覆盖掉。
+                                        current-index: HfxTheme.mode;
+                                        // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
+                                        selected(text) => {
+                                            HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
+                                            HfxTheme.appearance-changed(HfxTheme.mode);
+                                        }
+                                    }
+
+                                    // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
+                                    // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力。
+                                    // checked 用单向绑定 + toggled 回写（双向绑定会让控件在初始化时
+                                    // 把自己的默认值写回全局，覆盖刚读出来的配置）。
+                                    use-accent-check := CheckBox {
+                                        text: "使用系统强调色";
+                                        checked: HfxTheme.use-accent;
+                                        toggled => {
+                                            HfxTheme.use-accent = use-accent-check.checked;
+                                            HfxTheme.use-accent-toggled(use-accent-check.checked);
+                                        }
+                                    }
+
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+
+                                // ---- 限速 ----
+                                // 和手机端的同一个设置互相协商，取非零里较小的一个。
+                                // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
+                                // 这是本协议里唯一一个「0 有特殊含义」的字段。
+                                HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 10px;
+                                    vertical-stretch: 0;
+                                    Text {
+                                        text: "限速";
+                                        font-size: 12px;
+                                        color: HfxTheme.text-2b;
+                                        vertical-alignment: center;
+                                    }
+                                    // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
+                                    // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次，
+                                    // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：
+                                    // 配置被写两次、界面上的值在打字途中来回跳。
+                                    limit-edit := LineEdit {
+                                        width: 64px;
+                                        text <=> root.speed-limit-text;
+                                        placeholder-text: "0";
+                                        // 焦点变化写回根属性：失焦提交靠上面那段 changed limit-focus。
+                                        changed has-focus => { root.limit-focus = self.has-focus; }
+                                        // edited 只在用户敲键时发（程序里改 text 不会触发），
+                                        // 正好用来记「用户现在手里有没提交的输入」。
+                                        edited => { root.limit-typed = true; }
+                                        accepted => {
+                                            root.limit-typed = false;
+                                            root.speed-limit-changed(root.speed-limit-text);
+                                            // 回车 = 提交**并结束编辑**：焦点得撤走，
+                                            // 否则框里那条蓝色下划线一直亮着，像还在编辑。
+                                            limit-edit.clear-focus();
+                                        }
+                                    }
+                                    Text {
+                                        text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+
+                                // ---- 关窗行为（常驻，不进折叠）----
+                                // 这是唯一一个会改变用户对「我点了 ✕ 之后程序还在吗」预期的开关，
+                                // 藏进折叠里会变成投诉。
+                                CheckBox {
+                                    text: "关闭窗口后最小化到托盘（后台继续等待连接）";
+                                    checked <=> root.tray;
+                                    toggled => { root.tray-toggled(root.tray); }
+                                }
+
+                                // ---- 更多设置（折叠，默认收起）----
+                                // 端口 / 连接方式 / 启动项是「装完就不碰」的那一类，
+                                // 常驻只是白占三行高度，收进这里。
+                                Rectangle {
+                                    height: 24px;
+                                    border-radius: 4px;
+                                    background: more-row.has-hover ? HfxTheme.hover-surface : transparent;
+
+                                    HorizontalLayout {
+                                        padding-left: 2px;
+                                        padding-right: 4px;
+                                        spacing: 8px;
+                                        Text {
+                                            text: root.more-open ? "收起更多设置" : "更多设置（端口、连接方式、开机启动）";
+                                            font-size: 12px;
+                                            color: HfxTheme.accent;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                        // 箭头用 Path 画：字体里没有 ▾ / ▴（Segoe UI + 微软雅黑都没有），
+                                        // 直接写字符会画成一个空心小方块，和本仓库「勾选框用 Path 不用 ✓」是同一条理由。
+                                        if (!root.more-open) : Path {
+                                            width: 10px;
+                                            height: 6px;
+                                            commands: "M 0 0 L 10 0 L 5 6 Z";
+                                            fill: HfxTheme.text-3;
+                                        }
+                                        if (root.more-open) : Path {
+                                            width: 10px;
+                                            height: 6px;
+                                            commands: "M 0 6 L 10 6 L 5 0 Z";
+                                            fill: HfxTheme.text-3;
+                                        }
+                                    }
+
+                                    more-row := TouchArea {
+                                        clicked => { root.more-open = !root.more-open; }
+                                    }
+                                }
+
+                                if (root.more-open) : VerticalLayout {
+                                    spacing: 6px;
+
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "端口";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        // fluent 样式的 LineEdit 自带 min-width: 160px，
+                                        // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
+                                        // 端口号就四位数，110px 足够，底板才不会外溢。
+                                        LineEdit {
+                                            min-width: 110px;
+                                            max-width: 110px;
+                                            text <=> root.port-text;
+                                        }
+                                        Text {
+                                            text: "连接方式";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 200px;
+                                            model: ["自动发现（USB / 局域网）", "指定 IP"];
+                                            current-index <=> root.mode-index;
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    // 指定 IP（仅在指定 IP 模式显示）。
+                                    // 用 if 而不是 visible：visible:false 的元素照样占位。
+                                    if (root.mode-index == 1) : HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "IP 地址";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.ip-text;
+                                            placeholder-text: "192.168.1.5";
+                                        }
+                                    }
+
+                                    CheckBox {
+                                        text: "开机自动启动（登录后最小化运行）";
+                                        checked <=> root.autostart;
+                                        toggled => { root.autostart-toggled(root.autostart); }
+                                    }
+
+                                    CheckBox {
+                                        text: "在右键「发送到」菜单里显示「发送到手机」";
+                                        checked <=> root.sendto;
+                                        toggled => { root.sendto-toggled(root.sendto); }
+                                    }
+                                }
+
+                                // ---- 更新提示（有才出现）----
+                                if (root.update-state == 2) : HorizontalLayout {
+                                    height: 30px;
+                                    vertical-stretch: 0;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: HfxTheme.accent;
+                                    }
+                                    Text {
+                                        text: root.update-text;
+                                        font-size: 12px;
+                                        color: HfxTheme.accent;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        text: "去下载";
+                                        clicked => { root.update-clicked(); }
+                                    }
+                                }
+
+                                if (root.update-state == 3) : Text {
+                                    text: root.update-text;
+                                    font-size: 12px;
+                                    color: HfxTheme.accent;
+                                }
+
+                                if (root.update-state == 4) : Text {
+                                    text: root.update-text;
+                                    font-size: 11px;
+                                    color: HfxTheme.warning;
+                                }
+
+                                if (root.update-state == 5) : Text {
+                                    text: root.update-text;
+                                    font-size: 11px;
+                                    color: HfxTheme.success;
+                                    overflow: elide;
+                                }
+
+                                // 内容不满时把东西顶到上面，别让它们浮在卡片中央
+                                Rectangle { vertical-stretch: 1; }
+                            }
                         }
-                    }
-                }
-
-                // 指定 IP（仅在指定 IP 模式显示）。
-                // 用 if 而不是 visible：Slint 里 visible:false 的元素**照样在布局里占位**，
-                // 用它隐藏这个输入框会白留 32px 空档（窗口因此被撑高，中间一大片空白）。
-                if root.mode-index == 1 : LineEdit {
-                    text <=> root.ip-text;
-                    placeholder-text: "192.168.1.5";
-                }
-
-                Rectangle { height: 2px; }
-
-                Rectangle { height: 2px; }
-                CheckBox {
-                    text: "开机自动启动（登录后最小化运行）";
-                    checked <=> root.autostart;
-                    toggled => { root.autostart-toggled(root.autostart); }
-                }
-
-                CheckBox {
-                    text: "关闭窗口后最小化到托盘（后台继续等待连接）";
-                    checked <=> root.tray;
-                    toggled => { root.tray-toggled(root.tray); }
-                }
-
-                CheckBox {
-                    text: "在右键「发送到」菜单里显示「发送到手机」";
-                    checked <=> root.sendto;
-                    toggled => { root.sendto-toggled(root.sendto); }
-                }
-
-                // 限速：和手机端的同一个设置互相协商，取非零里较小的一个。
-                // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
-                // 这是本协议里唯一一个「0 有特殊含义」的字段，不写清楚会被理解反。
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "限速";
-                        font-size: 12px;
-                        color: HfxTheme.text-2b;
-                        vertical-alignment: center;
-                    }
-                    // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
-                    //
-                    // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次
-                    // （i-slint-core/items/text.rs 里每次文本改动都 TriggerCallbacks），
-                    // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：配置被写两次、
-                    // 界面上的值在打字途中来回跳，而且中途那个「2」如果正好赶上一轮握手，
-                    // 就会用 2 MB/s 去跟手机协商。
-                    //
-                    // accepted 对应回车（Enter），limit-focus 由真变假对应「点了别处」，
-                    // 两者各存一次，语义和原生 Windows 的输入框一致。
-                    limit-edit := LineEdit {
-                        width: 64px;
-                        text <=> root.speed-limit-text;
-                        placeholder-text: "0";
-                        // edited 只在用户敲键时发（程序里改 text 不会触发），
-                        // 正好用来记「用户现在手里有没提交的输入」。
-                        edited => { root.limit-typed = true; }
-                        accepted => {
-                            root.limit-typed = false;
-                            root.speed-limit-changed(root.speed-limit-text);
-                            // 回车 = 提交**并结束编辑**：焦点得撤走。
-                            //
-                            // 以前只提交不撤焦点，框里那条蓝色下划线一直亮着
-                            // （用户原话「输入完按回车不能退出输入框焦点」），
-                            // 看起来像还在编辑、光标停在那儿，再点别处还得再来一次。
-                            // 撤焦点会让 has-focus 变假、触发下面那段 changed ——
-                            // 那时 limit-typed 已经置 false，不会再提交一遍。
-                            limit-edit.clear-focus();
-                        }
-                    }
-                    Text {
-                        text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
-                        font-size: 11px;
-                        color: HfxTheme.text-3;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                }
-
-                // 同上：用 if 而不是 visible，否则没消息时也占着一行字的高度。
-                if root.message != "" : Text {
-                    text: root.message;
-                    font-size: 11px;
-                    color: HfxTheme.warning;
-                }
-
-                // 有新版才出现的一行
-                if root.update-state == 2 : HorizontalLayout {
-                    height: 30px;
-                    vertical-stretch: 0;
-                    spacing: 8px;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: HfxTheme.accent;
-                    }
-                    Text {
-                        text: root.update-text;
-                        font-size: 12px;
-                        color: HfxTheme.accent;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "去下载";
-                        clicked => { root.update-clicked(); }
-                    }
-                }
-
-                if root.update-state == 3 : Text {
-                    text: root.update-text;
-                    font-size: 12px;
-                    color: HfxTheme.accent;
-                }
-
-                if root.update-state == 4 : Text {
-                    text: root.update-text;
-                    font-size: 11px;
-                    color: HfxTheme.warning;
-                }
-
-                if root.update-state == 5 : Text {
-                    text: root.update-text;
-                    font-size: 11px;
-                    color: HfxTheme.success;
-                    overflow: elide;
-                }
-
-                Divider { }
-
-                HorizontalLayout {
-                    height: 32px;
-                    vertical-stretch: 0;
-                    spacing: 8px;
-                    // 「配对手机…」放在这一行最左边：这一行本来就是「左边留白 + 右边两颗按钮」，
-                    // 塞进留白里**不增加任何高度**（用户明确要求界面不加行）。
-                    SecondaryButton {
-                        label: "配对手机…";
-                        clicked => { root.pair-clicked(); }
-                    }
-                    Rectangle { horizontal-stretch: 1; }
-                    // 用 if 而不是 visible：不接收时这颗按钮不该占位（占位会把
-                    // 「开始接收」往左挤，右边留一道和按钮等宽的空白）。
-                    if root.running : SecondaryButton {
-                        label: "停止接收";
-                        clicked => { root.stop-clicked(); }
-                    }
-                    PrimaryButton {
-                        label: "开始接收";
-                        enabled: !root.running;
-                        clicked => { root.start-clicked(); }
                     }
                 }
             }
         }
 
-        // 这里原来有一个 vertical-stretch:1 的占位矩形，用来把内容顶到窗口顶部。
-        // 去掉它：它在 ScrollView 里会把「滚动内容高度」撑成视口高度，于是内容明明
-        // 放得下、ScrollView 还是判定要滚，右侧就一直挂一条滚动条（373 行那次老
-        // 截图里的那条）。没有它，内容按自然高度排，视口够大就不滚。
-    }
+        // ---------------- 常驻底栏 ----------------
+        // 在 ScrollView 外面：任何一页、任何内容高度下，这三颗按钮都在原地。
+        // 「配对手机…」放最左边，占的是这一行本来就有的留白，不增加任何高度。
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            SecondaryButton {
+                label: "配对手机…";
+                clicked => { root.pair-clicked(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            // 用 if 而不是 visible：不接收时这颗按钮不该占位（占位会把「开始接收」往左挤）。
+            if root.running : SecondaryButton {
+                label: "停止接收";
+                clicked => { root.stop-clicked(); }
+            }
+            PrimaryButton {
+                label: "开始接收";
+                enabled: !root.running;
+                clicked => { root.start-clicked(); }
+            }
+        }
     }
 
     // 取消接收的确认框不在这儿画了：它是独立窗口 CancelAskWindow（见文件开头），
