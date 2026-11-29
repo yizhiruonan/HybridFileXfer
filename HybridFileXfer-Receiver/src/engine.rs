@@ -82,8 +82,14 @@ pub type MultiStateSink = Arc<dyn Fn(&str, EngineState) + Send + Sync>;
 /// 用户看着是"点了取消，电脑还在敲门"。
 ///
 /// 解开只有一个入口：用户主动发起配对（`pairing::wire::pairing_epoch()` 变了）。
-/// 与 wire 里那张叫停表是同一条纪律 —— 不许按次数/时间自动解除；区别只是这里按
-/// **设备串号**记（引擎知道串号），而 wire 那边还没握手、只有对端地址。
+/// 与 wire 里那张叫停表是同一条纪律 —— 不许按次数/时间自动解除。
+///
+/// # 为什么这里按串号，而 wire 那边按对端地址（两个 key 不许硬统一）
+///
+/// 这张表跑在 `adb.forward` 之前，那时 adb 已经报出了串号 —— **按串号比按地址稳**：
+/// 同一台手机换 IP、换转发端口仍然算同一台，闩不会掉。wire 那张表跑在握手之前，
+/// 手里只有 socket 对端地址（见 `pairing::wire::preflight` 的文档），按地址是唯一选择。
+/// 两处能拿到的信息量本来就不同，合并必然有一边要编一个假 key（比如握手前拿地址冒充串号）。
 #[derive(Debug, Default)]
 struct BlockedDevices {
     /// 串号 → 停手时的"用户发起配对次数"

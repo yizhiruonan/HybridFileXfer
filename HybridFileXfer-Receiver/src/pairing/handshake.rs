@@ -925,10 +925,9 @@ mod tests {
 
     /// 默认值固定在这里（生产值不许在别处再写一遍）。
     ///
-    /// 与文档的关系要如实说：§5.14.3（`PAIRING-PLAN.md` 第 21 行）写的还是 **180s**，
-    /// 而 `PAIRING-PLAN.md` 第 189 行本来就留着一条「按真机数据复查 `pair_pending` 180s
-    /// 是否可降到 60s」—— 这轮就是兑现那条：手机侧实测 60.0 秒，电脑改成 65s（+5s 收尸）。
-    /// 文档本轮不动，下一轮同步（改文档需要和 Android 侧一起核对口径）。
+    /// 与文档一致：`PAIRING-PLAN.md` 第 21 行已按真机数据把「等用户确认」写成 65s（手机 60s + 5s
+    /// 宽限），第 189 行那条「复查 `pair_pending` 180s 是否可降到 60s」也已标记完成 ——
+    /// 依据是真机 60.0 秒整的 `UserDeclined（PE 2）`。改这两处要两边一起改，别再各写一个数。
     #[test]
     fn default_timeouts_match_doc() {
         let t = Timeouts::default();
