@@ -69,6 +69,12 @@ HybridFileXfer-Receiver-cli.exe --ip 192.168.3.117 --pair --verbose
 即：电脑在 `mode=ConnectOnly` 下发出的**普通控制帧**，被手机当成配对消息解析（`tag=0` 不识别）
 → 手机判定握手失败 → 关连接。两端各自都「按自己的规则做对了」。
 
+> **日志在哪（2026-11-28 补，别再按「logcat 没东西」下结论）**：`HFXLog.pair()` 走两条路 ——
+> `Log.i("HFXPAIR", …)` **无条件**打（release 也有），写 `/sdcard/Download/hfx_core.log` 那条被
+> `BuildConfig.DEBUG` 挡着（**只有 debug 包写文件**）。实测：release 包在平板上 `adb logcat -d -s HFXPAIR`
+> 有 **32 521 行**，而文件日志是空的；手机上同一个命令可能取不到行（HyperOS 侧限制），
+> 所以**手机优先看文件日志（debug 包），平板优先看 logcat（release 也可用）**。
+
 - 复现步骤：手机上打开「配对与加密（实验）」→ 电脑端 GUI 不启用配对（默认就是关的）→ 点「开始接收」。**100% 必现**。
 - 规避：先在手机上关闭「配对与加密（实验）」，或改用命令行 `--pair`。
 - 正确做法（3.8.x）：GUI 一旦发现对端要求配对，**立刻给出明确提示**
