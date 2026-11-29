@@ -3,16 +3,17 @@
 //! ## 为什么两台设备的形状不一样（这点必须写清，否则实现会互相抄错）
 //!
 //! 手机侧受"accept 只有一根线程"限制，配对时**必须**把 socket 交给 PendingPairing
-//! 立刻回 accept 循环，否则一台电脑来配对，全世界的电脑都进不来 180 秒。
+//! 立刻回 accept 循环，否则一台电脑来配对，全世界的电脑都进不来 65 秒。
 //! 电脑侧没有这个约束：引擎线程本来就是每台设备一条（engine.rs），没有 accept
-//! 循环要守。所以**电脑侧不需要 PairWorker** —— 就在引擎线程里阻塞等待，最多 180s，
+//! 循环要守。所以**电脑侧不需要 PairWorker** —— 就在引擎线程里阻塞等待，最多 65s，
 //! 界面上的"等待手机确认"由既有状态机推给 UI 即可。
 //!
 //! ## 两条时序的差别只有"预算"与"门禁"
 //!
 //! - **认证**（已配对重连）：HELLO -> REPLY -> CONFIRM <-> CONFIRM，全程 2s 级，0 次人工交互；
 //! - **配对**（首次）：前面完全一样，只是 CONFIRM 那一步要等用户在两块屏幕上比对 6 位数，
-//!   预算换成 180s（§5.14.3），并且只有用户显式发起（Mode::RequestPairing）才会走到
+//!   预算换成 65s（§5.14.3；= 手机侧 60s 倒计时 + 5s 宽限，见 Timeouts::pair_pending），
+//!   并且只有用户显式发起（Mode::RequestPairing）才会走到
 //!   这里 —— 自动/无线路径拿到的未配对设备一律 PE_UNKNOWN_DEVICE 拒绝。
 //!
 //! ## 两个不显眼但致命的细节
@@ -39,7 +40,7 @@ use super::{PairError, PairResult};
 
 /// §5.14.3 的五种超时，**全部做成数据**，而不是散落在代码里的常量。
 ///
-/// 为什么参数化：180s 的配对待确认在单元测试里不可能真等，而"代码看起来对"正是这类
+/// 为什么参数化：65s 的配对待确认在单元测试里不可能真等，而"代码看起来对"正是这类
 /// 状态机最容易骗过评审的地方。做成结构体之后，测试传几十毫秒就能真跑一遍超时路径，
 /// 生产值由 Default 给出，两者不会漂移。
 ///
@@ -50,17 +51,25 @@ use super::{PairError, PairResult};
 /// | version | 版本交换 | 15s | 本层不发版本帧，给调用方用；放在同一个结构体里，避免两处各写一个 15 |
 /// | auth_reply | A1（HELLO -> REPLY） | 2s | 局域网实测 <10ms，留 200 倍余量 |
 /// | auth_confirm | A2（验签 + CONFIRM） | 2s | 单独一项才能区分"对端不答 HELLO"和"对端不确认" |
-/// | pair_pending | P1~P2 配对待确认 | 180s | 用户要从手机走到电脑前、读 6 个数、两边各点一次 |
+/// | pair_pending | P1~P2 配对待确认 | 65s | 手机侧倒计时 60s 是唯一权威；PC 只多给 5s 宽限 |
 /// | abort_drain | （无） | 500ms | 放弃时尽力把 ABORT 送出去；不许为"通知对方"再等下去 |
 #[derive(Clone, Copy, Debug)]
 pub struct Timeouts {
     pub version: Duration,
     pub auth_reply: Duration,
     pub auth_confirm: Duration,
-    /// **对端（手机）自己的配对等待必须 ≥ 这个值。** 两侧预算不对齐时，先到点的
-    /// 那一方直接关连接，用户看到的是「电脑还在等、手机已经放弃」——真机上就是
-    /// `配对失败：Io` 卡在整 20.0 秒（平板那侧一个 20s 的等待），而这边预算写着 180s。
-    /// PC 这边没有更小的值可以退让：用户要盯着两组 6 位数比对、再点确认。
+    /// **手机侧的倒计时是唯一权威，电脑只比它多 5 秒。**
+    ///
+    /// 这一条是两台真机把「不一致」的代价摊开之后才定下来的：
+    ///   * 2026-11-29 平板那侧是 20s 的等待，本端写 180s → `配对失败：Io` 卡在整 20.0 秒，
+    ///     用户看到的是「电脑还在转、手机已经关了」；
+    ///   * 2026-11-29 手机那侧是 60s 的框，本端仍写 180s → 实测码出来 60.0 秒整就收到
+    ///     对端的 `UserDeclined（PE 2）`，本端还要白等 120 秒。
+    ///
+    /// 两次都是同一个病：**两端对"这次配对有多久"没有共识**，谁先到点谁关连接。
+    /// 所以这里不再自己定一个更大的数，改成跟着手机的 60s 走、多留 5s 让对端的
+    /// ABORT/关闭先到（那 5s 用来收尸，不是用来等用户）。协议里没有"报预算"的字段，
+    /// 也**不为这个改协议**：真要改可配，得两端同时上线，那是另一张单子。
     pub pair_pending: Duration,
     pub abort_drain: Duration,
 }
@@ -71,7 +80,7 @@ impl Default for Timeouts {
             version: Duration::from_secs(15),
             auth_reply: Duration::from_secs(2),
             auth_confirm: Duration::from_secs(2),
-            pair_pending: Duration::from_secs(180),
+            pair_pending: Duration::from_secs(65),
             abort_drain: Duration::from_millis(500),
         }
     }
@@ -83,7 +92,7 @@ pub enum Mode {
     /// 只接受已配对设备：对端指纹不在信任表里就直接 PE_UNKNOWN_DEVICE，**不弹窗**。
     /// 自动重试、无线回退、发现流程都走这个（§5.18.2 门禁）。
     ConnectOnly,
-    /// 用户显式发起（界面「配对手机」/ CLI --pair）：允许 180s 的人工确认。
+    /// 用户显式发起（界面「配对手机」/ CLI --pair）：允许 65s 的人工确认（手机侧 60s + 5s 宽限）。
     RequestPairing,
 }
 
@@ -154,7 +163,7 @@ impl std::fmt::Debug for Established {
 /// 握手需要的 socket 能力：既读又写，还要能在中途改超时。
 ///
 /// 单独抽一个 trait 而不是直接写 TcpStream：配对那一步要把读超时从 2s 临时放宽到
-/// 180s（§5.14.2 末条），所以状态机必须能在流程中间改超时；测试也要能塞一个假的。
+/// 65s（§5.14.2 末条），所以状态机必须能在流程中间改超时；测试也要能塞一个假的。
 pub trait Handshaker: Read + Write {
     /// 同时设置读/写超时。
     ///
@@ -174,8 +183,8 @@ pub trait Handshaker: Read + Write {
 
     /// 不消费字节地看一眼「对端有没有消息在队里」。
     ///
-    /// 只为一件事存在：首次配对要等手机那边 180 秒的人工确认，而界面上的「取消」必须
-    /// 能在这 180 秒里**立刻**生效。做法是拿一个很短的超时反复 peek：队里没有整条消息
+    /// 只为一件事存在：首次配对要等手机那边 60 秒的人工确认，而界面上的「取消」必须
+    /// 能在这一整段（65 秒）里**立刻**生效。做法是拿一个很短的超时反复 peek：队里没有整条消息
     /// 就继续等，队里有了才用剩下的预算去正式读 —— 这样既不会把一条读到一半的消息丢掉
     /// （peek 不消费），也不用把「取消」做成协议里的新帧。
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize>;
@@ -213,14 +222,14 @@ impl Handshaker for TcpStream {
 /// 首次配对时把 6 位配对码交给调用方（电脑侧必须让用户看见）。
 ///
 /// 为什么必须在**握手内部**回调，而不是等 `Established` 返回之后再取：
-/// 配对码唯一有用的时间窗是「用户比对的那 180 秒」，而那 180 秒发生在握手**进行中**
+/// 配对码唯一有用的时间窗是「用户比对的那 65 秒」，而那 65 秒发生在握手**进行中**
 /// （等手机回 CONFIRM）。等握手返回时窗口已经关了 —— 那时用户早就确认过了。
 ///
 /// 只在首次配对（对端原本不在信任表里）时回调：已配对的重连没有可比对的东西。
 pub type SasObserver<'a> = Option<&'a dyn Fn(&str)>;
 
 /// 等对端 CONFIRM 时的轮询粒度。只决定「用户点了取消之后最多多久生效」，
-/// 不影响协议里的任何预算（180 秒还是 180 秒）。
+/// 不影响协议里的任何预算（65 秒还是 65 秒）。
 const CONFIRM_POLL: Duration = Duration::from_millis(200);
 
 /// 是不是"没数据"这一类超时（peek 的短超时就属于这种，不是故障）。
@@ -324,7 +333,7 @@ fn run<H: Handshaker>(
         return Err(PairError::UnknownDevice);
     }
 
-    // ---- 首次配对：现在就把 6 位配对码交给用户，抢在那 180 秒之前 ----
+    // ---- 首次配对：现在就把 6 位配对码交给用户，抢在那 65 秒之前 ----
     //
     // 电脑侧以前只打「已配对（指纹 …）」，而那行是**握手成功之后**才打的 —— 也就是说
     // 用户从头到尾没在电脑上看见过那 6 个数字。手机上显示了、电脑上什么都没有，
@@ -374,7 +383,7 @@ fn run<H: Handshaker>(
         wait
     ));
 
-    // 等对端的 CONFIRM：**首次配对时这一步最长 180 秒**，界面上的「取消」必须能在这段
+    // 等对端的 CONFIRM：**首次配对时这一步最长 65 秒**，界面上的「取消」必须能在这段
     // 时间里立刻生效（GUI 调 wire::request_abort() 置位），否则用户点了取消、手机还停在
     // "等待确认"，两边都以为自己没错。
     //
@@ -487,7 +496,7 @@ mod tests {
     ///
     /// 为什么：全局的「取消」请求是进程级的，而 `cargo test` 并行 —— 一条用例点了「取消」
     /// 就会打断另一条用例正在等的 CONFIRM；反过来的现象更难查：`run()` 开头的
-    /// `clear_abort_request()` 会把这条用例刚点下的「取消」擦掉，于是它等满 180 秒
+    /// `clear_abort_request()` 会把这条用例刚点下的「取消」擦掉，于是它等满 pair_pending
     /// （整轮测试卡死，真发生过）。
     ///
     /// 锁必须在 `Instant::now()` **之前**拿：拿在计时里面的话，等锁的时间会被算进
@@ -829,7 +838,7 @@ mod tests {
         let _ = handle.join();
     }
 
-    /// 超时 3：配对时用户一直不点「一致」 → 走的是 pair_pending（180s）那个预算，
+    /// 超时 3：配对时用户一直不点「一致」 → 走的是 pair_pending（65s）那个预算，
     /// 而不是认证的 2s。这条用"耗时明显超过 auth_confirm"来证明 —— 两个预算写反了
     /// 这条才会红。
     #[test]
@@ -850,7 +859,7 @@ mod tests {
         assert_eq!(err, PairError::Timeout);
         assert!(
             elapsed >= Duration::from_millis(300),
-            "配对用的是认证预算（{:?}），§5.14.3 的 180s 没生效",
+            "配对用的是认证预算（{:?}），§5.14.3 的配对预算没生效",
             elapsed
         );
         let _ = handle.join();
@@ -909,20 +918,49 @@ mod tests {
         assert_eq!(
             err,
             PairError::Timeout,
-            "自动重连（两边都没要求配对）必须还是 2 秒级，不许把 180 秒带进去"
+            "自动重连（两边都没要求配对）必须还是 2 秒级，不许把配对预算带进去"
         );
         let _ = handle.join();
     }
 
-    /// 默认值与文档 §5.14.3 一致（生产值不许在别处再写一遍）。
+    /// 默认值固定在这里（生产值不许在别处再写一遍）。
+    ///
+    /// 与文档的关系要如实说：§5.14.3（`PAIRING-PLAN.md` 第 21 行）写的还是 **180s**，
+    /// 而 `PAIRING-PLAN.md` 第 189 行本来就留着一条「按真机数据复查 `pair_pending` 180s
+    /// 是否可降到 60s」—— 这轮就是兑现那条：手机侧实测 60.0 秒，电脑改成 65s（+5s 收尸）。
+    /// 文档本轮不动，下一轮同步（改文档需要和 Android 侧一起核对口径）。
     #[test]
     fn default_timeouts_match_doc() {
         let t = Timeouts::default();
         assert_eq!(t.auth_reply, Duration::from_secs(2));
         assert_eq!(t.auth_confirm, Duration::from_secs(2));
-        assert_eq!(t.pair_pending, Duration::from_secs(180));
+        assert_eq!(t.pair_pending, Duration::from_secs(65));
         assert_eq!(t.version, Duration::from_secs(15));
         assert!(t.abort_drain <= Duration::from_secs(1));
+    }
+
+    /// 电脑端的配对预算必须**贴着手机的 60 秒**：不在 60 秒之前判超时（用户还在手机上比对，
+    /// 电脑先撤了就白配），也不拖过 70 秒（手机 60 秒一到就关连接，电脑只是白等）。
+    ///
+    /// 真机依据（2026-11-29）：码 137898 出在 08:58:48.567，本端 08:59:48.591 收到的就是
+    /// 对端的 `UserDeclined（错误码 2）` —— 整 60.0 秒，一秒不差。那说明手机侧就是 60 秒
+    /// 在倒计时，而本端当时写的是 180 秒：**手机先放弃，电脑白等 120 秒**。
+    #[test]
+    fn pair_budget_tracks_the_phone_sixty_seconds_plus_grace() {
+        let t = Timeouts::default();
+        assert!(
+            t.pair_pending >= Duration::from_secs(60),
+            "不许在手机那 60 秒之前判超时（现在 {:?}）",
+            t.pair_pending
+        );
+        assert!(
+            t.pair_pending <= Duration::from_secs(70),
+            "手机 60 秒一到就关连接，电脑再等只是白等（现在 {:?}）",
+            t.pair_pending
+        );
+        // 认证（已配对重连）那条路没有人工环节，不许被一起放大。
+        assert!(t.pair_pending > t.auth_confirm);
+        assert_eq!(t.auth_confirm, Duration::from_secs(2));
     }
 
     /// IS-8：对端签名没覆盖 T 时必须拒（这里让手机签一个改过一字节的 T）。

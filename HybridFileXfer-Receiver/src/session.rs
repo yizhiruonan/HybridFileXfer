@@ -383,6 +383,21 @@ impl Session {
         let writer = control.try_clone()?;
         let mut reader = control;
 
+        // ---- 叫停闸门的最前一道：**写第一个字节之前** ----
+        //
+        // 用户点了「取消配对」（或对端刚明确拒过）之后，这台设备的自动重连必须连一个字节
+        // 都不发。原因是对端每收到一次连接，它那边就要走一遍"来了连接"的流程（手机侧限流
+        // 计数会涨），而 HFXC + 版本这两帧正是在下面这两行写出去的 —— 所以判停要抢在它前面。
+        //
+        // 这里只判「这台设备停没停」：不需要握手信息（对端地址连接一建立就有）。
+        // 「开关开没开、能不能发 PAIR、认证还是配对」仍然由 S1 缝隙里的
+        // wire::intercept_control_handshake 判，那里还留着同一道检查做二道锁。
+        let peer_device = reader
+            .peer_addr()
+            .map(|remote| remote.to_string())
+            .unwrap_or_else(|_| format!("{}:{}", address, control_port));
+        crate::pairing::wire::preflight(&peer_device)?;
+
         let mut w = writer.try_clone()?;
         w.write_all(proto::CLIENT_HEADER)?;
         proto::write_i32(&mut w, proto::VERSION_CODE)?;
@@ -404,7 +419,7 @@ impl Session {
         //
         // 三条纪律都在 pairing::wire 里守着：开关关的时候它一个字节都不写
         // （字节流与同为 319 的对端一致；结构与 3.7.1 相同，只有版本字段 309→319）；
-        // 认证压在 2s 级，只有用户显式发起配对才等 180s；
+        // 认证压在 2s 级，只有用户显式发起配对才等 pair_pending（65s = 手机 60s + 5s 宽限）；
         // 失败时它已经写完 ABORT 并礼让关闭（L21：带着未读数据 close 会发 RST，
         // 把"我拒绝了你"变成"连接被重置"，手机会按断线 3 秒重连）。
         // 成功后它把读/写超时还给 HANDSHAKE_TIMEOUT，下面那几帧仍按老预算跑。
@@ -413,14 +428,10 @@ impl Session {
         // 所以此刻对端版本就是本机版本 —— "能不能发 PAIR"这个能力判定只需要这一个数：
         // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
         let peer_version = proto::VERSION_CODE;
-        // 叫停闸门按**设备**保存（wire::pairing_stopped_message），而"这台停过没有"
-        // 必须在发出第一个字节之前就判掉 —— 那时还没握手、拿不到对端指纹，所以设备标识
-        // 只能用**对端地址**：同一台手机重连时它稳定不变（局域网是 手机IP:5740，
-        // USB 走 adb 转发时是 127.0.0.1 + 各自不同的转发端口，也不会撞）。
-        let peer_device = reader
-            .peer_addr()
-            .map(|remote| remote.to_string())
-            .unwrap_or_else(|_| format!("{}:{}", address, control_port));
+        // 叫停闸门按**设备**保存（wire::pairing_stopped_message）。设备标识只能用
+        // **对端地址**：那时还没握手、拿不到对端指纹；同一台手机重连时它稳定不变
+        // （局域网是 手机IP:5740，USB 走 adb 转发时是 127.0.0.1 + 各自不同的转发端口）。
+        // 它在上面 `preflight` 那里就算好了 —— 那道闸门要在版本帧之前生效（见那段注释）。
         // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
         // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支；明文分支的字节与
         // 同为 319 的对端一致（结构与 3.7.1 相同，只有版本字段 309→319）。
@@ -6219,7 +6230,7 @@ mod secure_session_e2e {
     fn first_pairing_reports_the_six_digit_code_before_confirm() {
         let _serial = rate_serial();
 
-        // 空信任表 = 首次配对（180s 那一档，Mode 必须是 RequestPairing）。
+        // 空信任表 = 首次配对（65s 那一档，Mode 必须是 RequestPairing）。
         let dir = wire::pairing_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let trust_path = dir.join(TRUST_FILE);
@@ -6289,7 +6300,7 @@ mod secure_session_e2e {
             let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
             let keys = kdf::derive(&z, &transcript).unwrap();
 
-            // ★ 这里就是「用户比对」那 180 秒：手机已经显示了码，电脑也必须在同一时刻显示。
+            // ★ 这里就是「用户比对」那 65 秒：手机已经显示了码，电脑也必须在同一时刻显示。
             go_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("电脑没有把配对码交出来（密码只显示在手机上 = SAS 失效）");
@@ -6355,6 +6366,61 @@ mod secure_session_e2e {
                 err
             );
         }
+    }
+
+    /// 叫停的这台设备，**对端一个字节都收不到** —— 连版本帧都不许发。
+    ///
+    /// 为什么要在会话层再考一条（wire 里已经有一条"不再算码"的）：真机 2026-11-29 09:01
+    /// 的原始记录是「取消后 10 秒里 `配对码` 0 条」，但每次重连仍然先把 HFXC + 版本两帧
+    /// 写出去，对端每次都要走一遍"来了连接"的流程（手机侧限流计数在涨）。所以判停必须抢在
+    /// 写第一个字节之前 —— 这条用例的判据就是**手机侧读到了几个字节**：只能是 0。
+    #[test]
+    fn stopped_device_gets_zero_bytes_before_the_version_exchange() {
+        let _serial = rate_serial();
+        let _pairing_on = PairingOn::new();
+
+        // 手机侧先监听并拿到端口：叫停表按**对端地址**记，测试得先知道这个地址。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let device = format!("127.0.0.1:{}", port);
+        let phone = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+            let mut buf = [0u8; 64];
+            sock.read(&mut buf).unwrap_or(0)
+        });
+
+        crate::pairing::wire::note_pairing_stopped_for_test(
+            &device,
+            "已取消配对：这台设备等用户点「配对手机…」",
+        );
+        let home_dir = std::env::temp_dir().join("hfx-stopped-zero-bytes");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        // Session 没有 Debug，不能 unwrap_err()；这里只关心它是不是被拒了。
+        let err = match Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0) {
+            Ok(_) => panic!("这台设备已经被叫停，不该连上"),
+            Err(e) => e,
+        };
+        let received = phone.join().unwrap();
+        crate::pairing::wire::clear_pairing_stopped();
+
+        assert_eq!(
+            received, 0,
+            "叫停之后对端必须一个字节都收不到（版本帧也不行），实际收到 {} 字节",
+            received
+        );
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "叫停要按「不会自动重试」那一类报错：{:?}",
+            err
+        );
+        assert!(
+            err.to_string().contains("已取消配对"),
+            "必须原样返回用户当时看到的那句话：{:?}",
+            err
+        );
     }
 
     /// `--pair` 必须跨「重试」粘住：连续两次连接、两台**都不在信任表里**的手机，

@@ -72,6 +72,44 @@ pub type StateSink = Arc<dyn Fn(EngineState) + Send + Sync>;
 /// 多设备：状态回调带上设备串号
 pub type MultiStateSink = Arc<dyn Fn(&str, EngineState) + Send + Sync>;
 
+/// 「这台设备被对端明确拒过（或被用户叫停过）」的台账：**不再自动重连**。
+///
+/// 为什么必须有它（真机 2026-11-29 09:01，用户点「取消配对」之后的 10 秒）：
+/// `run_multi` 是"谁在 adb 列表里没线程就给谁起一个"的监督者，而 `run_auto` 在
+/// `Attempt::Blocked` 之后只是**退出线程**。于是 800ms 后监督者又看到这台设备，再起一个
+/// 线程、再连一次、再被拒一次 —— 那 10 秒里 `检测到手机` 10 行、建连 74 次。
+/// 代价不只是日志：手机端每收到一次连接都要走一遍配对流程，**它那边的限流计数在涨**，
+/// 用户看着是"点了取消，电脑还在敲门"。
+///
+/// 解开只有一个入口：用户主动发起配对（`pairing::wire::pairing_epoch()` 变了）。
+/// 与 wire 里那张叫停表是同一条纪律 —— 不许按次数/时间自动解除；区别只是这里按
+/// **设备串号**记（引擎知道串号），而 wire 那边还没握手、只有对端地址。
+#[derive(Debug, Default)]
+struct BlockedDevices {
+    /// 串号 → 停手时的"用户发起配对次数"
+    seen: std::collections::HashMap<String, u64>,
+}
+
+impl BlockedDevices {
+    /// 记下"这台在第 `epoch` 次用户发起配对之后被拒了"。
+    fn note(&mut self, serial: &str, epoch: u64) {
+        self.seen.insert(serial.to_string(), epoch);
+    }
+
+    /// 现在能不能给这台起会话线程。用户在此期间又发起过配对（序号变了）→ 解开并放行。
+    fn may_spawn(&mut self, serial: &str, epoch: u64) -> bool {
+        match self.seen.get(serial) {
+            // 叫停之后用户没动过手：一次 TCP 都不许建
+            Some(&blocked_at) if blocked_at == epoch => false,
+            Some(_) => {
+                self.seen.remove(serial);
+                true
+            }
+            None => true,
+        }
+    }
+}
+
 /// 多设备监督者：为每台就绪设备各起一条独立会话线程（最多 max_devices 台）。
 /// 单台设备的逻辑完全复用 run_auto，避免重写已验证的路径。
 pub fn run_multi(
@@ -82,14 +120,36 @@ pub fn run_multi(
 ) {
     crate::webserve::init(&util::normalize_dir(&options.receive_dir));
     let limit = max_devices.clamp(1, 8);
-    let mut running: std::collections::HashMap<String, thread::JoinHandle<()>> =
+    // 句柄旁边存"起它时的用户配对序号"：线程结束时才知道"它是不是在用户最近一次
+    // 主动发起之后才被拒的"，从而决定要不要记进台账（见 BlockedDevices）
+    let mut running: std::collections::HashMap<String, (thread::JoinHandle<bool>, u64)> =
         std::collections::HashMap::new();
     // 这一轮里已经起过会话线程的设备：再起就只是重连，不再打 info（见下）
     let mut spawned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 被拒过的设备：不再自动重连，直到用户主动发起配对
+    let mut blocked = BlockedDevices::default();
 
     while !stop.load(Ordering::Relaxed) {
-        // 清掉已经结束的会话
-        running.retain(|_, handle| !handle.is_finished());
+        // 收掉已经结束的会话，并**看它是怎么结束的**：
+        // 被对端明确拒绝（PE 2/1/4/7、被吊销、没配对）→ 记进台账，别再起线程。
+        let finished: Vec<String> = running
+            .iter()
+            .filter(|(_, (handle, _))| handle.is_finished())
+            .map(|(serial, _)| serial.clone())
+            .collect();
+        for serial in finished {
+            if let Some((handle, epoch)) = running.remove(&serial) {
+                if handle.join().unwrap_or(false) {
+                    log::debug(&format!(
+                        "{} {}：等用户主动发起配对后才会再连",
+                        tr("这台设备已停止重连", "stopped reconnecting to"),
+                        serial
+                    ));
+                    blocked.note(&serial, epoch);
+                }
+            }
+        }
+        let epoch = crate::pairing::wire::pairing_epoch();
 
         if let Some(adb) = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref()) {
             if let Ok(devices) = adb.list_devices() {
@@ -97,6 +157,11 @@ pub fn run_multi(
                 for device in ready {
                     let serial = device.serial.clone();
                     if running.contains_key(&serial) {
+                        continue;
+                    }
+                    // 被拒过、且用户之后没再主动发起配对：这台先别连。
+                    // 注意这一步放在 adb.forward **之前** —— 端口转发本身也会惊动手机端。
+                    if !blocked.may_spawn(&serial, epoch) {
                         continue;
                     }
                     let mut per_device = options.clone();
@@ -125,11 +190,14 @@ pub fn run_multi(
                     }
                     running.insert(
                         serial,
-                        thread::spawn(move || {
-                            let stop = stop_for_device;
-                            let on_state = sink;
-                            run_auto(&per_device, &stop, &on_state);
-                        }),
+                        (
+                            thread::spawn(move || {
+                                let stop = stop_for_device;
+                                let on_state = sink;
+                                run_auto(&per_device, &stop, &on_state)
+                            }),
+                            epoch,
+                        ),
                     );
                 }
             }
@@ -141,7 +209,7 @@ pub fn run_multi(
         }
     }
 
-    for (_, handle) in running {
+    for (_, (handle, _)) in running {
         let _ = handle.join();
     }
     on_state("", EngineState::Stopped);
@@ -150,11 +218,19 @@ pub fn run_multi(
 /// 阻塞运行接收循环，直到 stop 被置为 true。
 pub fn run(options: EngineOptions, stop: Arc<AtomicBool>, on_state: StateSink) {
     crate::webserve::init(&util::normalize_dir(&options.receive_dir));
-    match options.mode {
+    // 单设备入口不需要那份"别再连"的台账：它本来就是一条线程跑到底，
+    // 由 run_auto 自己在 Blocked 之后退出（多设备才需要 run_multi 记住这件事）。
+    let _blocked = match options.mode {
         ConnectMode::Auto => run_auto(&options, &stop, &on_state),
-        ConnectMode::Discovery => run_discovery(&options, &stop, &on_state),
-        ConnectMode::Ip(ip) => run_ip(ip, &options, &stop, &on_state),
-    }
+        ConnectMode::Discovery => {
+            run_discovery(&options, &stop, &on_state);
+            false
+        }
+        ConnectMode::Ip(ip) => {
+            run_ip(ip, &options, &stop, &on_state);
+            false
+        }
+    };
     on_state(EngineState::Stopped);
 }
 
@@ -557,7 +633,9 @@ impl AdbCycle {
     }
 }
 
-fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) {
+/// 返回 `true` = 对端**明确拒绝**了这台设备（PE 2/1/4/7、被吊销、没配对），
+/// 调用方（多设备监督者）据此**不再自动重连**它 —— 见 `BlockedDevices`。
+fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) -> bool {
     let discovery = Discovery::shared(DISCOVERY_PORT);
     let adb = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref());
     if let Some(adb) = &adb {
@@ -574,6 +652,9 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
     let mut cycle = AdbCycle::new();
     // 失败退避：1s → 2s → 4s → 8s → 15s（连上就归零）。以前固定 1s，日志刷满还看不出变化。
     let mut backoff = Backoff::new();
+    // 本轮是不是"被对端明确拒绝"了（不是"这次没连上"）：是的话这个函数返回 true，
+    // 多设备监督者会把这台记进 BlockedDevices，不再自己重连。
+    let mut blocked = false;
 
     while !stop.load(Ordering::Relaxed) {
         if let Some(adb) = &adb {
@@ -600,6 +681,7 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
                     // 手机明确拒绝（没配对）：**结束这一轮**，别再 3 秒一次重连。
                     // 注意不发 Stopped：那会把界面上那句「还没配对」顶掉，用户又只剩
                     // 一个「已停止」看不懂。界面这句话由 AdbCycle::attempt 里发过。
+                    blocked = true;
                     break;
                 }
             }
@@ -611,13 +693,17 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
                 continue;
             }
             // 局域网那边同样可能被拒：一样不再重试，别把 800ms 的节拍当心跳
-            DiscoveryAttempt::Blocked => break,
+            DiscoveryAttempt::Blocked => {
+                blocked = true;
+                break;
+            }
             DiscoveryAttempt::NoPeer => {}
         }
         if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
             break;
         }
     }
+    blocked
 }
 
 fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) {
@@ -927,6 +1013,35 @@ mod tests {
         b.reset();
         assert_eq!(b.attempt(), 0);
         assert_eq!(b.next_delay().as_millis(), 1000);
+    }
+
+    /// 被对端拒过的设备**不许自动重连**：这是真机 2026-11-29 09:01 那 10 秒的直接结论
+    /// （用户点了取消之后，10 秒里 `检测到手机` 10 行、建连 74 次，每次都撞在同一句
+    /// 「已取消配对」上；手机端的限流计数一直在涨）。
+    /// 解开只有一个入口：用户主动发起配对，也就是"用户配对序号"变了。
+    #[test]
+    fn blocked_device_is_not_reconnected_until_the_user_pairs_again() {
+        const PHONE: &str = "192.168.3.117:37233";
+        let mut blocked = BlockedDevices::default();
+        blocked.note(PHONE, 7);
+        // 监督者每 800ms 扫一次 adb：连着扫 25 轮都不许再给这台起线程
+        for round in 0..25 {
+            assert!(
+                !blocked.may_spawn(PHONE, 7),
+                "第 {} 轮扫描又给这台起线程了 —— 真机上就是「取消之后还在敲门」",
+                round
+            );
+        }
+        // 别的设备不受牵连（叫停按设备分）
+        assert!(blocked.may_spawn("192.168.3.118:37233", 7));
+        // 用户点了「配对手机…」→ 序号变了 → 这台重新可连
+        assert!(
+            blocked.may_spawn(PHONE, 8),
+            "用户主动发起配对之后必须能重新连上"
+        );
+        // 解开之后不许又变回"停手"（台账已经清掉）
+        assert!(blocked.may_spawn(PHONE, 8));
+        assert!(blocked.may_spawn(PHONE, 9));
     }
 
     /// 「对端要求配对」这条例外：必须落在「不会自动重试」那一类，且文案里

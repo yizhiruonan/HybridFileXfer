@@ -13,8 +13,8 @@
 //! 1. **开关关 = 一字不差**：`secure_pairing=false` 时本函数**立刻返回**，
 //!    不读文件、不改超时、不写一个字节。线上字节与**同为 319** 的对端一致
 //!    （结构与 3.7.1（309）完全相同，只有版本字段不同，见 `proto::VERSION_CODE`）。
-//! 2. **认证压在 S1 内（2s 级），配对走旁路（180s）**：认证是自动重连的必经之路，
-//!    预算一旦错用成 180s，现在"连不上"就会变成"卡 3 分钟才报错"。
+//! 2. **认证压在 S1 内（2s 级），配对走旁路（pair_pending）**：认证是自动重连的必经之路，
+//!    预算一旦错用成 pair_pending，现在"连不上"就会变成"卡一分多钟才报错"。
 //!    这里显式把两种 Mode 的预算分开传入，测试里也各钉了一条。
 //! 3. **每条失败路径都要 ABORT + 礼让**（LESSONS L21）：新加的错误路径最容易漏
 //!    `drain_before_close`，而漏了就会让"我拒绝了你"变成"连接被重置"，
@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -76,7 +76,7 @@ static PAIR_REQUEST: AtomicBool = AtomicBool::new(false);
 
 /// 6 位配对码的去处：CLI 直接打到 stdout，GUI 拿去弹窗/写日志。
 ///
-/// 为什么是"推"而不是"拉"：配对码只在首次配对的那 180 秒里有用（见
+/// 为什么是"推"而不是"拉"：配对码只在首次配对的那 65 秒里有用（见
 /// `handshake::SasObserver`），而 CLI/GUI 在这段时间里正好**在等** `connect` 返回。
 /// 它们没法"轮询一个还没返回的结果"，所以必须由握手路径主动交出去。
 static SAS_REPORTER: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
@@ -104,7 +104,7 @@ fn report_sas(code: &str) {
 
 /// 用户在本机点了「取消」。
 ///
-/// 只在**首次配对等待那 180 秒**里有意义：置位之后握手那边（pc_handshake 的
+/// 只在**首次配对等待那 65 秒**里有意义：置位之后握手那边（pc_handshake 的
 /// CONFIRM 轮询）会在 200ms 内看到，主动放弃并按既有失败路径发 PAIR_ABORT 给手机 ——
 /// 手机端因此不会留下"一直停在等待确认"的僵尸会话。协议里本来就有 ABORT（码 3 = 用户拒绝），
 /// 所以这条取消走的是**现成的**协议路径，没有新帧。
@@ -187,9 +187,61 @@ fn note_pairing_stopped(device: &str, text: &str) {
 /// 而那时连接还没建立 —— 满足不了"解除只能靠用户主动发起"这条，就没有别的入口。
 pub fn clear_pairing_stopped() {
     stopped_map().clear();
+    // 能走到这里的只有用户（界面「配对手机…」/ CLI `--pair`，见上面的文档）：
+    // 顺手把序号推进一格，让引擎那边"这台别自己再连"的台账一起解开（见 `pairing_epoch`）。
+    PAIRING_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 登记"下一条控制连接允许人工配对（180s）"。
+/// 用户**主动发起配对**的次数（单调递增，只加不减）。
+///
+/// 为什么需要它：引擎那边有一本"这台设备被拒过，就别再自己连"的台账
+/// （`engine::BlockedDevices`），它必须知道"用户又发起了一次"。这本台账既不许自己解开
+/// （那就变成替用户做主，和叫停闩同一条纪律），也不许永远不解（用户点了按钮就该再试）。
+/// 一个只增计数是最小契约：引擎记下"我停手时的序号"，序号变了就是用户动过手。
+static PAIRING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// 用户主动发起过几次配对（见上面的 `PAIRING_EPOCH`）。
+pub fn pairing_epoch() -> u64 {
+    PAIRING_EPOCH.load(Ordering::SeqCst)
+}
+
+/// 版本交换**之前**的那道闸门：只判一件事 —— 这台设备是不是已经被叫停。
+///
+/// 为什么不能只靠 `intercept_at` 里那道（同一张表、同一句话）：那道在 S1 缝隙里，
+/// 而 S1 **之前**还有两帧（HFXC + 版本）已经写出去了。真机 2026-11-29 09:01 的数：
+/// 用户点了取消之后 10 秒里 `配对码` 是 0 条（要求达成），但每次重连仍然先发出那两个
+/// 版本帧，对端每次都要走一遍"来了连接"的流程。要求是"一个字节都不发"，那就得在
+/// **建连之后、写第一个字节之前**判掉 —— 对端地址那时就已经知道，不需要握手信息。
+///
+/// 开关关着时什么都不做：那时本来就没有配对，谈不上"别再发 PAIR"；
+/// 老版本对端（319 之前）也是同样的道理，照常走明文。
+pub fn preflight(device: &str) -> io::Result<()> {
+    if !crate::pairing::enabled() {
+        return Ok(());
+    }
+    match pairing_stopped_message(device) {
+        Some(text) => {
+            crate::log::debug(&format!(
+                "配对门禁（版本交换前）：设备 {} 已叫停（{}），本次一个字节都不发",
+                device, text
+            ));
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, text))
+        }
+        None => Ok(()),
+    }
+}
+
+/// 只给测试用：直接登记"这台设备已叫停"。
+///
+/// 为什么要这个口子：真实的叫停要么来自一次真握手失败（要跑完整个 PAIR 流程、还带限流），
+/// 要么来自用户点取消。想断言"叫停之后对端一个字节都收不到"，测试得先把那台设备写进表 ——
+/// 而键是**对端地址**，测试可以先把手机侧 listener bind 好、拿到端口再写。
+#[cfg(test)]
+pub(crate) fn note_pairing_stopped_for_test(device: &str, text: &str) {
+    note_pairing_stopped(device, text);
+}
+
+/// 登记"下一条控制连接允许人工配对（pair_pending）"。
 pub fn request_pairing() {
     // 用户主动发起：解开上一轮的"停"闩（否则点一次失败之后这个按钮就永远失效了）
     clear_pairing_stopped();
@@ -248,7 +300,7 @@ pub fn pairing_dir() -> PathBuf {
 pub struct Gate {
     /// 总开关（`Config::secure_pairing`）。
     pub enabled: bool,
-    /// 认证还是配对（决定 2s / 180s）。
+    /// 认证还是配对（决定 2s / pair_pending）。
     pub mode: Mode,
 }
 
@@ -259,7 +311,7 @@ impl Gate {
         mode: Mode::ConnectOnly,
     };
 
-    /// 从配置映射；默认只做认证（自动重连最常见，也最不该等 180s）。
+    /// 从配置映射；默认只做认证（自动重连最常见，也最不该等人工确认）。
     pub fn from_config(cfg: &crate::config::Config) -> Gate {
         Gate {
             enabled: cfg.secure_pairing,
@@ -304,7 +356,7 @@ pub fn gate() -> Gate {
 /// session.rs 里要插的那一句（S1 缝隙）。
 ///
 /// `restore` 是 session 自己的握手预算（HANDSHAKE_TIMEOUT，15s）：握手成功之后必须还给它，
-/// 否则后面读限速帧/网卡清单就会用 2s 甚至 180s 的预算 —— 一个"看起来偶尔超时"的怪毛病。
+/// 否则后面读限速帧/网卡清单就会用 2s 甚至 pair_pending 的预算 —— 一个"看起来偶尔超时"的怪毛病。
 ///
 /// **返回值是「这次连接要不要加密」的唯一依据**：
 ///   * `Some(keys)` = 握手成功。调用方必须把 reader/writer 换成 `CtlReader`/`CtlWriter`，
@@ -404,10 +456,10 @@ fn run<H: Handshaker>(
 ) -> PairResult<DerivedKeys> {
     let (identity, mut trust) = load_state(dir)?;
     let rng = SystemRandom::new();
-    // 生产值：auth_reply/auth_confirm 2s、pair_pending 180s、abort_drain 500ms。
+    // 生产值：auth_reply/auth_confirm 2s、pair_pending 65s、abort_drain 500ms。
     // 两种 Mode 用的是同一份 Timeouts，区别在握手内部走哪一档（见 handshake::run）。
     let timeouts = Timeouts::default();
-    // 首次配对时 pc_handshake 会回调这里（在第一对 CONFIRM 之前、进 180s 等待之前）：
+    // 首次配对时 pc_handshake 会回调这里（在第一对 CONFIRM 之前、进 pair_pending 等待之前）：
     // 日志留一份，再交给 CLI/GUI 显示。
     let on_sas = |code: &str| {
         report_sas(code);
@@ -680,7 +732,7 @@ mod tests {
         assert!(!io.drained, "开关关时不该有关连接的动作");
     }
 
-    /// 配置映射：默认关；开了才开；默认模式是"只认证"（自动重连不该等 180s）。
+    /// 配置映射：默认关；开了才开；默认模式是"只认证"（自动重连不该等人工确认）。
     #[test]
     fn gate_follows_config_and_defaults_to_auth() {
         let mut cfg = crate::config::Config::default();
@@ -689,7 +741,7 @@ mod tests {
         cfg.secure_pairing = true;
         let gate = Gate::from_config(&cfg);
         assert!(gate.enabled);
-        assert_eq!(gate.mode, Mode::ConnectOnly, "默认必须是认证，不是 180s 的配对");
+        assert_eq!(gate.mode, Mode::ConnectOnly, "默认必须是认证，不是要人工确认的配对");
     }
 
     /// "配对一次"是一次性口令：置上 -> 下一条连接可配对 -> 再下一条自动回到认证。
@@ -790,7 +842,7 @@ mod tests {
         }
     }
     /// 已配对设备：开关打开后，电脑在 S1 里**只**插入 HELLO + CONFIRM 两帧，
-    /// 握手成功后把预算还给 session（不是留着 2s，更不是 180s）。
+    /// 握手成功后把预算还给 session（不是留着 2s，更不是 pair_pending）。
     #[test]
     fn on_switch_inserts_two_frames_and_restores_budget() {
         let _serial = pair_serial();
@@ -1123,7 +1175,7 @@ mod tests {
     }
 
     /// 验收（§4.3 第 2 条）：用户在界面上点「取消」，必须
-    ///   ① 秒级生效（不等到 180 秒预算用完）；② 真的给手机发 PAIR_ABORT（码 3），
+    ///   ① 秒级生效（不等到 pair_pending 预算用完）；② 真的给手机发 PAIR_ABORT（码 3），
     /// 否则手机端会一直停在"等待确认"，留下僵尸会话。
     #[test]
     fn cancelling_a_pending_pair_sends_abort_and_returns_at_once() {
@@ -1175,11 +1227,38 @@ mod tests {
 
     // ---- 按设备保存的叫停：真机 2026-11-29 16:2x（取消 A，B 也连不上） ----
 
+    /// 开关关着时 `preflight` 什么都不做：没开配对就没有"别再发 PAIR"这回事，
+    /// 未配对的明文连接必须照常走（老版本对端同理）。开关一开才拦，且必须原样带出那句话。
+    #[test]
+    fn preflight_is_inert_until_pairing_is_enabled() {
+        let _serial = pair_serial();
+        crate::pairing::set_enabled_for_test(false);
+        note_pairing_stopped_for_test("10.0.0.9:5740", "已取消配对：这台设备等用户点「配对手机…」");
+        assert!(
+            preflight("10.0.0.9:5740").is_ok(),
+            "开关关着时不许拦连接（那时本来就不发 PAIR）"
+        );
+
+        crate::pairing::set_enabled_for_test(true);
+        let err = preflight("10.0.0.9:5740").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(
+            err.to_string().contains("已取消配对"),
+            "必须原样回用户当时看到的那句话：{:?}",
+            err
+        );
+        // 别的设备不受牵连
+        assert!(preflight("10.0.0.10:5740").is_ok(), "叫停要按设备分开");
+
+        clear_pairing_stopped();
+        crate::pairing::set_enabled_for_test(false);
+    }
+
     /// 跑**真握手**的用例要串行（和会话那边用同一把）。
     ///
     /// 为什么：叫停表、取消请求、配对码出口都是**进程级**的，而 `cargo test` 是并行的。
     /// 具体会怎么坏：一条用例的 `run()` 开头会 `clear_abort_request()`，它会正好把
-    /// 另一条用例刚点下的「取消」擦掉 —— 那条用例于是等满 180 秒（真发生过：整轮
+    /// 另一条用例刚点下的「取消」擦掉 —— 那条用例于是等满 pair_pending（真发生过：整轮
     /// 测试卡在 `cancelling_a_pending_pair_sends_abort_and_returns_at_once` 上不动）。
     /// 只锁**真的走握手**的用例；开关关着 / 版本门禁挡住的那些提前返回，不占锁。
     fn pair_serial() -> std::sync::MutexGuard<'static, ()> {
