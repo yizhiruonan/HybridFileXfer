@@ -103,6 +103,13 @@ HybridFileXfer-Receiver-cli.exe --ip 192.168.3.117 --pair --verbose
   （`ordinary_disconnect_is_not_blamed_on_pairing` 守着这条）。
 - 这条失败归入「不会自动重试」（`EngineState::Blocked`），不再 1 Hz 刷屏。
 - 重试退避：**1s → 2s → 4s → 8s → 15s 封顶**，连上即归零；同一原因只打一次日志。
+- **为什么退避解决不了这类问题（真机实证，2026-11-29）**：退避只是把「替用户做决定」摊薄，
+  并没有取消它 —— 而且代价会延时爆发。旧包在被叫停之后仍然每秒敲 1.2 次门（10.8 秒 12 次），
+  几十次之后把**手机侧的配对尝试限流打满**：`09:31:30.068 配对失败：TooManyAttempts（错误码 7）
+  —— 尝试次数过多，请 1 分钟后重试`。那一刻用户什么都没做错，**是前面那些自动重连替他攒下的账**。
+  结论（原则）：**重连的决定权属于用户** —— 叫停之后只有用户主动发起才允许再连（引擎按设备串号记
+  `BlockedDevices`，wire 按对端地址记叫停表）；退避只用来管「用户还没表态」时的网络抖动。
+  换句话说：**退避能让日志变少，但让用户的操作变坏**，这两件事不能互相抵扣。
 - 单测：`engine::tests::pairing_required_message_is_actionable`（文案必须含 `--pair` 与「配对与加密」）、
   `backoff_grows_then_caps`（间隔递增且封顶）、`backoff_resets_after_success`、
   `ordinary_disconnect_is_not_blamed_on_pairing`（三条判据的反例全部不触发）。
