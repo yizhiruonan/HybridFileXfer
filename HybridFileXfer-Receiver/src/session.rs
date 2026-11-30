@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -117,6 +117,14 @@ const MAX_PRUNE_REPAIRS: u8 = 2;
 /// 不能让手机的心跳没人回（那是比少几条通道更重的问题）。
 const PRUNE_REPAIR_WINDOW: Duration = Duration::from_secs(6);
 
+/// 补回额度多久回一次。
+///
+/// 为什么要有它：真机上单张网卡通道掉线会**反复**发生（换 Wi-Fi、休眠、手机自己收拾通道），
+/// 每次 1 秒左右掉一条。额度如果一辈子只给 2 轮，掉到第 3 次就不补了，通道数会一路衰减，
+/// 用户看到「6 条 → 5 条 → 4 条」。所以额度按时回（每 10 秒 1 轮）—— 稳态下最多
+/// 每 10 秒补一次，既不会死循环，也不会眼睁睁看着通道数掉下去。
+const PRUNE_REPAIR_REFILL: Duration = Duration::from_secs(10);
+
 /// 首连「差几条通道」时补齐的上限：最多 3 次、退避 200/400/800 ms、封顶 2 s，
 /// 每次等 REBUILD_ACK 最多 1.5 s。加起来最坏 ≈ 4.6 s，比"整盘重来"（4~14 秒一轮、
 /// 还要重连 8 条通道）短得多，而且**不会打断已经连上的那几条**。
@@ -227,6 +235,18 @@ pub struct Session {
     last_channel_probe: Instant,
     /// 「剪掉之后自动补回」还剩几轮（见 repair_pruned）。
     prune_repairs_left: u8,
+    /// 上一次「剪了就补」发生在什么时候（额度按 PRUNE_REPAIR_REFILL 回血）。
+    last_prune_repair: Option<Instant>,
+    /// 本会话已经历过几次「整批关闭」（见 is_batch_teardown）。
+    batch_teardowns: u8,
+    /// 第一次整批关闭发生在会话开始后多久 —— 日志里要能读出两次的时间点。
+    first_batch_at: Option<Duration>,
+    /// 会话开始的时刻（整批关闭的时间点都按它算）。
+    session_began: Instant,
+    /// 主动重连的原因：主循环看到它就结束会话（None = 照常跑）。
+    give_up_reason: Option<String>,
+    /// 这个会话已经「稳住了」并把重连连击清零过没有。
+    streak_cleared: bool,
     /// 用户点的「停止」标志，run() 时存进来一份。
     ///
     /// 传输循环（等通道 / 重建握手 / 等结论）原来都不读它 —— 只有主循环顶部读，
@@ -341,6 +361,83 @@ where
         added,
         still_missing,
         attempts,
+    }
+}
+
+/// 判「整批关闭」：一次剪枝里死掉的 ≥ 2 条**且不少于一半**。
+///
+/// 为什么不是「掉一条也算」：真机上单个网卡通道掉线是常见的（换 Wi-Fi、休眠），
+/// 那种情况该补、不该断会话。而「一半以上同时死」只有一种解释 —— 手机那边把这一批
+/// 一起关了（2026-11-30 真机：连着 5 条同一毫秒 FIN）。
+pub(crate) fn is_batch_teardown(dead: usize, total_before: usize) -> bool {
+    dead >= 2 && dead * 2 >= total_before
+}
+
+/// 连续多少次「整批关闭 → 主动重连」。见 `bump_batch_reconnect_streak`。
+static BATCH_RECONNECT_STREAK: AtomicU8 = AtomicU8::new(0);
+
+/// 连续几次都这样就不再来回重连了（用户机器上真出问题时不放大成死循环）。
+const MAX_BATCH_RECONNECTS: u8 = 3;
+
+/// 一个会话活过这么久，就认为「通道稳住了」，把连击清零。
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+
+fn bump_batch_reconnect_streak() -> u8 {
+    BATCH_RECONNECT_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+fn clear_batch_reconnect_streak() {
+    BATCH_RECONNECT_STREAK.store(0, Ordering::Relaxed);
+}
+
+/// 这一次（本会话第 `seen` 次整批关闭）该主动重连吗。
+///
+/// 第一次整批关闭仍然修补（真机上修补能救回 6 条），第二次起就交给重连：
+/// 「显示 6 条」没有价值，能传才有价值 —— 靠反复重建撑着的会话，用户感受到的是
+/// 抖动，比干脆重连一次更差。连续 `MAX_BATCH_RECONNECTS` 次重连都这样，说明这台设备的
+/// 通道真的不稳，停下来只如实报，不再来回折腾。
+pub(crate) fn should_reconnect_after_batch(seen_in_session: u8, streak: u8) -> bool {
+    seen_in_session >= 2 && streak < MAX_BATCH_RECONNECTS
+}
+
+#[cfg(test)]
+mod batch_teardown_tests {
+    //! 「整批关闭」的判据与重连决策 —— 两条都不能靠读日志反推，必须是可断言的规则。
+
+    use super::{is_batch_teardown, should_reconnect_after_batch, MAX_BATCH_RECONNECTS};
+
+    #[test]
+    fn six_channels_losing_five_is_a_batch() {
+        // 真机形状：6 条里同一毫秒死 5 条
+        assert!(is_batch_teardown(5, 6));
+        assert!(is_batch_teardown(6, 6));
+        // 掉一半也算（4 条里死 2 条：手机把这一批关了）
+        assert!(is_batch_teardown(2, 4));
+    }
+
+    #[test]
+    fn a_single_dead_channel_is_not_a_batch() {
+        // 单张网卡掉线是常见现象：该补，不该断会话
+        assert!(!is_batch_teardown(1, 6));
+        assert!(!is_batch_teardown(1, 1));
+        assert!(!is_batch_teardown(0, 6));
+        // 8 条里死 3 条：不到一半，仍按「逐条剔除」处理
+        assert!(!is_batch_teardown(3, 8));
+    }
+
+    #[test]
+    fn first_batch_is_repaired_second_one_reconnects() {
+        assert!(!should_reconnect_after_batch(1, 0), "第一次整批关闭仍然修补");
+        assert!(should_reconnect_after_batch(2, 0), "第二次整批关闭交给重连");
+        assert!(should_reconnect_after_batch(3, 1), "后面的整批关闭同样重连");
+    }
+
+    #[test]
+    fn reconnect_stops_after_the_limit() {
+        // 连续 MAX 次重连都还是「整批关闭」：不再重连（否则就是死循环）
+        assert!(should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS - 1));
+        assert!(!should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS));
+        assert!(!should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS + 1));
     }
 }
 
@@ -920,6 +1017,12 @@ impl Session {
             channels_sink: None,
             last_channel_probe: Instant::now(),
             prune_repairs_left: MAX_PRUNE_REPAIRS,
+            last_prune_repair: None,
+            batch_teardowns: 0,
+            first_batch_at: None,
+            session_began: Instant::now(),
+            give_up_reason: None,
+            streak_cleared: false,
             stop: None,
         };
         // ---- 首连之后：只补手机拒掉的那几条，绝不拆已经连上的 ----
@@ -1024,6 +1127,7 @@ impl Session {
         if dead.is_empty() {
             return;
         }
+        let total_before = dead.len() + self.transfers.len();
         log::warn(&format!(
             "{} {}",
             crate::i18n::tr("剔除已断开的传输通道：", "removed dead transfer channels:"),
@@ -1033,6 +1137,49 @@ impl Session {
                 .join(", ")
         ));
         self.notify_channels();
+        // 「整批关闭」= 一次剪枝里死掉一半以上（见 is_batch_teardown）。
+        // 第一次整批关闭仍然修补；**第二次**就不再纠缠，直接交给引擎重连。
+        //
+        // 为什么不接着补：真机三跑（2026-11-30 14:14）每一跑都是
+        // 「补回 6/6 → 1.16 秒后手机又关掉 5 条」，靠反复重建撑着的会话里，
+        // 用户看到的是「刚显示 6 条就掉、传到一半通道异常」，比干脆重连一次更差；
+        // 而同一台设备新开会话一次就 6/6 的概率是 2/3。
+        if is_batch_teardown(dead.len(), total_before) {
+            self.batch_teardowns = self.batch_teardowns.saturating_add(1);
+            let at = self.session_began.elapsed();
+            if self.batch_teardowns == 1 {
+                self.first_batch_at = Some(at);
+            }
+            let streak = BATCH_RECONNECT_STREAK.load(Ordering::Relaxed);
+            if should_reconnect_after_batch(self.batch_teardowns, streak) {
+                let streak = bump_batch_reconnect_streak();
+                let first = self.first_batch_at.unwrap_or(at);
+                log::warn(&format!(
+                    "本会话第二次被整批关闭，不再修补，主动重连（第 {} 次）：第一次在第 {:.1} 秒，这一次在第 {:.1} 秒，掉了 {} 条，剩下 {} 条",
+                    streak,
+                    first.as_secs_f32(),
+                    at.as_secs_f32(),
+                    dead.len(),
+                    self.transfers.len()
+                ));
+                self.give_up_reason = Some(format!(
+                    "本会话第二次被整批关闭（第 {:.1} 秒），主动重连（第 {} 次）",
+                    at.as_secs_f32(),
+                    streak
+                ));
+                return;
+            }
+            // 连续几次重连都是这个形状：这台设备的通道真的不稳，不再来回折腾，
+            // 只如实报出来（下一圈还会照常修补、照常显示真实条数）。
+            log::warn(&format!(
+                "这台设备的通道不稳定：连续 {} 次重连之后仍然是「整批关闭」（本会话第 {} 次，第 {:.1} 秒，掉了 {} 条），不再主动重连",
+                MAX_BATCH_RECONNECTS,
+                self.batch_teardowns,
+                at.as_secs_f32(),
+                dead.len()
+            ));
+            clear_batch_reconnect_streak();
+        }
         // 剪了就补：真机上「手机回绝一条 → 顺手把已绑好的几条一起关掉」会让用户从
         // 6 条掉成 1 条。手机对 `REBUILD_REQ` 是幂等的，补回比少一条好得多。
         let dropped: Vec<String> = dead.into_iter().map(|(name, _)| name).collect();
@@ -1058,15 +1205,27 @@ impl Session {
             return;
         }
         if self.prune_repairs_left == 0 {
-            log::warn(&format!(
-                "自动补回通道已达上限（每会话 {} 轮）：这次只报不补，仍缺 {} 条（{}）",
-                MAX_PRUNE_REPAIRS,
-                dropped.len(),
-                dropped.join("，")
-            ));
-            return;
+            // 额度用完就先不补 —— 但按时间回血（见 PRUNE_REPAIR_REFILL），
+            // 否则「每隔一秒掉一条」会把通道数一路啃到 4 条。
+            let refilled = match self.last_prune_repair {
+                Some(at) => at.elapsed() >= PRUNE_REPAIR_REFILL,
+                None => true,
+            };
+            if refilled {
+                self.prune_repairs_left = 1;
+            } else {
+                log::warn(&format!(
+                    "自动补回的额度用完了（每 {} 秒回 1 轮，本会话共 {} 轮底额）：这次只报不补，仍缺 {} 条（{}）",
+                    PRUNE_REPAIR_REFILL.as_secs(),
+                    MAX_PRUNE_REPAIRS,
+                    dropped.len(),
+                    dropped.join("，")
+                ));
+                return;
+            }
         }
         self.prune_repairs_left -= 1;
+        self.last_prune_repair = Some(Instant::now());
         let started = Instant::now();
         let budget = started + PRUNE_REPAIR_WINDOW;
         let mut added = 0usize;
@@ -1074,8 +1233,15 @@ impl Session {
         // （手机那边的通道队列还没收拾干净），隔 150ms 再来一遍就收下了。
         // 两遍共用同一个 6 秒窗口，超了就不补了 —— 见 PRUNE_REPAIR_WINDOW。
         let mut failed: Vec<&str> = dropped.iter().map(|n| n.as_str()).collect();
+        let mut interrupted = false;
         for pass in 1..=2u8 {
             if failed.is_empty() {
+                break;
+            }
+            // 「等 6 秒」和「卡死」在用户眼里是同一件事：这里必须能被「停止接收」打断。
+            // 一次 try_take 里还要 connect + 等 1.5s 回执，所以两个粒度都要查。
+            if self.stop_requested() {
+                interrupted = true;
                 break;
             }
             if pass > 1 {
@@ -1083,7 +1249,7 @@ impl Session {
             }
             let mut still: Vec<&str> = Vec::new();
             for name in failed.drain(..) {
-                if Instant::now() > budget {
+                if Instant::now() > budget || self.stop_requested() {
                     still.push(name);
                     continue;
                 }
@@ -1095,9 +1261,21 @@ impl Session {
             }
             failed = still;
         }
+        if self.stop_requested() {
+            interrupted = true;
+        }
         let total = self.interfaces.len();
         if added > 0 {
             self.notify_channels();
+        }
+        if interrupted && !failed.is_empty() {
+            log::info(&format!(
+                "用户点了停止：补回中断（已补 {} 条，仍缺 {} 条：{}）",
+                added,
+                failed.len(),
+                failed.join("，")
+            ));
+            return;
         }
         if failed.is_empty() {
             log::info(&format!(
@@ -1177,6 +1355,16 @@ impl Session {
             // 传输入口（handle_receive / handle_send）内部不经过这里，所以不会在
             // 传输中把块头偷走。
             self.prune_dead_transfers();
+            // 整批关闭第二次之后不再修补：交给引擎重连（见 prune_dead_transfers）
+            if let Some(reason) = self.give_up_reason.take() {
+                return SessionEnd::Disconnected(reason);
+            }
+            // 这个会话活够久了：之前那些「整批关闭 → 重连」的连击可以清零，
+            // 否则一台偶尔抖一次的设备会把计数器攒到上限，之后就再也不主动重连了。
+            if !self.streak_cleared && self.session_began.elapsed() >= STABLE_SESSION {
+                clear_batch_reconnect_streak();
+                self.streak_cleared = true;
+            }
             if self.transfers.is_empty() {
                 // 一条可用通道都不剩：报断开，让引擎重连（重连会重新握手、重新报通道，
                 // 界面的通道数也跟着变成新的）
