@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::log;
-use crate::pairing::stream::DataChannel;
+use crate::pairing::stream::{DataChannel, Probe};
 use crate::proto::{self, controller, current_file_system, transfer, BLOCK_SIZE};
 use crate::queue;
 use crate::receiver::Receiver;
@@ -101,6 +101,21 @@ const TRANSFER_STALL: Duration = Duration::from_secs(120);
 const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
 /// 空闲时多久探一次传输通道（见 prune_dead_transfers）。
 const CHANNEL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 判死要**两次确认**：第一次探到 FIN/RST 不当场剪，隔这么久再探一次，两次都说断才剪。
+///
+/// 为什么要这么一道：单次 pecheck 里的 `set_nonblocking` 翻错、对端只发半个 FIN 之类
+/// 都会让一条好通道在日志里「断」一次。一条好通道被剪掉的代价是它上面排队的真数据
+/// 全部作废；而多等 150ms 的代价只是界面晚刷一下 —— 不对称，所以要站到慢的那边。
+const CHANNEL_PROBE_CONFIRM: Duration = Duration::from_millis(150);
+
+/// 每个会话最多「自动补回」几轮。手机如果反复把通道关掉，补回就成了死循环，
+/// 所以给上限，到顶之后只报不补（日志里说明白，不装作还在努力）。
+const MAX_PRUNE_REPAIRS: u8 = 2;
+
+/// 一轮补回最多占用主循环多久。超了就收手并如实报告 —— 补通道这件事
+/// 不能让手机的心跳没人回（那是比少几条通道更重的问题）。
+const PRUNE_REPAIR_WINDOW: Duration = Duration::from_secs(6);
 
 /// 首连「差几条通道」时补齐的上限：最多 3 次、退避 200/400/800 ms、封顶 2 s，
 /// 每次等 REBUILD_ACK 最多 1.5 s。加起来最坏 ≈ 4.6 s，比"整盘重来"（4~14 秒一轮、
@@ -210,6 +225,8 @@ pub struct Session {
     channels_sink: Option<ChannelSink>,
     /// 上一次探活传输通道的时间（见 prune_dead_transfers）
     last_channel_probe: Instant,
+    /// 「剪掉之后自动补回」还剩几轮（见 repair_pruned）。
+    prune_repairs_left: u8,
     /// 用户点的「停止」标志，run() 时存进来一份。
     ///
     /// 传输循环（等通道 / 重建握手 / 等结论）原来都不读它 —— 只有主循环顶部读，
@@ -902,6 +919,7 @@ impl Session {
             local_port,
             channels_sink: None,
             last_channel_probe: Instant::now(),
+            prune_repairs_left: MAX_PRUNE_REPAIRS,
             stop: None,
         };
         // ---- 首连之后：只补手机拒掉的那几条，绝不拆已经连上的 ----
@@ -963,16 +981,43 @@ impl Session {
         }
         self.last_channel_probe = Instant::now();
         let mut alive: Vec<(String, DataChannel)> = Vec::with_capacity(self.transfers.len());
-        let mut dead: Vec<String> = Vec::new();
+        let mut suspects: Vec<(String, DataChannel, Probe)> = Vec::new();
         for (name, stream) in std::mem::take(&mut self.transfers) {
-            // 判据只有 stream::probe_closed 一份（控制循环和传输线程共用），
+            // 判据只有 stream::probe 一份（控制循环和传输线程共用），
             // 两处一旦分叉就会出现「控制循环认为断了、传输线程认为还活着」。
-            if stream.peer_closed() {
-                dead.push(name);
-                // 关掉它：手机端那边下一次写会立刻失败，就不用等我们自己发现
-                stream.abort();
+            // 这里连结论带原因一起收下来：日志里写清是 FIN 还是 RST，
+            // 才分得出「手机真的关了」和「我们自己看错了」。
+            let state = stream.peer_state();
+            if state.is_closed() {
+                suspects.push((name, stream, state));
             } else {
                 alive.push((name, stream));
+            }
+        }
+        // 第二遍：可疑的先别剪，隔一会儿再探一次 —— 两次都说断才算真死。
+        // 真机证据（2026-11-30 22:03 那次 `剔除 … USB_ADB(FIN), USB_ADB#2(FIN), …`）
+        // 说明手机确实会成片发 FIN，所以这道确认不是为了「掩盖」掉线，而是为了把
+        // 「单次探测抖动」和「对端真的关了」分开 —— 前者不该让一条好通道陪葬。
+        let mut dead: Vec<(String, Probe)> = Vec::new();
+        if !suspects.is_empty() {
+            thread::sleep(CHANNEL_PROBE_CONFIRM);
+            for (name, stream, first) in suspects {
+                let second = stream.peer_state();
+                if second.is_closed() {
+                    // 关掉它：手机端那边下一次写会立刻失败，就不用等我们自己发现
+                    stream.abort();
+                    // 两次结论可能不同（第一次 FIN、第二次 RST）：日志留第二次的 —— 那才是终判
+                    dead.push((name, second));
+                } else {
+                    log::debug(&format!(
+                        "探活复核：{} 第一次判「{}」，{}ms 后是「{}」——留用",
+                        name,
+                        first.short(),
+                        CHANNEL_PROBE_CONFIRM.as_millis(),
+                        second.short()
+                    ));
+                    alive.push((name, stream));
+                }
             }
         }
         self.transfers = alive;
@@ -982,14 +1027,95 @@ impl Session {
         log::warn(&format!(
             "{} {}",
             crate::i18n::tr("剔除已断开的传输通道：", "removed dead transfer channels:"),
-            dead.join(", ")
+            dead.iter()
+                .map(|(name, state)| format!("{}({})", name, state.short()))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
         self.notify_channels();
+        // 剪了就补：真机上「手机回绝一条 → 顺手把已绑好的几条一起关掉」会让用户从
+        // 6 条掉成 1 条。手机对 `REBUILD_REQ` 是幂等的，补回比少一条好得多。
+        let dropped: Vec<String> = dead.into_iter().map(|(name, _)| name).collect();
+        self.repair_pruned(&dropped);
         if self.transfers.is_empty() {
-            // 一条都不剩：留着会话只会显示「已连接」却一传就失败，交给上层断线重连
+            // 一条都不剩（补也补不回来）：留着会话只会显示「已连接」却一传就失败，
+            // 交给上层断线重连
             log::warn(crate::i18n::tr(
                 "所有传输通道都已断开，交给上层重连",
                 "all transfer channels are gone; reconnecting",
+            ));
+        }
+    }
+
+    /// 把刚剪掉的通道补回来（`REBUILD_REQ`，手机侧幂等）。
+    ///
+    /// 只用一次机会、不逐条退避：这是**空闲时的自愈**，不是首连补齐。
+    /// 首连补齐（`complete_channels` / `repair_missing`）那套「每条约 3 次、
+    /// 200/400/800ms 退避、每次等 1.5s 回执」是给「刚连上、还差一条」用的；
+    /// 在这里重复它会把主循环按住十几秒（这段手机的心跳没人回），比少几条通道更糟。
+    fn repair_pruned(&mut self, dropped: &[String]) {
+        if dropped.is_empty() {
+            return;
+        }
+        if self.prune_repairs_left == 0 {
+            log::warn(&format!(
+                "自动补回通道已达上限（每会话 {} 轮）：这次只报不补，仍缺 {} 条（{}）",
+                MAX_PRUNE_REPAIRS,
+                dropped.len(),
+                dropped.join("，")
+            ));
+            return;
+        }
+        self.prune_repairs_left -= 1;
+        let started = Instant::now();
+        let budget = started + PRUNE_REPAIR_WINDOW;
+        let mut added = 0usize;
+        // 两遍：真机上「刚被手机掐过」的那一小会儿，第一条常常白发一次请求
+        // （手机那边的通道队列还没收拾干净），隔 150ms 再来一遍就收下了。
+        // 两遍共用同一个 6 秒窗口，超了就不补了 —— 见 PRUNE_REPAIR_WINDOW。
+        let mut failed: Vec<&str> = dropped.iter().map(|n| n.as_str()).collect();
+        for pass in 1..=2u8 {
+            if failed.is_empty() {
+                break;
+            }
+            if pass > 1 {
+                thread::sleep(Duration::from_millis(150));
+            }
+            let mut still: Vec<&str> = Vec::new();
+            for name in failed.drain(..) {
+                if Instant::now() > budget {
+                    still.push(name);
+                    continue;
+                }
+                if self.try_take_channel_once(name) {
+                    added += 1;
+                } else {
+                    still.push(name);
+                }
+            }
+            failed = still;
+        }
+        let total = self.interfaces.len();
+        if added > 0 {
+            self.notify_channels();
+        }
+        if failed.is_empty() {
+            log::info(&format!(
+                "已补回剪掉的 {} 条传输通道：{} / {}（用时 {:.1} s）",
+                added,
+                self.transfers.len(),
+                total,
+                started.elapsed().as_secs_f32()
+            ));
+        } else {
+            log::warn(&format!(
+                "补回剪掉的 {} 条里成功 {} 条，仍缺 {}（{} / {}，用时 {:.1} s）",
+                dropped.len(),
+                added,
+                failed.join("，"),
+                self.transfers.len(),
+                total,
+                started.elapsed().as_secs_f32()
             ));
         }
     }

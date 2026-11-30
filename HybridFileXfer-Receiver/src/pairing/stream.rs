@@ -605,6 +605,11 @@ impl DataChannel {
         self.sock.peek(buf)
     }
 
+    /// 探活结论（`Probe`）：不只有「关没关」，还带上「凭什么这么判」。
+    pub fn peer_state(&self) -> Probe {
+        probe(&self.sock)
+    }
+
     /// 探活：口径就是下面的 `probe_closed`，只是作用在本通道的 socket 上。
     ///
     /// 加密通道也走同一个判据：这里只关心「对端 FIN/RST 到了没有」，
@@ -677,18 +682,140 @@ pub(crate) fn nonblocking_peek(sock: &TcpStream, dst: &mut [u8]) -> io::Result<u
 }
 
 pub fn probe_closed(sock: &TcpStream) -> bool {
+    probe(sock).is_closed()
+}
+
+/// 探活的结论：不只有「关没关」，还有**凭什么这么判**。
+///
+/// 为什么要把一个 bool 拆成四态：真机上出现过「6 条刚齐，同一毫秒里 5 条被判死」，
+/// 当时日志里只有一句「剔除已断开的传输通道」，分不出是
+/// **对端真的发了 FIN**（那就该重连，探活没错）还是**探测自己看错了**
+/// （非阻塞翻错 / 句柄失效 / RST 半途）—— 这两件事的修法正好相反，
+/// 而在原来看不出区别。判据仍然只有这一份，只是结论带上原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Probe {
+    /// 队列里有字节：对端活着，而且刚发过东西
+    Data,
+    /// 没数据、连接还在（非阻塞 peek 的 WouldBlock）
+    Idle,
+    /// peek 返回 0：对端发了 FIN
+    Fin,
+    /// 出错了：RST、句柄失效、传输层故障…
+    Error(io::ErrorKind),
+    /// 连非阻塞都切不过去：探不了，**别拿它当「已断」**
+    Unavailable,
+}
+
+impl Probe {
+    /// 「这条连接还能用吗」。只有 Fin 和 Error 算死；
+    /// `Unavailable` 是**我们探不了**、不是**它断了** —— 旧实现把它算成断，
+    /// 一旦某个 socket 的 FIONBIO 失败（比如句柄被别处关掉），就会凭空少一条通道。
+    pub fn is_closed(self) -> bool {
+        matches!(self, Probe::Fin | Probe::Error(_))
+    }
+
+    /// 日志里的一小段：让「为什么判死」留在现场。
+    pub fn short(self) -> &'static str {
+        match self {
+            Probe::Data => "有数据",
+            Probe::Idle => "空闲",
+            Probe::Fin => "FIN",
+            Probe::Error(io::ErrorKind::ConnectionReset) => "RST",
+            Probe::Error(io::ErrorKind::ConnectionAborted) => "RST",
+            Probe::Error(_) => "错误",
+            Probe::Unavailable => "探不了",
+        }
+    }
+}
+
+/// 探活的**唯一**实现：非阻塞 peek 一眼。
+///
+/// 判据的关键是「`Ok(0)` 与 `WouldBlock` 必须是两个结论」：
+///   * `Ok(0)`           → 对端 FIN（Windows 与 POSIX 同义），死；
+///   * `Err(WouldBlock)` → 队列空但连接在，活。**这一条最容易被写成 `Err(_) => 死`**，
+///     那样空闲的连接会被成片误判 —— 而空闲正是传输通道的常态。
+pub fn probe(sock: &TcpStream) -> Probe {
     if sock.set_nonblocking(true).is_err() {
-        return true;
+        return Probe::Unavailable;
     }
     let mut probe = [0u8; 1];
-    let closed = match sock.peek(&mut probe) {
-        Ok(n) if n > 0 => false,
-        Ok(_) => true,
-        Err(ref e) if is_timeout(e) => false,
-        Err(_) => true,
+    let result = match sock.peek(&mut probe) {
+        Ok(n) if n > 0 => Probe::Data,
+        Ok(_) => Probe::Fin,
+        Err(ref e) if is_timeout(e) => Probe::Idle,
+        Err(ref e) => Probe::Error(e.kind()),
     };
     let _ = sock.set_nonblocking(false);
-    closed
+    result
+}
+
+#[cfg(test)]
+mod probe_state {
+    //! 探活的四态必须分得开：把「空闲」「有数据」「对端 FIN」「探不了」混成一个 bool，
+    //! 真机上一次成片「剔除」就没法归因（2026-11-30 那次就是靠这里的区分才查出
+    //! 是手机真的发了 FIN，而不是我们自己看错）。
+
+    use super::{probe, probe_closed, Probe};
+    use std::io::Write;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::time::Duration;
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).expect("connect");
+        let (server, _) = listener.accept().expect("accept");
+        (client, server)
+    }
+
+    fn eventually(mut f: impl FnMut() -> Probe) -> Probe {
+        let mut state = f();
+        for _ in 0..100 {
+            if state != Probe::Idle {
+                return state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            state = f();
+        }
+        state
+    }
+
+    #[test]
+    fn idle_connection_is_alive_not_closed() {
+        let (client, _server) = pair();
+        // 刚建立、谁都没发数据：非阻塞 peek 报 WouldBlock，必须判「空闲」
+        assert_eq!(probe(&client), Probe::Idle);
+        assert!(!probe_closed(&client), "空闲的新连接不能被判成已断");
+    }
+
+    #[test]
+    fn pending_bytes_are_alive() {
+        let (client, mut server) = pair();
+        server.write_all(b"x").expect("write");
+        assert_eq!(eventually(|| probe(&client)), Probe::Data);
+        assert!(!probe_closed(&client));
+    }
+
+    #[test]
+    fn peer_fin_is_reported_as_fin() {
+        let (client, server) = pair();
+        // 半关：对端只发 FIN，不发 RST —— 这才是真机上「手机把通道关了」的形状
+        server.shutdown(Shutdown::Write).expect("shutdown");
+        assert_eq!(eventually(|| probe(&client)), Probe::Fin);
+        assert!(probe_closed(&client));
+    }
+
+    #[test]
+    fn probe_verdicts_map_to_closed_correctly() {
+        assert!(Probe::Fin.is_closed(), "FIN 算断");
+        assert!(Probe::Error(std::io::ErrorKind::ConnectionReset).is_closed(), "RST 算断");
+        assert!(!Probe::Idle.is_closed(), "空闲不算断");
+        assert!(!Probe::Data.is_closed(), "有数据当然不算断");
+        assert!(
+            !Probe::Unavailable.is_closed(),
+            "「探不了」不等于「断了」——旧实现把 FIONBIO 失败算成已断，会凭空少一条通道"
+        );
+    }
 }
 
 fn is_timeout(error: &io::Error) -> bool {
