@@ -3167,6 +3167,12 @@ fn main() -> Result<(), slint::PlatformError> {
             {
                 let f = ui.get_page_fade();
                 let mut slot = fade_start.borrow_mut();
+                // f == 0 只有一处会写：app.slint 的 changed tab（每次切页写一次）。
+                // 见到 0 就把计时器丢掉，让这一轮从 now 重新计时 —— 否则连着切两次页时，
+                // 第二轮会沿用第一轮的起点，看着像「没动就到位了」。
+                if f <= 0.0 {
+                    *slot = None;
+                }
                 if f < 1.0 {
                     let t0 = *slot.get_or_insert_with(std::time::Instant::now);
                     let p = (t0.elapsed().as_secs_f32() / 0.150).min(1.0);

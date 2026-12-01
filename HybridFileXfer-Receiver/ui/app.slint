@@ -1,4 +1,18 @@
 // 多轨快传 · 电脑接收器（Slint / fluent 样式，紧凑版）
+//
+// ============================================================================
+// 动效相关的两个坑（都各花了一次编译才试出来，记在这里省下一个人那两次编译）
+//
+// 1) rotation-angle 在 Slint 1.18 里是**废弃别名**。写在 Rectangle 上会报
+//    "Unknown property rotation-angle in Rectangle"；当前名字是 transform-rotation，
+//    要写 animate transform-rotation { ... } 才有效。Slint 自带的 ChevronExpander
+//    也是这么写的（widgets/common/internal-components.slint:165）。
+//
+// 2) **Path 不支持 transform**（transform-rotation / scale 都不认，报 Unknown property）。
+//    要让箭头转起来，得在 Path 外面套一层空的 Rectangle，把 transform-rotation 与
+//    animate 写在那层上，Path 用 width/height: parent.width/parent.height 填满它。
+//    10x6 的框转 180° 正好把 ▼ 变成 ▲（中心旋转）。
+// ============================================================================
 import { Button, LineEdit, CheckBox, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 
 // ---------------- 主题（明暗） ----------------
@@ -901,9 +915,17 @@ export component AppWindow inherits Window {
 
             // 选中下划线：整排**只有一条**，切标签时滑过去（200ms，decelerate
             // cubic-bezier(0,0,0,1)，WIN11-THEME.md 第四节）。
-            // x 绑在目标 TabItem 的 x 上、宽度居中 —— 不写死 8 + 90*i：
-            // 标签宽度 / 间距 / 内边距将来一改，这里不用跟着改。
-            // 位置是布局算出来的**最终值**，动画只影响中间帧，切完的落点和以前逐像素一致。
+            //
+            // 公式 x = 标签.x + (标签.width - 28px) / 2 里两个数各自的来历：
+            //   · 标签.width —— 不是写死的 88，是 TabItem 自己声明的 width: 88px
+            //     （见文件上面的 component TabItem）。标签变宽这里自动跟。
+            //   · 28px       —— 下划线自己的宽度，和改造前每颗标签里那条线**同一个值**
+            //     （原来写的是 width: 28px、x: (parent.width - 28px) / 2）。
+            //     所以居中偏移仍然是 (88-28)/2 = 30，落点和改造前逐像素一致。
+            //   · y —— tab-recv.y + height - 4px，等价于改造前的 parent.height - 4px
+            //     （标签 32 高、线 2 高），只是跟着布局走，不假设标签贴在 y=0。
+            // 结论：这条线**只比改造前多了「中途会动」**，起点终点一个像素没变；
+            // 不写 8 + 90*i 这种「序号乘宽度」，标签宽度 / 间距 / 内边距一改这里不用跟。
             active-underline := Rectangle {
                 x: root.tab == 0 ? tab-recv.x + (tab-recv.width - 28px) / 2
                  : root.tab == 1 ? tab-dev.x + (tab-dev.width - 28px) / 2
