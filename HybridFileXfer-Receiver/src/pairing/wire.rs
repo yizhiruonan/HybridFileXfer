@@ -616,11 +616,12 @@ fn to_io_error(err: PairError) -> io::Error {
         PairError::UnknownDevice => {
             format!("{}（本机信任表里没有这台设备，PE {}）", unpaired_device_message(), err.code())
         }
-        PairError::UserDeclined => format!(
-            "已取消配对：{}（已通知手机端，PE {}）",
-            err.msg_zh(),
-            err.code()
-        ),
+        // 这里**不能**再加「已取消配对：」这层前缀：msg_zh() 自己就是「已取消配对」，
+        // 加一遍就成了用户截图里那句「已取消配对：已取消配对（已通知手机端，PE 2）」。
+        // 前缀只留一处，其余靠括号补上下文。
+        PairError::UserDeclined => {
+            format!("{}（已通知手机端，PE {}）", err.msg_zh(), err.code())
+        }
         // 这条已经是给用户看的人话（含该点哪儿），不套「安全配对未通过」那层模板。
         PairError::PeerClosed => pairing_off_message(),
         _ => format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
@@ -750,6 +751,42 @@ mod tests {
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
     use std::thread;
+
+    /// 用户自己点了取消，文案里不能出现两遍「已取消配对」。
+    ///
+    /// 现场（2026-12-01 用户截图）：「已取消配对：已取消配对（已通知手机端，PE 2）」——
+    /// 模板加了一次前缀，`msg_zh()` 自己又带一次。文案重复不只是难看：
+    /// 界面上那行只有一行宽，重复的部分会把真正有用的后半句（PE 2 / 已通知手机端）挤掉。
+    #[test]
+    fn user_declined_message_says_cancelled_once() {
+        let text = to_io_error(PairError::UserDeclined).to_string();
+        assert_eq!(text.matches("已取消配对").count(), 1, "实际文案：{text}");
+        // 后半句得留着：它告诉用户电脑这边已经给手机发了 PAIR_ABORT。
+        assert!(text.contains("已通知手机端"), "实际文案：{text}");
+        assert!(text.contains("PE 2"), "实际文案：{text}");
+        // 还有别处靠前缀认这条错误（stops_retrying / 界面不把它当"失败"），别改头。
+        assert!(text.starts_with("已取消配对"), "实际文案：{text}");
+    }
+
+    /// 其余几条拼了前缀的模板也不能重复（同一次事故顺手钉住）。
+    #[test]
+    fn error_templates_do_not_double_their_prefix() {
+        for err in [
+            PairError::Revoked,
+            PairError::BadRecord,
+            PairError::SasMismatch,
+            PairError::Timeout,
+        ] {
+            let text = to_io_error(err).to_string();
+            let head = "安全配对未通过";
+            // 前缀只许出现一次：模板套一层、msg_zh() 自带一层，就是用户看到的那句
+            // 「已取消配对：已取消配对（…）」的同类。
+            assert_eq!(text.matches(head).count(), 1, "{text}");
+            assert!(text.starts_with("安全配对未通过："), "{text}");
+            // 原因本身一定要在（否则用户只看到一句"未通过"，不知道该干什么）。
+            assert!(text.contains(err.msg_zh()), "{text}");
+        }
+    }
 
     /// 只记录、不连接的假 socket：证明"开关关时一个字节都不写、一个超时都不改"。
     #[derive(Default)]
