@@ -308,13 +308,21 @@ export struct XferOp {
 // （Slint 的窗口高度取根布局需求，set_size 会被夹回去，见 TRANSFER-WINDOW.md §6.2）。
 // 独立窗口不用跟布局较劲：自己的尺寸自己说了算，传输窗口该多高还是多高；
 // 也不会挡住传输窗口上的暂停/取消按钮 —— 用户可以先处理完这个框再说。
-// 「已信任设备」一行的数据。
-// name = 手机上自报的设备名；hint = 指纹前 8 位（用于区分同名设备）；
-// seen = 最近一次配对时间的相对说法（"3 小时前"这种，不引入日期库）。
+// 「已信任设备」一行的数据（住在主窗口的「设备」页，配对窗口里不再有这张表）。
 export struct TrustedRow {
+    // 手机上自报的设备名（机型默认名，两台同型号手机同名是常态）
     name: string,
+    // 指纹前 8 位：同名设备靠它区分（真机截图里用户就是靠 b126182d / a7a7c4d1 分的）
     hint: string,
+    // 上次见到：**绝对**时间「2026-11-28 15:19」，不再用「3 天前」。
+    //
+    // 用户的真实困惑是「这两条同名记录到底是不是同一台手机」，而区别恰恰在**11 分钟**
+    // 这个尺度上 —— 相对说法刚好把它糊掉（「3 天前」和「2 天前」看起来都很久，
+    // 谁也看不出后面那条才是刚被换上的身份）。
     seen: string,
+    // 同名多身份时的一行小字（「同名 2 个身份」）；空串 = 不显示。
+    // 只写这一行，不写整段解释 —— 解释在文档和「关于」里。
+    dup: string,
 }
 
 export component CancelAskWindow inherits Window {
@@ -399,38 +407,41 @@ export component CancelAskWindow inherits Window {
     }
 }
 
-// 配对手机：**独立窗口**（和 CancelAskWindow 同一个路子 —— 主窗口高度一寸不动，
-// 用户说了不让加行、不让撑高）。
+// 配对手机：**独立窗口**，只干一件事 —— 把 6 位数字亮出来，等用户在手机上点「同意」。
 //
-// 为什么电脑端**没有**「确认」按钮：协议里人工确认发生在**手机**上（手机上显示 6 位码，
-// 用户比对后点「同意」），电脑这边只负责把同一串数字显示出来，然后等手机回 CONFIRM，
-// 预算 180 秒。电脑端再加一颗"确认"要么是装饰按钮，要么就得改协议。
-// 所以这里的按钮只有两个作用：取消（真的会给手机发 PAIR_ABORT，别让它留在"等待确认"）
-// 和关闭。
+// 用户原话（2026-12-01）：「界面太丑了，配对界面只需简单的显示配对号和确定取消按钮即可，
+// 已信任设备直接放接收器主UI里」。所以这里只剩：标题 / 六位码 / 一行提示 / 一个按钮；
+// 结束态是**一行**结果 + 「关闭」。
+//
+// 删掉的那些（已信任列表、移除按钮、「移除只删本机记录」的长说明、「配对成功…下次启动
+// 还要点一次…」那一段、同名提示与清理入口）不是不重要，而是放错了地方：它们属于
+// 「设备」页与文档/「关于」，不属于用户只有 30 秒注意力的配对窗口。
+// 判断标准是「扫一眼就知道现在要干什么」，不是「把所有规则都写清楚」。
+//
+// 为什么没有「确认」按钮：人工确认发生在**手机**上（手机显示同一串数字，用户比对后点
+// 「同意」），电脑这边只负责把数字亮出来、等手机的 CONFIRM。电脑端再加一颗"确认"
+// 要么是装饰按钮，要么就得改协议。
 export component PairWindow inherits Window {
     // 0 = 等手机确认 / 1 = 已配对成功 / 2 = 已取消 / 3 = 失败
     in-out property <int> phase: 0;
-    in-out property <string> sas: "------";
+    // 已经按「3+3」分好组的六位码（如 010 559），和手机屏上那一串逐字对应。
+    // 分组在 Rust 里做（gui_slint.rs 的 group_sas）：Slint 没有字符串切片。
+    in-out property <string> sas: "--- ---";
+    // 结束态的一句话（成功 / 已取消 / 失败原因）。只占一行，别在这里塞解释。
     in-out property <string> status-text: "";
-    in-out property <[TrustedRow]> trusted: [];
     title: "配对手机";
-    width: 460px;
-    // 高度按内容算，438 只作下限。
+    width: 420px;
+    // 高度按内容走，只留一个下限。
     //
-    // 内容的自然高度（100% 缩放下实测）：16 上留白 + 18 标题 + 8 + 14 说明 + 6
-    // + 46 六位码 + 6 + 26 提示两行 + 8 + 1 分隔 + 8 + 14「已信任设备」 + 8
-    // + 26 边界说明两行 + 8 + 118 列表 + 8 + 32 按钮行 + 16 下留白 ≈ 389px；
-    // 窗口开 438 时按钮行下面还剩 49px（中间那根 vertical-stretch 撑出来的）。
-    //
-    // 为什么不写死 height: 438px：VerticalLayout 装不下时不会「溢出」，它会把子元素
-    // 压到 0 高 —— 用户看到的就是「内容叠在一块」。而这个余量吃的是字体度量：
-    // 换台机器、文字多折一行（+13px 两行就 +26px）就可能吃干净。写 min-height
-    // 之后，内容真要更高时窗口自己长大，不再把元素压扁。
-    min-height: 438px;
+    // 176 = 16 上留白 + 18 标题 + 10 间距 + 46 六位码 + 6 间距 + 17 一行提示
+    //     + 10 间距 + 32 按钮 + 16 下留白 ≈ 171，取整到 176。
+    // 为什么不干脆"和内容一样高"：phase 0 与结束态的内容高度不同，不垫一个下限的话，
+    // 用户点完「同意」窗口会突然缩短 —— 那一下比多留几像素难看得多。
+    // 为什么不再写死 438：内容砍掉三分之二之后，438 的下半截全是空白。
+    min-height: 176px;
 
     callback cancel-clicked();
     callback close-clicked();
-    callback remove-clicked(int);
 
     Rectangle {
         width: 100%;
@@ -441,7 +452,7 @@ export component PairWindow inherits Window {
 
         VerticalLayout {
             padding: 16px;
-            spacing: 8px;
+            spacing: 10px;
 
             Text {
                 text: "配对手机";
@@ -450,113 +461,44 @@ export component PairWindow inherits Window {
                 color: HfxTheme.text;
             }
 
+            // ---- 等手机确认：六位码 + 一行提示（提示不许折成两行）----
             if root.phase == 0 : VerticalLayout {
                 spacing: 6px;
-                Text {
-                    text: "电脑和手机上显示的数字必须一致。一致就在手机上点「同意」。";
-                    font-size: 12px;
-                    color: HfxTheme.text-2;
-                    wrap: word-wrap;
-                }
                 Text {
                     text: root.sas;
                     font-size: 40px;
                     font-weight: 700;
-                    letter-spacing: 10px;
+                    letter-spacing: 6px;
                     horizontal-alignment: center;
                     color: HfxTheme.accent;
                 }
                 Text {
-                    text: "等手机点「同意」…（手机那边倒数 60 秒，电脑最多等 65 秒；不想配了就点下面的「取消配对」）";
-                    font-size: 11px;
-                    color: HfxTheme.text-3;
-                    wrap: word-wrap;
+                    text: "在手机上点「同意」";
+                    font-size: 12px;
+                    color: HfxTheme.text-2;
+                    horizontal-alignment: center;
+                    overflow: elide;
                 }
             }
 
-            // 结束态（成功 / 取消 / 失败）都给一句**看得见**的结果，不静默关窗
+            // ---- 结束态：一行结果（不静默关窗，也不写第二段解释）----
             if root.phase != 0 : Text {
                 text: root.status-text;
                 font-size: 12px;
                 color: root.phase == 1 ? HfxTheme.success : (root.phase == 2 ? HfxTheme.text-2 : HfxTheme.warning);
-                wrap: word-wrap;
-            }
-
-            Divider { }
-
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: "已信任设备";
-                    font-size: 12px;
-                    font-weight: 600;
-                    color: HfxTheme.text;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: root.trusted.length == 0 ? "（还没有）" : "";
-                    font-size: 11px;
-                    color: HfxTheme.text-3;
-                    vertical-alignment: center;
-                    horizontal-stretch: 1;
-                }
-            }
-            // 边界必须在界面上写出来，不能只写文档：协议里没有"吊销"帧，
-            // 本机删掉记录之后手机那边仍然认为已配对，会一直连不上还以为是网络的错。
-            Text {
-                text: "移除只是删掉本机的记录。手机那边仍需在「配对与加密」里清除这条配对记录，否则它会一直以为已经配过。";
-                font-size: 11px;
-                color: HfxTheme.text-3;
-                wrap: word-wrap;
-            }
-
-            ScrollView {
-                height: 118px;
-                VerticalLayout {
-                    // 行高不写死：这一行里最高的东西是「移除」那颗 AskButton，它自己
-                    // 固定 32px（见 AskButton 的 height）。以前这里写 height: 30px，
-                    // 于是每颗按钮都比行高一截，画出来就是上面那颗「移除」的下边框被
-                    // 下面那颗压掉 —— 实测相交 56 x 2 = 112 px²，三台设备就有两处。
-                    // 现在让行高由内容决定（= 32px），按钮之间不再有任何重叠。
-                    for row[i] in root.trusted : HorizontalLayout {
-                        spacing: 8px;
-                        Text {
-                            text: row.name;
-                            font-size: 12px;
-                            color: HfxTheme.text-2b;
-                            vertical-alignment: center;
-                            overflow: elide;
-                            horizontal-stretch: 1;
-                        }
-                        Text {
-                            text: row.hint;
-                            font-size: 11px;
-                            color: HfxTheme.text-3;
-                            vertical-alignment: center;
-                        }
-                        Text {
-                            text: row.seen;
-                            font-size: 11px;
-                            color: HfxTheme.text-3;
-                            vertical-alignment: center;
-                        }
-                        AskButton {
-                            width: 56px;
-                            label: "移除";
-                            clicked => { root.remove-clicked(i); }
-                        }
-                    }
-                }
+                horizontal-alignment: center;
+                overflow: elide;
             }
 
             Rectangle { vertical-stretch: 1; }
+
             HorizontalLayout {
                 height: 32px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
                 if root.phase == 0 : AskButton {
                     width: 96px;
-                    label: "取消配对";
+                    label: "取消";
                     clicked => { root.cancel-clicked(); }
                 }
                 if root.phase != 0 : AskButton {
@@ -739,6 +681,18 @@ export component AppWindow inherits Window {
     in-out property <[DeviceRow]> devices: [];
     // 两两配对后的行（一行两个小卡片）
     in-out property <[DevicePair]> device-rows: [];
+
+    // ---- 已信任的设备（只住在「设备」页）----
+    //
+    // 2026-12-01 用户定的方向：「已信任设备直接放接收器主UI里」。
+    // 配对窗口只负责亮数字，看表和清理由这一页负责 —— 配对那 30 秒里没人要翻这张表。
+    in-out property <[TrustedRow]> trusted: [];
+    // 同名多身份时建议清理的条数（>0 才出现「清理同名旧记录」入口）
+    in-out property <int> trust-dup-count: 0;
+    in-out property <bool> cleanup-pending: false;
+    in-out property <string> cleanup-text: "";
+    // 列表下方的一行结果（清理完 / 没有可清理的）。空 = 不显示。
+    in-out property <string> trust-notice: "";
     // 多台设备时，有文件要推送但没指定目标 → 让用户选一台
     in-out property <bool> ask-target: false;
 
@@ -759,6 +713,11 @@ export component AppWindow inherits Window {
     callback sendto-toggled(bool);
     callback speed-limit-changed(string);
     callback device-clicked(int);
+    // 已信任设备：移除一条 / 清理同名旧记录（两步：先看清单再确认）
+    callback remove-trusted(int);
+    callback cleanup-trusted();
+    callback cleanup-confirm();
+    callback cleanup-cancel();
     callback device-chosen(int);
     callback toggle-pause-send();
     // （发送方向的取消回调不在这里：它挂在 TransferWindow / PushWindow 上，
@@ -1140,6 +1099,144 @@ export component AppWindow inherits Window {
                                         font-size: 11px;
                                         color: HfxTheme.text-3;
                                         overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- 已信任的设备（从配对窗口搬来的）----
+                        //
+                        // 一行一条：名字 · 指纹前 8 位 · 上次见到（绝对时间） · 移除。
+                        // 同名多身份时在该行**下面**补一行小字，不写整段解释。
+                        // 高度固定：标题 22 + 分隔 1 + 列表 68 + 清理按钮行 32，加上下内边距 20、
+                        // 间距 18 = 161px（与 gui_slint.rs 的 TRUST_CARD_H 必须一致，改这里要同步）。
+                        Card {
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    height: 22px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "已信任的设备";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: HfxTheme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.trusted.length == 0 ? "" : "\{root.trusted.length} 台";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                Divider { }
+
+                                if root.trusted.length == 0 : Text {
+                                    text: "还没有已信任的设备。配过对的手机下次会出现在这里。";
+                                    font-size: 11px;
+                                    color: HfxTheme.text-3;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.trusted.length > 0 : ScrollView {
+                                    height: 68px;
+                                    VerticalLayout {
+                                        for row[i] in root.trusted : VerticalLayout {
+                                            spacing: 0px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                Text {
+                                                    text: row.name;
+                                                    font-size: 12px;
+                                                    color: HfxTheme.text-2b;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: row.hint;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-3;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: row.seen;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-3;
+                                                    vertical-alignment: center;
+                                                }
+                                                AskButton {
+                                                    width: 56px;
+                                                    label: "移除";
+                                                    clicked => { root.remove-trusted(i); }
+                                                }
+                                            }
+                                            if row.dup != "" : Text {
+                                                text: row.dup;
+                                                font-size: 10px;
+                                                color: HfxTheme.warning;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.trust-notice != "" : Text {
+                                    text: root.trust-notice;
+                                    font-size: 11px;
+                                    color: HfxTheme.text-2;
+                                    wrap: word-wrap;
+                                }
+
+                                // 清理确认：把"要删哪几条"原文摆出来，用户看完再点。
+                                // 默认保留哪一条由程序算（每组同名只留最近用过的），但**绝不自己动手**。
+                                if root.cleanup-pending : VerticalLayout {
+                                    spacing: 6px;
+                                    // 固定高度的滚动区：清单可能很长，直接放 Text 会把下面的
+                                    // 「确认清理」顶出窗口 —— 那就是"看不见的确认框"。
+                                    ScrollView {
+                                        height: 54px;
+                                        Text {
+                                            text: root.cleanup-text;
+                                            font-size: 11px;
+                                            color: HfxTheme.text-2;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 8px;
+                                        Rectangle { horizontal-stretch: 1; }
+                                        AskButton {
+                                            width: 80px;
+                                            label: "取消";
+                                            clicked => { root.cleanup-cancel(); }
+                                        }
+                                        AskButton {
+                                            width: 104px;
+                                            label: "确认清理";
+                                            primary: true;
+                                            clicked => { root.cleanup-confirm(); }
+                                        }
+                                    }
+                                }
+
+                                if root.trust-dup-count > 0 && !root.cleanup-pending : HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    AskButton {
+                                        width: 128px;
+                                        label: "清理同名旧记录";
+                                        clicked => { root.cleanup-trusted(); }
                                     }
                                 }
                             }

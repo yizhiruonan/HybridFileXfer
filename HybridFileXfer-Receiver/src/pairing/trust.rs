@@ -133,6 +133,58 @@ impl TrustStore {
         }
     }
 
+    /// 同名的**其它**记录（按指纹排除自己）。
+    ///
+    /// 名字是手机自报的机型默认名（「2407FRK8EC」这种），两台同型号手机同名是常态，
+    /// 所以这里只回答「有没有同名」，**绝不**据此合并 —— 合并就是把另一台真设备删掉。
+    /// 大小写按原样比：名字只有一个来源（对端自报），不存在两个写法。
+    pub fn same_name_others(
+        &self,
+        name: &str,
+        fingerprint: &[u8; FINGERPRINT_LEN],
+    ) -> Vec<&TrustedDevice> {
+        self.devices
+            .iter()
+            .filter(|d| d.name == name && &d.fingerprint != fingerprint)
+            .collect()
+    }
+
+    /// 同名多身份时**建议清理**的记录：每一组同名里只留「最近用过的」那条。
+    ///
+    /// 只给用户看、由用户点确认，**不自动删**。理由是这台电脑没有能力分辨
+    /// 「同一台设备换过身份」和「同型号的两台设备」：真机 2026-12-01 的现场是前者
+    /// （平板重装后新生成一把身份密钥，电脑上就多一条同名不同指纹的记录），
+    /// 但同事各有一台同型号手机也是常态，删错了就是替用户丢掉另一台真设备。
+    ///
+    /// 保留哪一条不靠迭代顺序：先比 last_seen，再比 paired_at，最后比指纹字节 ——
+    /// 保证同一张表每次算出来的结果一样（界面上不能一会儿说要删这条、一会儿那条）。
+    pub fn same_name_stale(&self) -> Vec<TrustedDevice> {
+        fn rank(d: &TrustedDevice) -> (u64, u64, [u8; FINGERPRINT_LEN]) {
+            (d.last_seen, d.paired_at, d.fingerprint)
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for d in &self.devices {
+            if !names.iter().any(|n| *n == d.name.as_str()) {
+                names.push(d.name.as_str());
+            }
+        }
+        let mut stale: Vec<TrustedDevice> = Vec::new();
+        for name in names {
+            let group: Vec<&TrustedDevice> =
+                self.devices.iter().filter(|d| d.name == name).collect();
+            if group.len() < 2 {
+                continue;
+            }
+            let keep = group.iter().max_by(|a, b| rank(a).cmp(&rank(b))).map(|d| d.fingerprint);
+            for d in group {
+                if Some(d.fingerprint) != keep {
+                    stale.push(d.clone());
+                }
+            }
+        }
+        stale
+    }
+
     /// 解除配对。返回是否真的删掉了。
     pub fn remove(&mut self, fingerprint: &[u8; FINGERPRINT_LEN]) -> bool {
         let before = self.devices.len();
@@ -288,6 +340,49 @@ mod tests {
         assert!(store.remove(&fp(1)));
         assert!(!store.remove(&fp(1)));
         assert!(store.is_empty());
+    }
+
+    /// 同名不同指纹 = 两个身份，`same_name_others` 只认名字完全相同的那几条。
+    ///
+    /// 真机（2026-12-01 22:40）就是这种表：一台平板换过身份，两条 `24091RPADC`，
+    /// 指纹一个 655cbb24…、一个 116e9e80…。
+    #[test]
+    fn same_name_others_picks_only_the_same_name() {
+        let mut store = TrustStore::empty();
+        store.add(fp(1), "24091RPADC", 100);
+        store.add(fp(2), "24091RPADC", 200);
+        store.add(fp(3), "2407FRK8EC", 300);
+        let others = store.same_name_others("24091RPADC", &fp(2));
+        assert_eq!(others.len(), 1);
+        assert_eq!(others[0].fingerprint, fp(1), "必须只返回另一个身份，不含自己");
+        assert!(store.same_name_others("2407FRK8EC", &fp(3)).is_empty(), "独一无二的名字不该有同名");
+    }
+
+    /// 建议清理的只有同名里「不是最近用过」的那几条；独一无二的名字一条都不许进名单。
+    #[test]
+    fn same_name_stale_keeps_the_most_recent() {
+        let mut store = TrustStore::empty();
+        store.add(fp(1), "24091RPADC", 100);
+        store.add(fp(2), "24091RPADC", 500);
+        store.add(fp(3), "2407FRK8EC", 300);
+        let stale = store.same_name_stale();
+        assert_eq!(stale.len(), 1, "只该有 1 条候选，实际 {:?}", stale.len());
+        assert_eq!(stale[0].fingerprint, fp(1));
+        assert_eq!(stale.len() + 1, store.len() - 1, "清理完应该剩 2 条（每个名字一条）");
+    }
+
+    /// 时间完全相同时也不许「这次删这条、下次删那条」：靠指纹字节定序，结果稳定。
+    #[test]
+    fn same_name_stale_is_stable_on_ties() {
+        let mut store = TrustStore::empty();
+        store.add(fp(7), "Same", 400);
+        store.add(fp(9), "Same", 400);
+        let first = store.same_name_stale();
+        let second = store.same_name_stale();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].fingerprint, second[0].fingerprint, "同样的表必须算出同样的结果");
+        // 并列时留指纹字节大的那条（fp(9)），所以候选是 fp(7)
+        assert_eq!(first[0].fingerprint, fp(7));
     }
 
     /// JSON 往返：名字里的引号/反斜杠/emoji 不能破坏格式。

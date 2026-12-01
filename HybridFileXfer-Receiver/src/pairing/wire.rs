@@ -501,6 +501,7 @@ fn persist<H: Handshaker>(
 ) -> PairResult<()> {
     let now = unix_now();
     if done.newly_paired {
+        note_same_name_others(trust, &done.peer_name, &done.peer_fingerprint, now);
         trust.add(done.peer_fingerprint, &done.peer_name, now);
     } else {
         trust.touch(&done.peer_fingerprint, now);
@@ -516,6 +517,53 @@ fn persist<H: Handshaker>(
         return Err(err);
     }
     Ok(())
+}
+
+/// 配对成功时看一眼「同名但指纹不同」：**只记一行日志**，一条记录都不动。
+///
+/// 为什么要做这件事：真机 2026-12-01 现场里，用户的「已信任设备」出现了两条同名
+/// `2407FRK8EC`、指纹不同（11-28 15:14 那条 15:19 之后就再没被用过）。用户的第一个
+/// 反应是「写入没去重」——不是，指纹是主键，去重是好的；真相是**同一台设备换过身份**
+/// （平板那边实测过两次：重装 App 之后重新生成了 `identity.pk8`；另一个 agent 还查到
+/// 手机侧 loadOrCreate 没有锁，两条控制连接同时进来会各生成一把）。无论哪种，用户看到
+/// 的都只是「多了一条同名记录」，日志和界面得替他把这件事说清楚。
+///
+/// 为什么**不自动删**：名字是机型默认名，「同一台换了身份」和「同事的另一台同型号手机」
+/// 在协议里长得一模一样（PAIR_HELLO 只有 flags/eph_pub/stat_pub/nonce/name，没有串号），
+/// 自动删错一次就是替用户丢掉另一台真设备。清理只做用户手动点的那一档，
+/// 见 `TrustStore::same_name_stale`。
+fn note_same_name_others(
+    trust: &TrustStore,
+    name: &str,
+    fingerprint: &[u8; super::identity::FINGERPRINT_LEN],
+    now: u64,
+) {
+    let others = trust.same_name_others(name, fingerprint);
+    if others.is_empty() {
+        return;
+    }
+    let old: Vec<String> = others
+        .iter()
+        .map(|d| {
+            format!(
+                "{}（配于 {}，上次见到 {}）",
+                identity::fingerprint_text(&d.fingerprint),
+                crate::util::format_local_datetime(d.paired_at),
+                crate::util::format_local_datetime(d.last_seen)
+            )
+        })
+        .collect();
+    // warn 而不是 info：这是用户需要知道、但**不该由程序替他决定**的一件事。
+    // 措辞按 lead 定的「同名设备换了身份：…」，但后半句必须保留"也可能是另一台"——
+    // 只写"换了身份"就是在诱导用户去删一条真设备的记录。
+    crate::log::warn(&format!(
+        "同名设备换了身份：「{}」这次是 {}（配于 {}），本机已有 {} 条同名记录：{} —— 多半是同一台设备换过身份（重装/清数据/手机端身份密钥重建），也可能真是另一台同型号设备；两条都留着，要清理请到主窗口「设备」页点「清理同名旧记录」",
+        name,
+        identity::fingerprint_text(fingerprint),
+        crate::util::format_local_datetime(now),
+        others.len(),
+        old.join("、")
+    ));
 }
 
 fn unix_now() -> u64 {

@@ -375,12 +375,39 @@ fn run<H: Handshaker>(
         return Err(PairError::UnknownDevice);
     }
 
-    // ---- 首次配对：现在就把 6 位配对码交给用户，抢在那 65 秒之前 ----
+    // ---- 判据：这一次是不是「配对轮」（要不要等人工点确认） ----
+    //
+    // 判据（任一成立就是配对轮）：
+    //   * 本端 HELLO 带了 FLAG_REQUEST_PAIRING（= 告诉对端"用户在场，可以弹框"。
+    //     对端正是**据此**才去找用户确认的，所以它才是"要不要等人工"的真凭据）；
+    //   * 对端自己在 REPLY 的 flags 里要求配对（bit0）。当前手机端恒填 0，
+    //     读它不多花一个字节，只是别让对面将来一打开就退化成 2 秒。
+    //
+    // 反例就在真机上（2026-11-29 16:1x）：本端信任表里已经有这台手机（trusted = true），
+    // 但手机那边没有本机 —— 它收到带 FLAG_REQUEST_PAIRING 的 HELLO 之后弹了配对框，
+    // 等用户在两块屏上看清 6 位数再点同意（手机侧预算 60s）。本端却按"已信任"选了
+    // 2 秒的 auth_confirm，于是**每 2 秒一拍**「配对失败：Timeout（错误码 1）」，
+    // 用户根本来不及看清，重试又换一个新码。
+    //
+    // 已配对设备的重连（两边 bit0 都是 0）仍然走 2 秒 —— 纪律 2 的「认证压在 2s 级」没变。
+    //
+    // 这个判据提前到配对码之前算：它不只决定等多久，还决定**要不要报码**（见下）。
+    let pairing_round = hello.flags & FLAG_REQUEST_PAIRING != 0
+        || reply.value.flags & FLAG_REQUEST_PAIRING != 0;
+
+    // ---- 配对码：现在就把 6 位数字交给用户，抢在那 65 秒之前 ----
     //
     // 电脑侧以前只打「已配对（指纹 …）」，而那行是**握手成功之后**才打的 —— 也就是说
     // 用户从头到尾没在电脑上看见过那 6 个数字。手机上显示了、电脑上什么都没有，
     // 「两边对着看」就退化成「只看一边」，SAS 防中间人的意义直接归零。
-    if !trusted {
+    //
+    // 为什么判据是「不认识它 **或** 这是一轮配对」，而不只是「不认识它」：
+    // 真机 2026-12-01 22:38 就是这么漏的 —— 平板重装后本地信任表是空的（它不认识电脑），
+    // 电脑这边却还信任它那把（还原回来的）身份公钥，于是 trusted = true、本行被跳过：
+    // **平板弹框显示 六位码 000909，电脑上一直是 `------`**，用户没有任何东西可比。
+    // 只要进入了配对轮，两块屏就必须出现同一串数字，这是 SAS 唯一能起作用的形式；
+    // 与「本端信不信它」无关（本端信任它只说明这一头没有中间人风险，另一头仍然要核对）。
+    if !trusted || pairing_round {
         crate::log::info(&format!(
             "配对码 {}（手机上显示的数字必须与它一致；一致才在手机上确认）",
             keys.sas_code
@@ -391,24 +418,6 @@ fn run<H: Handshaker>(
     }
 
     // ---- 第四步：CONFIRM 互换（A2 / P2） ----
-    //
-    // 预算在这里换挡，判据是「**这次连接要不要人工配对**」，不是「本端信不信它」。
-    //
-    // 反例就在真机上（2026-11-29 16:1x）：本端信任表里已经有这台手机（trusted = true），
-    // 但手机那边没有本机 —— 它收到带 FLAG_REQUEST_PAIRING 的 HELLO 之后弹了配对框，
-    // 等用户在两块屏上看清 6 位数再点同意（手机侧预算 60s）。本端却按"已信任"选了
-    // 2 秒的 auth_confirm，于是**每 2 秒一拍**「配对失败：Timeout（错误码 1）」，
-    // 用户根本来不及看清，重试又换一个新码。
-    //
-    // 判据（任一成立就是配对轮）：
-    //   * 本端 HELLO 带了 FLAG_REQUEST_PAIRING（= 告诉对端"用户在场，可以弹框"。
-    //     对端正是**据此**才去找用户确认的，所以它才是"要不要等人工"的真凭据）；
-    //   * 对端自己在 REPLY 的 flags 里要求配对（bit0）。当前手机端恒填 0，
-    //     读它不多花一个字节，只是别让对面将来一打开就退化成 2 秒。
-    //
-    // 已配对设备的重连（两边 bit0 都是 0）仍然走 2 秒 —— 纪律 2 的「认证压在 2s 级」没变。
-    let pairing_round = hello.flags & FLAG_REQUEST_PAIRING != 0
-        || reply.value.flags & FLAG_REQUEST_PAIRING != 0;
     let wait = if trusted && !pairing_round {
         timeouts.auth_confirm
     } else {
@@ -758,6 +767,35 @@ mod tests {
         pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng, None)
     }
 
+    /// 同上，但把回调给界面的 6 位码收集起来 —— 用来判「这一次到底报没报码」。
+    ///
+    /// 报码是**给人的**动作，只在回调里发生，`Established` 里看不出「报过没有」，
+    /// 所以只能从回调这一侧观察。
+    fn pc_connect_collecting_sas(
+        port: u16,
+        identity: &Identity,
+        trust: &TrustStore,
+        mode: Mode,
+        timeouts: &Timeouts,
+    ) -> (PairResult<Established>, Vec<String>) {
+        let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let rng = SystemRandom::new();
+        let codes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = {
+            let codes = std::sync::Arc::clone(&codes);
+            move |code: &str| {
+                codes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(code.to_string())
+            }
+        };
+        let result =
+            pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng, Some(&sink));
+        let codes = codes.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        (result, codes)
+    }
+
     /// 两台设备的身份 + 一张（可能空的）信任表。
     fn setup(trusted: bool) -> (Identity, Identity, TrustStore) {
         let rng = SystemRandom::new();
@@ -916,6 +954,61 @@ mod tests {
     /// （= 本端告诉对端"用户在场，可以弹框"，对端正是据此去找用户确认的），或者对端自己在
     /// REPLY 的 flags 里要求配对，确认预算就用 pair_pending。
     ///
+    /// 配对轮**必须**在两块屏上都出现同一串数字，哪怕本端早就认识对方。
+    ///
+    /// 真机 2026-12-01 22:38 漏的就是这一条：平板重装后本地信任表是空的（它不认识电脑），
+    /// 电脑这边还信任它那把（从备份还原回来的）身份公钥，于是 trusted = true，
+    /// 旧的 `if !trusted` 把报码整段跳过 —— 平板弹框显示「六位码 000909」，
+    /// 电脑屏幕上一直是 `------`，用户没有任何东西可比。那时判据已经按「配对轮」算过一次了
+    /// （预算用的是 pair_pending、等了 65 秒），只有报码这一处还挂在 `trusted` 上。
+    ///
+    /// 反例（后半段）是自动重连的形状：两边都没要求配对 → **不许**报码，
+    /// 否则每 20 秒一次的重连会往日志里灌一串没人看的数字。
+    #[test]
+    fn every_pairing_round_reports_the_code_even_for_a_trusted_peer() {
+        let _serial = serial();
+
+        // ---- ① 本端已信任，但用户点了「配对手机…」（HELLO 带 FLAG_REQUEST_PAIRING）----
+        let (pc, phone, trust) = setup(true);
+        let (port, handle) = spawn_phone(
+            phone,
+            "Pixel-Test",
+            0,
+            Behaviour::Normal { confirm_after: Duration::from_millis(20) },
+        );
+        let (result, codes) = pc_connect_collecting_sas(
+            port,
+            &pc,
+            &trust,
+            Mode::RequestPairing,
+            &fast_timeouts(),
+        );
+        let done = result.expect("已信任 + 配对轮：握手本身应当成功");
+        let _ = handle.join().unwrap();
+        assert_eq!(codes.len(), 1, "配对轮必须报且只报一次码，实际 {:?}", codes);
+        assert_eq!(codes[0], done.keys.sas_code, "报出去的码必须就是这一轮的 SAS");
+        assert_eq!(codes[0].len(), 6);
+
+        // ---- ② 已配对自动重连（两边都没要求配对）：不许报码 ----
+        let (pc, phone, trust) = setup(true);
+        let (port, handle) = spawn_phone(
+            phone,
+            "Pixel-Test",
+            0,
+            Behaviour::Normal { confirm_after: Duration::ZERO },
+        );
+        let (result, codes) = pc_connect_collecting_sas(
+            port,
+            &pc,
+            &trust,
+            Mode::ConnectOnly,
+            &fast_timeouts(),
+        );
+        result.expect("已配对自动重连应当成功");
+        let _ = handle.join().unwrap();
+        assert!(codes.is_empty(), "普通重连不该报码，实际 {:?}", codes);
+    }
+
     /// ③ 是反例：两边都没要求配对（自动重连的形状）时**必须**还是 2 秒级 ——
     /// 否则「认证压在 2s 级」这条纪律就被这次改动悄悄破了（自适应重连会卡 3 分钟）。
     #[test]

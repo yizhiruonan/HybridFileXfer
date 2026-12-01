@@ -2162,51 +2162,112 @@ fn transfer_window_cap(screen_h: i32) -> f32 {
     }
 }
 
-/// 读一遍本机信任表，填进配对窗口的「已信任设备」列表。
-///
-/// 每次都要重读（不是启动时读一次）：用户在别处配对 / 移除了记录，这里得跟着变；
-/// 文件只有几行，重读的代价可以忽略。
-fn refresh_trusted(win: &PairWindow) {
-    let path = hfx_receiver::pairing::wire::pairing_dir()
-        .join(hfx_receiver::pairing::wire::TRUST_FILE);
-    let store = hfx_receiver::pairing::trust::TrustStore::load(&path);
-    let mut rows: Vec<TrustedRow> = Vec::new();
-    for device in store.devices() {
-        rows.push(TrustedRow {
-            name: device.name.clone().into(),
-            // 指纹前 8 位：同名设备靠它区分，也方便用户对着日志核对
-            // 指纹**只取前 8 位**：界面上没人念得出 32 位（真机 2026-11-29 截图里那串
-            // `b126182de51e8de86696d0ed0db8f50b` 就是错的）；日志里仍保留完整指纹可对。
-            hint: store
-                .fingerprint_hint(&device.fingerprint)
-                .chars()
-                .take(8)
-                .collect::<String>()
-                .into(),
-            seen: format_seen(device.last_seen).into(),
-        });
-    }
-    win.set_trusted(slint::ModelRc::new(slint::VecModel::from(rows)));
+// ---- 已信任设备：读表、格式化、刷新「设备」页 ----
+//
+// 这张表 2026-12-01 从配对窗口搬到了主窗口的「设备」页（用户原话：「已信任设备直接放
+// 接收器主UI里」）。配对窗口中只留六位码，不再有任何列表。
+
+/// 信任表的路径（`save` / `load` 都走它，别在两处各写一遍）。
+fn trust_path() -> PathBuf {
+    hfx_receiver::pairing::wire::pairing_dir().join(hfx_receiver::pairing::wire::TRUST_FILE)
 }
 
-/// 「最近一次配对时间」写成相对说法（"3 小时前"）。
-///
-/// 不用绝对日期：那要引入日期库并处理时区/夏令时，而这里要回答的只是
-/// 「这条记录是不是今天刚配的」。
-fn format_seen(unix_secs: u64) -> String {
+/// 每次都要重读（不是启动时读一次）：用户在别处配对 / 移除了记录，这里得跟着变；
+/// 文件只有几行，重读的代价可以忽略。
+fn load_trust() -> hfx_receiver::pairing::trust::TrustStore {
+    hfx_receiver::pairing::trust::TrustStore::load(&trust_path())
+}
+
+/// 时间戳 → 界面上给人看的「2026-12-01 22:40」（本地时间）。0 = 老文件里没记。
+fn trust_time(unix_secs: u64) -> String {
     if unix_secs == 0 {
         return "未知".to_string();
     }
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let delta = now.saturating_sub(unix_secs);
-    match delta {
-        0..=90 => "刚刚".to_string(),
-        s if s < 3600 => format!("{} 分钟前", s / 60),
-        s if s < 86_400 => format!("{} 小时前", s / 3600),
-        s => format!("{} 天前", s / 86_400),
+    hfx_receiver::util::format_local_datetime(unix_secs)
+}
+
+/// 指纹前 8 位：列表里那一列就是这个，用户靠它区分同名设备。
+///
+/// 界面上没人念得出 32 位（真机 2026-11-29 截图里那串 `b126182de51e8e…` 就是错的），
+/// 完整指纹只进日志，排查时和「安全配对：…（指纹 …）」那几行对得上。
+fn hint8(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    hfx_receiver::pairing::identity::fingerprint_text(&device.fingerprint)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// 一条记录的一句话描述（清理确认框用）：和列表里看到的那三样一一对应。
+fn describe_trusted(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    format!(
+        "{} {}（上次见到 {}）",
+        device.name,
+        hint8(device),
+        trust_time(device.last_seen)
+    )
+}
+
+/// 日志用：指纹写全、两个时间都写，便于和 `安全配对：…（指纹 …）` 那几行对齐。
+fn describe_trusted_full(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    format!(
+        "{} {}（配于 {}，上次见到 {}）",
+        device.name,
+        hfx_receiver::pairing::identity::fingerprint_text(&device.fingerprint),
+        trust_time(device.paired_at),
+        trust_time(device.last_seen)
+    )
+}
+
+/// 重新画「设备」页里的已信任设备列表。
+///
+/// 一行给三样：名字、指纹前 8 位、**绝对**的「上次见到」（相对说法会把「11 分钟前刚加、
+/// 之后再没用过」这条唯一能分辨同一台还是两台设备的线索糊掉）；外加 >1 条同名记录时
+/// 在该行下面补一行小字「同名 N 个身份」。
+///
+/// 不在这里合并任何记录：名字是机型默认名，程序没有能力分辨「同一台换了身份」和
+/// 「另一台同型号」，能做的只是**标出来**，把删不删交给用户（见清理入口）。
+fn refresh_trusted(win: &AppWindow) {
+    let store = load_trust();
+    let mut name_count: Vec<(String, usize)> = Vec::new();
+    for device in store.devices() {
+        match name_count.iter_mut().find(|(n, _)| *n == device.name) {
+            Some((_, count)) => *count += 1,
+            None => name_count.push((device.name.clone(), 1)),
+        }
+    }
+    let mut rows: Vec<TrustedRow> = Vec::new();
+    for device in store.devices() {
+        let same = name_count
+            .iter()
+            .find(|(n, _)| *n == device.name)
+            .map(|(_, count)| *count)
+            .unwrap_or(1);
+        rows.push(TrustedRow {
+            name: device.name.clone().into(),
+            hint: hint8(device).into(),
+            seen: trust_time(device.last_seen).into(),
+            dup: if same > 1 {
+                format!("同名 {} 个身份（点「清理同名旧记录」可删旧的那条）", same).into()
+            } else {
+                "".into()
+            },
+        });
+    }
+    win.set_trusted(slint::ModelRc::new(slint::VecModel::from(rows)));
+    win.set_trust_dup_count(store.same_name_stale().len() as i32);
+}
+
+/// 六位码按「3+3」分组显示（`010559` → `010 559`）。
+///
+/// 手机屏上就是分组显示的（「六位码：010 559」），电脑这边跟着分组，用户的视线
+/// 才不用在两种排版之间来回对。只在界面上分组，日志里仍是完整的六位数。
+fn group_sas(code: &str) -> String {
+    let code = code.trim();
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        // 还没拿到码（占位符）或格式意外：原样显示，别自己编一串数字出来。
+        code.to_string()
     }
 }
 
@@ -2331,10 +2392,12 @@ fn main() -> Result<(), slint::PlatformError> {
     // 「发送到手机」小窗：右键推送只弹它，不再把整个接收器主界面弹出来。
     // 三屏：选设备 / 发送中 / 已发送（见 app.slint 的 PushWindow + 上面的 PushRound）。
     let push_win = PushWindow::new()?;
-    // 配对窗口（独立窗口）：6 位码 + 已信任设备列表。
+    // 配对窗口（独立窗口）：**只有** 六位码 + 一行提示 + 一个按钮（见 app.slint）。
     //
     // 为什么不塞进主窗口：主窗口高度是按基线卡死的（设置卡每多一行就把「开始接收」
     // 顶出可视区），所以配对这类"偶尔用一次"的东西一律走独立窗口。
+    // 已信任设备列表**不在这个窗口里**（2026-12-01 用户定的方向）：它在主窗口的
+    // 「设备」页，配对时没人要翻那张表。
     let pair_win = PairWindow::new()?;
     // 6 位配对码的出口：握手线程（等手机确认的那 65 秒里）回调 → 投到 UI 线程显示。
     // 用的是 wire 里**现成的**槽，和命令行 --pair 走同一个出口（不另写一套握手）。
@@ -2342,14 +2405,13 @@ fn main() -> Result<(), slint::PlatformError> {
         let weak = pair_win.as_weak();
         hfx_receiver::pairing::wire::set_sas_reporter(Some(std::sync::Arc::new(
             move |code: &str| {
-                let code = code.to_string();
+                let text = group_sas(code);
                 let weak = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak.upgrade() {
-                        win.set_sas(code.as_str().into());
+                        win.set_sas(text.as_str().into());
                         win.set_phase(0);
                         win.set_status_text("".into());
-                        refresh_trusted(&win);
                         let _ = win.show();
                     }
                 });
@@ -2371,11 +2433,14 @@ fn main() -> Result<(), slint::PlatformError> {
             hfx_receiver::pairing::wire::set_pairing_mode(true);
             hfx_receiver::pairing::wire::request_pairing();
             log::info("[PAIR] 界面上点了「配对手机…」：已打开配对开关并进入配对模式");
+            // 列表在主窗口的「设备」页：每次开配对顺手刷一次（用户可能刚在别处改过文件）
+            if let Some(win) = ui_weak.upgrade() {
+                refresh_trusted(&win);
+            }
             if let Some(win) = pair_weak.upgrade() {
                 win.set_phase(0);
-                win.set_sas("------".into());
+                win.set_sas("--- ---".into());
                 win.set_status_text("".into());
-                refresh_trusted(&win);
                 let _ = win.show();
             }
             // 用户点「配对手机」时多半还没点「开始接收」：顺手把引擎开起来。
@@ -2389,7 +2454,9 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
 
-    // ---- 配对窗口：取消 / 关闭 / 移除 ----
+    // ---- 配对窗口：取消 / 关闭 ----
+    //
+    // 这个窗口只剩这两颗按钮（「已信任设备」的移除与清理搬到主窗口「设备」页了）。
     pair_win.on_cancel_clicked({
         let weak = pair_win.as_weak();
         move || {
@@ -2398,11 +2465,9 @@ fn main() -> Result<(), slint::PlatformError> {
             hfx_receiver::pairing::wire::request_abort();
             log::info("[PAIR] 用户取消配对：已请求 PAIR_ABORT（码 3）");
             if let Some(win) = weak.upgrade() {
-                // 界面上要有**看得见**的结果，不许静默关窗
+                // 界面上要有**看得见**的结果，不许静默关窗；但只给一行（细节在日志里）
                 win.set_phase(2);
-                win.set_status_text(
-                    "已取消配对。已通知手机端（它那边会显示配对已取消）。".into(),
-                );
+                win.set_status_text("已取消配对，已通知手机".into());
             }
         }
     });
@@ -2414,12 +2479,15 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
-    pair_win.on_remove_clicked({
-        let weak = pair_win.as_weak();
+
+    // ---- 「设备」页：已信任设备列表（移除 / 清理同名旧记录）----
+    ui.on_remove_trusted({
+        let ui_weak = ui.as_weak();
         move |index: i32| {
-            let path = hfx_receiver::pairing::wire::pairing_dir()
-                .join(hfx_receiver::pairing::wire::TRUST_FILE);
-            let mut store = hfx_receiver::pairing::trust::TrustStore::load(&path);
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut store = load_trust();
             let entry = store
                 .devices()
                 .get(index as usize)
@@ -2436,19 +2504,111 @@ fn main() -> Result<(), slint::PlatformError> {
                         "[PAIR] 已移除信任设备 {}（记录已从 trusted.json 删除）",
                         name
                     ));
-                    format!(
-                        "已移除 {}。它再连会被拒绝；手机那边仍需在「配对与加密」里清除这条记录。",
-                        name
-                    )
+                    // 一行说清后果就够了：手机那边仍以为配过，得它自己清。
+                    format!("已移除「{}」。手机那边仍需自己清掉这条记录。", name)
                 }
                 Err(e) => {
                     log::warn(&format!("[PAIR] 移除信任设备后写盘失败：{}", e));
-                    format!("移除 {} 失败：写不进 trusted.json（{}）", name, e)
+                    format!("移除「{}」失败：写不进 trusted.json", name)
                 }
             };
-            if let Some(win) = weak.upgrade() {
+            win.set_trust_notice(note.into());
+            refresh_trusted(&win);
+        }
+    });
+
+    // 清理同名旧记录：两步（先摆清单，用户确认才删）。
+    //
+    // 为什么需要它：真机上同一台平板换过身份，电脑里就并排两条「24091RPADC」。
+    // 程序**不自动删**（同名也可能是另一台同型号设备，删错就是数据丢失），
+    // 但得给一个能一键收拾的入口。默认保留每组里「最近用过」的那条，
+    // 规则在 TrustStore::same_name_stale 里，这里只负责把结果原样告诉用户。
+    ui.on_cleanup_trusted({
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let store = load_trust();
+            let stale = store.same_name_stale();
+            if stale.is_empty() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("没有需要清理的记录（每条名字只有一个身份）。".into());
                 refresh_trusted(&win);
-                win.set_status_text(note.as_str().into());
+                return;
+            }
+            let mut lines: Vec<String> = Vec::new();
+            lines.push(format!(
+                "准备删除 {} 条同名旧身份（每组只保留最近用过的那条）：",
+                stale.len()
+            ));
+            for device in &stale {
+                lines.push(format!("· {}", describe_trusted(device)));
+            }
+            // 保留的那几条挤成一行：用户需要知道"留下的是哪个"，但不需要再看一遍时间。
+            let keep: Vec<String> = store
+                .devices()
+                .iter()
+                .filter(|d| stale.iter().any(|s| s.name == d.name))
+                .filter(|d| !stale.iter().any(|s| s.fingerprint == d.fingerprint))
+                .map(|d| format!("{} {}", d.name, hint8(d)))
+                .collect();
+            if !keep.is_empty() {
+                lines.push(format!("保留：{}", keep.join("、")));
+            }
+            win.set_trust_notice("".into());
+            win.set_cleanup_text(lines.join("\n").into());
+            win.set_cleanup_pending(true);
+        }
+    });
+    ui.on_cleanup_confirm({
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut store = load_trust();
+            let stale = store.same_name_stale();
+            if stale.is_empty() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("没有需要清理的记录。".into());
+                refresh_trusted(&win);
+                return;
+            }
+            for device in &stale {
+                store.remove(&device.fingerprint);
+            }
+            let removed_full: Vec<String> = stale.iter().map(describe_trusted_full).collect();
+            let note = match store.save() {
+                Ok(()) => {
+                    log::info(&format!(
+                        "[PAIR] 用户手动清理同名旧记录：删掉 {} 条（{}）",
+                        stale.len(),
+                        removed_full.join("、")
+                    ));
+                    format!("已删除 {} 条同名旧身份。", stale.len())
+                }
+                Err(err) => {
+                    // 内存里删了、盘上没删：必须说清「还在」，不能让用户以为收拾干净了。
+                    log::warn(&format!("[PAIR] 清理同名旧记录后写盘失败：{}", err));
+                    "删除没写进 trusted.json，记录还在。".to_string()
+                }
+            };
+            win.set_cleanup_pending(false);
+            win.set_cleanup_text("".into());
+            win.set_trust_notice(note.into());
+            refresh_trusted(&win);
+        }
+    });
+    ui.on_cleanup_cancel({
+        let ui_weak = ui.as_weak();
+        move || {
+            if let Some(win) = ui_weak.upgrade() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("".into());
             }
         }
     });
@@ -3326,10 +3486,10 @@ fn main() -> Result<(), slint::PlatformError> {
                     if pw.get_phase() == 0 {
                         if connected_devices > 0 {
                             pw.set_phase(1);
-                            pw.set_status_text(
-                                "配对成功，这台设备已加入下面的「已信任设备」。如果这台手机一直开着「配对与加密」，下次启动电脑端仍要点一次「配对手机…」，或者把 config.ini 里的 secure_pairing 改成 1。".into(),
-                            );
-                            refresh_trusted(&pw);
+                            // 结束态只给一行（细则：每次启动仍要点一次「配对手机…」，
+                            // 或者把 config.ini 的 secure_pairing 改成 1 —— 写文档里）。
+                            pw.set_status_text("配对成功".into());
+                            refresh_trusted(&ui);
                             // 配完这一台就不再接受"新设备"：粘住的配对模式关掉，
                             // 否则任何一台陌生手机连上来都会被当成"用户要配它"。
                             // 总开关保持开着（已配对的设备每次连接都要走加密认证）。
@@ -4812,8 +4972,50 @@ fn main() -> Result<(), slint::PlatformError> {
             } else {
                 (55.0 + dev_rows * 46.0 + (dev_rows - 1.0) * 6.0 + 21.0 - PAGE_H).max(0.0)
             };
-            let want_h = PAGE_H
+            // ---- 「设备」页的「已信任的设备」卡 ----
+            //
+            // 高度全部对齐 app.slint 里那张卡（改那边必须回来同步这里）：
+            //   卡 = 上内边距 10 + 标题行 22 + 间距 6 + 分隔线 1 + 间距 6 + 列表 68
+            //        + 间距 6 + 清理按钮行 32 + 下内边距 10 = 161
+            //   清理确认块 = 间距 6 + 清单 54 + 间距 6 + 按钮 32 = 98
+            //   一行结果 = 间距 6 + 文字 20 = 26
+            // 宁可多给几像素也不给少：给多了会被设备页里可拉伸的那张卡吃掉，
+            // 给少了的症状是右侧挂滚动条、卡片下半截要滚才看得见。
+            const TRUST_CARD_H: f32 = 161.0;
+            const TRUST_CLEANUP_H: f32 = 98.0;
+            const TRUST_NOTICE_H: f32 = 26.0;
+            let trust_h = if ui.get_tab() == 1 {
+                TRUST_CARD_H
+                    + if ui.get_cleanup_pending() {
+                        TRUST_CLEANUP_H
+                    } else {
+                        0.0
+                    }
+                    + if ui.get_trust_notice().is_empty() {
+                        0.0
+                    } else {
+                        TRUST_NOTICE_H
+                    }
+            } else {
+                0.0
+            };
+            // 页体矩形（app.slint 的 page-h）也要跟着长：它以前恒等于 PAGE_H，
+            // 于是设备页内容一多就只有滚动条 —— 2026-12-01 加已信任卡的第一版正是
+            // 「卡片下半截要滚才看得见」。设备页需要 PAGE_H + 超出部分，其它页仍是 PAGE_H。
+            let page_h = PAGE_H
+                + if ui.get_tab() == 1 {
+                    dev_grow + trust_h
+                } else {
+                    0.0
+                };
+            if (ui.get_page_h() - page_h).abs() > 0.5 {
+                ui.set_page_h(page_h);
+            }
+            let want_h = page_h
                 + 101.0
+                // 非设备页没有那张卡，但设备页的连接卡片历来会把窗口撑高 ——
+                // 跨页保持一样高是原有行为，别在这里顺带动它。
+                + if ui.get_tab() == 1 { 0.0 } else { dev_grow }
                 + if ui.get_ask_target() { 60.0 } else { 0.0 }
                 + if ui.get_message().is_empty() { 0.0 } else { 26.0 }
                 + if ui.get_notice_text().is_empty() { 0.0 } else { 26.0 }
