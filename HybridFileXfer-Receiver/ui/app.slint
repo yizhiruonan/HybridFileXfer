@@ -1,15 +1,34 @@
 // 多轨快传 · 电脑接收器（Slint / fluent 样式，紧凑版）
+//
+// ============================================================================
+// 动效相关的两个坑（都各花了一次编译才试出来，记在这里省下一个人那两次编译）
+//
+// 1) rotation-angle 在 Slint 1.18 里是**废弃别名**。写在 Rectangle 上会报
+//    "Unknown property rotation-angle in Rectangle"；当前名字是 transform-rotation，
+//    要写 animate transform-rotation { ... } 才有效。Slint 自带的 ChevronExpander
+//    也是这么写的（widgets/common/internal-components.slint:165）。
+//
+// 2) **Path 不支持 transform**（transform-rotation / scale 都不认，报 Unknown property）。
+//    要让箭头转起来，得在 Path 外面套一层空的 Rectangle，把 transform-rotation 与
+//    animate 写在那层上，Path 用 width/height: parent.width/parent.height 填满它。
+//    10x6 的框转 180° 正好把 ▼ 变成 ▲（中心旋转）。
+// ============================================================================
 import { Button, LineEdit, CheckBox, ComboBox, ScrollView, Palette } from "std-widgets.slint";
 
+// ---------------- 主题（明暗） ----------------
+//
 // ---------------- 主题（明暗） ----------------
 //
 // 为什么要有这个 global：以前整个 ui/app.slint 里写死了 250 多处色值，浅色深色只能改代码。
 // 现在所有色值都从这里取，只有一根轴：mode = 0 跟随系统 / 1 浅色 / 2 深色（设置卡里的三档，
 // 存 config.ini，所以冷启动第一帧就是对的）。
 //
-// **浅色支的值是逐字照搬改造前的色值**（每行第二个参数）：老用户升级后看到同一张界面，
-// 不是"调得差不多"，是同一批数字。深色支取 WinUI 3 / Fluent 深色 token（和 Slint fluent 主题
-// 的 styling.slint 里的值对得上），不自己调色。
+// **色值来源：WinUI 3 的令牌，不自己调色。**
+// 取值见 WIN11-THEME.md（从 microsoft-ui-xaml 的 Common_themeresources_any.xaml 抓的），
+// 每个 property 后面标着对应的 WinUI 令牌名 —— 半年后看到 #FBFBFB 能顺着令牌查回去，
+// 而不是当成随手写的数字删掉。带 alpha 的令牌（B3FFFFFF 这种）在这里一律是**合成后的不透明值**：
+// Slint 的色值不参与混合，alpha 必须自己按底色算完（算式见文档第一节）。
+//
 // 跟随系统靠 Palette.color-scheme —— winit 后端会把它填成系统当前明暗（winitwindowadapter.rs:655），
 // 零依赖，系统换主题时实时跟着变。
 export global HfxTheme {
@@ -20,43 +39,59 @@ export global HfxTheme {
 
     out property <bool> dark: mode == 1 ? false : (mode == 2 ? true : system-dark);
 
-    out property <color> text: dark ? #FFFFFF : #000000;
-    out property <color> text-dim: dark ? #FFFFFF : #1A1A1A;
-    out property <color> text-deep: dark ? #FFFFFF : #1F1F1F;
-    out property <color> text-2: dark ? #C7C7C7 : #616161;
-    out property <color> text-2b: dark ? #C7C7C7 : #444444;
-    out property <color> text-2c: dark ? #C7C7C7 : #4A4A4A;
-    out property <color> text-3: dark ? #A6A6A6 : #8A8A8A;
-    out property <color> text-3b: dark ? #A6A6A6 : #9A9A9A;
-    out property <color> text-3c: dark ? #A6A6A6 : #9AA4AE;
-    out property <color> border-strong: dark ? #4A4A4A : #BCBCBC;
-    out property <color> border-strong-2: dark ? #4A4A4A : #D0D0D0;
-    out property <color> border-strong-3: dark ? #4A4A4A : #D7D7D7;
-    out property <color> border-strong-4: dark ? #4A4A4A : #C8C8C8;
-    out property <color> border-strong-5: dark ? #4A4A4A : #C6C6C6;
-    out property <color> border: dark ? #3A3A3A : #E3E3E3;
-    out property <color> border-2: dark ? #3A3A3A : #E5E5E5;
-    out property <color> track: dark ? #3D3D3D : #E6E6E6;
-    out property <color> track-2: dark ? #3D3D3D : #E8E8E8;
-    out property <color> divider-soft: dark ? #383838 : #EDEDED;
-    out property <color> sunken: dark ? #333333 : #EFEFEF;
-    out property <color> sunken-2: dark ? #303030 : #F2F2F2;
-    out property <color> sunken-3: dark ? #202020 : #F3F3F3;
-    out property <color> hover-2: dark ? #383838 : #F0F0F0;
-    out property <color> hover-surface: dark ? #333333 : #F5F5F5;
-    out property <color> page: dark ? #202020 : #F5F5F5;
-    out property <color> page-2: dark ? #242424 : #F7F7F7;
-    out property <color> surface: dark ? #2C2C2C : #FFFFFF;
-    out property <color> surface-alt: dark ? #2A2A2A : #FAFAFA;
-    // 主色（按钮 / 选中 / 进度条）。默认是 WinUI 的强调色；
+    // ---- 文字：TextFillColor* ----
+    // 浅色下 TextFillColorPrimary 是 #E4000000（90% 黑），合成到 #F3F3F3 底上是 #1A1A1A。
+    out property <color> text: dark ? #FFFFFF : #1A1A1A;        // TextFillColorPrimary
+    out property <color> text-dim: dark ? #FFFFFF : #1A1A1A;    // TextFillColorPrimary
+    out property <color> text-deep: dark ? #FFFFFF : #1A1A1A;   // TextFillColorPrimary
+    out property <color> text-2: dark ? #CFCFCF : #5F5F5F;      // TextFillColorSecondary
+    out property <color> text-2b: dark ? #CFCFCF : #5F5F5F;     // TextFillColorSecondary
+    out property <color> text-2c: dark ? #CFCFCF : #5F5F5F;     // TextFillColorSecondary
+    out property <color> text-3: dark ? #9B9B9B : #8A8A8A;      // TextFillColorTertiary
+    out property <color> text-3b: dark ? #9B9B9B : #8A8A8A;     // TextFillColorTertiary
+    out property <color> text-3c: dark ? #9B9B9B : #8A8A8A;     // TextFillColorTertiary
+    // 描边：卡片用 CardStrokeColorDefault，输入框/按钮/进度槽用 ControlStrokeColorDefault
+    out property <color> border-strong: dark ? #3A3A3A : #E4E4E4;   // ControlStrokeColorDefault
+    out property <color> border-strong-2: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-3: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-4: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-5: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border: dark ? #262626 : #ECECEC;          // CardStrokeColorDefault
+    out property <color> border-2: dark ? #262626 : #ECECEC;        // CardStrokeColorDefault
+    out property <color> track: dark ? #3A3A3A : #E4E4E4;           // ControlStrokeColorDefault
+    out property <color> track-2: dark ? #3A3A3A : #E4E4E4;         // ControlStrokeColorDefault
+    out property <color> divider-soft: dark ? #262626 : #ECECEC;    // CardStrokeColorDefault
+    // ---- 底：SolidBackgroundFillColor* / CardBackgroundFillColorDefault ----
+    // 四档底色（Base → Secondary → Tertiary → Quarternary）是 Win11 灰阶的全部依据，
+    // sunken / sunken-2 / sunken-3 / surface-alt / page 这些历史名字都往这四档上归。
+    out property <color> sunken: dark ? #1C1C1C : #EEEEEE;      // SolidBackgroundFillColorSecondary
+    out property <color> sunken-2: dark ? #1C1C1C : #EEEEEE;    // SolidBackgroundFillColorSecondary
+    out property <color> sunken-3: dark ? #202020 : #F3F3F3;    // SolidBackgroundFillColorBase
+    // 悬停：文档只给了 100ms 的时长，没给色值；这里用 Secondary（浅）/ ControlFillColorDefault（深），
+    // 都是在上面这四档里取，不另调色。
+    out property <color> hover-2: dark ? #2E2E2E : #EEEEEE;         // SolidBackgroundFillColorSecondary
+    out property <color> hover-surface: dark ? #2E2E2E : #EEEEEE;   // SolidBackgroundFillColorSecondary
+    out property <color> page: dark ? #202020 : #F3F3F3;        // SolidBackgroundFillColorBase
+    out property <color> page-2: dark ? #282828 : #F9F9F9;      // SolidBackgroundFillColorTertiary
+    out property <color> surface: dark ? #2B2B2B : #FBFBFB;     // CardBackgroundFillColorDefault
+    out property <color> surface-alt: dark ? #282828 : #F9F9F9; // SolidBackgroundFillColorTertiary
+    // 主色（按钮 / 选中 / 进度条）= WinUI 的 AccentFillColorDefault。
+    // 浅色 #0078D4、深色 #4CC2FF 是 Windows 默认蓝/青（WIN11-THEME.md 第三节）；
     // 用户在设置里勾了「使用系统强调色」时，改用 Rust 从注册表读来的系统强调色
     // （已经过对比度护栏调整，保证白字 >= 4.5:1，见 src/bin/accent_win.rs）。
     in-out property <bool> use-accent: false;
     in-out property <color> accent-custom: #005FB8;
-    in-out property <color> accent-hover-custom: #1A6FC4;
-    out property <color> accent: use-accent ? accent-custom : (dark ? #60CDFF : #005FB8);
-    out property <color> accent-2: use-accent ? accent-custom : (dark ? #60CDFF : #0067C0);
-    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #89DFFF : #1A6FC4);
+    in-out property <color> accent-hover-custom: #196FBF;
+    // #0078D4 是**基础强调色**（SystemAccentColor）；填充控件（实心按钮 / 下划线 / 进度条）
+    // 用的是它深一档的派生值 —— Win11 浅色主题下就是 #005FB8，深色主题是 #4CC2FF。
+    // 2026-12-01 与 lead 核对：WIN11-THEME.md 第三节把「基础强调色」和「填充档」混成了一件事，
+    // 先按 #0078D4 铺下去会让实心按钮比 Win11 的按钮浅一档。这里用的是填充档。
+    out property <color> accent: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    out property <color> accent-2: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    // AccentFillColorSecondary（90% 强调色）合成到卡片底 #FBFBFB 上 = 浅 #196FBF / 深 #48B3EA。
+    // 浅：#005FB8 = (0,95,184)；0.9*0+0.1*251=25→#19；0.9*95+0.1*251=111→#6F；0.9*184+0.1*251=191→#BF
+    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #48B3EA : #196FBF);
+    // ---- 语义色：文档（WinUI 令牌表）没有收，沿用 Fluent 的 SystemFillColor 语义档 ----
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
     out property <color> success-2: dark ? #5CB84F : #0E6E0E;
     out property <color> success-bright: dark ? #6CCB5F : #06B025;
@@ -65,7 +100,7 @@ export global HfxTheme {
     out property <color> success-mid-2: dark ? #4A7C40 : #A7E591;
     out property <color> warning: dark ? #FCE100 : #9D5D00;
     out property <color> danger: dark ? #FF99A4 : #C42B1C;
-    out property <color> disabled-fill: dark ? #333333 : #E6E9ED;
+    out property <color> disabled-fill: dark ? #2E2E2E : #EEEEEE;   // ControlFillColorDisabled（文档未收）
 
     // ---- 原生对话框一套（2026-12-01 用户：「改成纯粹的 windows 风格，配色 1:1 套用」）----
     // 数值是 lead 照原生「删除多个项目」框逐像素量的，浅色那一列**别改**：
@@ -80,8 +115,8 @@ export global HfxTheme {
     out property <color> dlg-text: dark ? #FFFFFF : #000000;
     out property <color> dlg-focus: dark ? #4CC2FF : #0078D4;
 
-    // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #60CDFF，白字会糊，
-    // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字（= 现状）。
+    // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #4CC2FF，白字会糊，
+    // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字。
     // 跟着系统强调色时一律白字 —— 强调色已经按"白字 >= 4.5:1"调过，这个组合是验过的
     out property <color> on-accent: use-accent ? #FFFFFF : (dark ? #000000 : #FFFFFF);
 
@@ -600,6 +635,8 @@ component TabItem inherits Rectangle {
     border-radius: 6px;
     // 选中态不铺底色，只有 hover 才给一层很淡的面
     background: ta.has-hover ? HfxTheme.hover-surface : transparent;
+    // 悬停 100ms linear（WIN11-THEME.md 第四节「悬停（按钮/行）」）
+    animate background { duration: 100ms; easing: linear; }
 
     Text {
         width: parent.width;
@@ -612,15 +649,10 @@ component TabItem inherits Rectangle {
         vertical-alignment: center;
     }
 
-    // 选中下划线：居中 28px，贴在标签底边
-    Rectangle {
-        x: (parent.width - 28px) / 2;
-        y: parent.height - 4px;
-        width: 28px;
-        height: 2px;
-        border-radius: 1px;
-        background: root.active ? HfxTheme.accent : transparent;
-    }
+    // 选中下划线**不在这里画**：整排只有一条，挂在标签栏上跟着滑动
+    // （见 AppWindow 标签栏里的 active-underline，200ms decelerate）。
+    // 以前每颗标签自己画一条 28px 的线，切页是「这边灭、那边亮」——
+    // Win11 设置页是滑过去的，这里照它做。
 
     if (root.dot) : Rectangle {
         x: parent.width - 20px;
@@ -711,6 +743,9 @@ export component AppWindow inherits Window {
             root.limit-typed = false;
             root.speed-limit-changed(root.speed-limit-text);
         }
+        // 淡入从 0 开始（tick 负责往上推）。同一帧里页面内容已经换成新的一页，
+        // 所以这里归零 = 新页从透明开始淡入，不会先把新页闪一帧再淡。
+        root.page-fade = 0.0;
     }
     in-out property <string> message: "";
     // 状态卡下面的一行结果提示（取消接收后那句「已保留进度」/「已删除未完成文件」）
@@ -738,6 +773,12 @@ export component AppWindow inherits Window {
     // 纯界面状态，Rust 不读它 —— 窗口高度**不随标签页变**（见 TAB_BASE_H），
     // 所以切页时窗口不会跳，也不需要把「现在在第几页」告诉 Rust。
     in-out property <int> tab: 0;
+    // 页体不透明度：切页那一帧由下面的 changed tab 归零，再由 gui_slint.rs 的 16ms tick
+    // 在 150ms 内按 decelerate 曲线推回 1（WIN11-THEME.md 第四节：内容淡入 150ms，
+    // **不做横向滑动** —— Win11 设置页就是淡入）。
+    // 放在这里而不是用 Slint 的 animate：animate 只能从「旧值」过渡到「新值」，
+    // 而切页是一次 0→1 的复位，Slint 侧没有「先归零再动」的时机。
+    in-out property <float> page-fade: 1;
     // 设置页「更多设置」折叠行展开了没有（端口 / 连接方式 / 启动项）。
     // Rust 要读它算窗口高度（折叠展开后内容会长高）。
     in-out property <bool> more-open: false;
@@ -884,17 +925,17 @@ export component AppWindow inherits Window {
                 spacing: 2px;
                 alignment: start;
 
-                TabItem {
+                tab-recv := TabItem {
                     label: "接收";
                     active: root.tab == 0;
                     clicked => { root.tab = 0; }
                 }
-                TabItem {
+                tab-dev := TabItem {
                     label: "设备";
                     active: root.tab == 1;
                     clicked => { root.tab = 1; }
                 }
-                TabItem {
+                tab-set := TabItem {
                     label: "设置";
                     active: root.tab == 2;
                     // 更新提示搬到了设置页：不给个记号，用户永远看不到「有新版本」。
@@ -902,6 +943,34 @@ export component AppWindow inherits Window {
                     clicked => { root.tab = 2; }
                 }
                 Rectangle { horizontal-stretch: 1; }
+            }
+
+            // 选中下划线：整排**只有一条**，切标签时滑过去（200ms，decelerate
+            // cubic-bezier(0,0,0,1)，WIN11-THEME.md 第四节）。
+            //
+            // 公式 x = 标签.x + (标签.width - 28px) / 2 里两个数各自的来历：
+            //   · 标签.width —— 不是写死的 88，是 TabItem 自己声明的 width: 88px
+            //     （见文件上面的 component TabItem）。标签变宽这里自动跟。
+            //   · 28px       —— 下划线自己的宽度，和改造前每颗标签里那条线**同一个值**
+            //     （原来写的是 width: 28px、x: (parent.width - 28px) / 2）。
+            //     所以居中偏移仍然是 (88-28)/2 = 30，落点和改造前逐像素一致。
+            //   · y —— tab-recv.y + height - 4px，等价于改造前的 parent.height - 4px
+            //     （标签 32 高、线 2 高），只是跟着布局走，不假设标签贴在 y=0。
+            // 结论：这条线**只比改造前多了「中途会动」**，起点终点一个像素没变；
+            // 不写 8 + 90*i 这种「序号乘宽度」，标签宽度 / 间距 / 内边距一改这里不用跟。
+            active-underline := Rectangle {
+                x: root.tab == 0 ? tab-recv.x + (tab-recv.width - 28px) / 2
+                 : root.tab == 1 ? tab-dev.x + (tab-dev.width - 28px) / 2
+                 : tab-set.x + (tab-set.width - 28px) / 2;
+                // 贴在标签底边（标签 32 高、线 2 高 → 上沿 = 32-4）。
+                // 用 tab-recv.y 而不是写死 28px：标签栏 33 高、标签 32 高，
+                // 垂直居中时标签 y 可能不是 0，跟着它算才不会差半像素。
+                y: tab-recv.y + tab-recv.height - 4px;
+                width: 28px;
+                height: 2px;
+                border-radius: 1px;
+                background: HfxTheme.accent;
+                animate x, width { duration: 200ms; easing: cubic-bezier(0, 0, 0, 1); }
             }
 
             Rectangle {
@@ -926,6 +995,9 @@ export component AppWindow inherits Window {
                 Rectangle {
                     height: root.page-h;
                     background: transparent;
+                    // 切页淡入（值由 Rust 每 16ms 推一格，见 page-fade 的注释）。
+                    // 只影响不透明度，不影响任何布局数值。
+                    opacity: root.page-fade;
 
                     // ============ 第 1 页：接收（默认打开） ============
                     if (root.tab == 0) : VerticalLayout {
@@ -1471,17 +1543,26 @@ export component AppWindow inherits Window {
                                         }
                                         // 箭头用 Path 画：字体里没有 ▾ / ▴（Segoe UI + 微软雅黑都没有），
                                         // 直接写字符会画成一个空心小方块，和本仓库「勾选框用 Path 不用 ✓」是同一条理由。
-                                        if (!root.more-open) : Path {
+                                        // 只画 ▼，展开时把它转 180°（就是 ▲）—— 两条 if 换成一条带旋转的
+                                        // Path，才能有 150ms 的转动过程（WIN11-THEME.md：箭头 150ms）。
+                                        // 属性名是 transform-rotation（1.18 里 rotation-angle 是废弃别名，
+                                        // 写在 Rectangle 上会报 Unknown property —— 试过）。
+                                        // 旋转挂在外面这层空 Rectangle 上：Path 本身不支持 transform。
+                                        // 中心旋转，10x6 的框转 180° 正好把 ▼ 变成 ▲，
+                                        // 这就是 Slint 自带 ChevronExpander 的做法（internal-components.slint:165）。
+                                        arrow-box := Rectangle {
                                             width: 10px;
                                             height: 6px;
-                                            commands: "M 0 0 L 10 0 L 5 6 Z";
-                                            fill: HfxTheme.text-3;
-                                        }
-                                        if (root.more-open) : Path {
-                                            width: 10px;
-                                            height: 6px;
-                                            commands: "M 0 6 L 10 6 L 5 0 Z";
-                                            fill: HfxTheme.text-3;
+                                            background: transparent;
+                                            transform-rotation: root.more-open ? 180deg : 0deg;
+                                            animate transform-rotation { duration: 150ms; easing: cubic-bezier(0, 0, 0, 1); }
+
+                                            Path {
+                                                width: parent.width;
+                                                height: parent.height;
+                                                commands: "M 0 0 L 10 0 L 5 6 Z";
+                                                fill: HfxTheme.text-3;
+                                            }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
@@ -1491,72 +1572,86 @@ export component AppWindow inherits Window {
                                     }
                                 }
 
-                                if (root.more-open) : VerticalLayout {
-                                    spacing: 6px;
+                                // 展开 / 收起动效：容器高度 200ms（decelerate）+ 箭头 150ms。
+                                //
+                                // 为什么不是 if：if 是元素被销毁 / 新建，没有「从 0 长到 N」的过程；
+                                // 为什么不写死 90px：高度绑内部布局的 preferred-height，
+                                // 以后再往里加一行，这里不用同步改数字。
+                                // 窗口高度（gui_slint.rs 的 want_h）仍然是「展开就 +90」，
+                                // 那是窗口尺寸，**不参与动画** —— 红线：min-height 是初始尺寸，
+                                // 拿去动它会像 2026-11-29 那次把窗口锁死在 286。
+                                fold := Rectangle {
+                                    clip: true;
+                                    height: root.more-open ? fold-body.preferred-height : 0px;
+                                    animate height { duration: 200ms; easing: cubic-bezier(0, 0, 0, 1); }
 
-                                    HorizontalLayout {
-                                        height: 32px;
-                                        spacing: 10px;
-                                        vertical-stretch: 0;
-                                        Text {
-                                            text: "端口";
-                                            font-size: 12px;
-                                            color: HfxTheme.text-2b;
-                                            vertical-alignment: center;
-                                        }
-                                        // fluent 样式的 LineEdit 自带 min-width: 160px，
-                                        // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
-                                        // 端口号就四位数，110px 足够，底板才不会外溢。
-                                        LineEdit {
-                                            min-width: 110px;
-                                            max-width: 110px;
-                                            text <=> root.port-text;
-                                        }
-                                        Text {
-                                            text: "连接方式";
-                                            font-size: 12px;
-                                            color: HfxTheme.text-2b;
-                                            vertical-alignment: center;
-                                        }
-                                        ComboBox {
-                                            width: 200px;
-                                            model: ["自动发现（USB / 局域网）", "指定 IP"];
-                                            current-index <=> root.mode-index;
-                                        }
-                                        Rectangle { horizontal-stretch: 1; }
-                                    }
+                                    fold-body := VerticalLayout {
+                                        spacing: 6px;
 
-                                    // 指定 IP（仅在指定 IP 模式显示）。
-                                    // 用 if 而不是 visible：visible:false 的元素照样占位。
-                                    if (root.mode-index == 1) : HorizontalLayout {
-                                        height: 32px;
-                                        spacing: 10px;
-                                        vertical-stretch: 0;
-                                        Text {
-                                            text: "IP 地址";
-                                            font-size: 12px;
-                                            color: HfxTheme.text-2b;
-                                            vertical-alignment: center;
+                                        HorizontalLayout {
+                                            height: 32px;
+                                            spacing: 10px;
+                                            vertical-stretch: 0;
+                                            Text {
+                                                text: "端口";
+                                                font-size: 12px;
+                                                color: HfxTheme.text-2b;
+                                                vertical-alignment: center;
+                                            }
+                                            // fluent 样式的 LineEdit 自带 min-width: 160px，
+                                            // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
+                                            // 端口号就四位数，110px 足够，底板才不会外溢。
+                                            LineEdit {
+                                                min-width: 110px;
+                                                max-width: 110px;
+                                                text <=> root.port-text;
+                                            }
+                                            Text {
+                                                text: "连接方式";
+                                                font-size: 12px;
+                                                color: HfxTheme.text-2b;
+                                                vertical-alignment: center;
+                                            }
+                                            ComboBox {
+                                                width: 200px;
+                                                model: ["自动发现（USB / 局域网）", "指定 IP"];
+                                                current-index <=> root.mode-index;
+                                            }
+                                            Rectangle { horizontal-stretch: 1; }
                                         }
-                                        LineEdit {
-                                            horizontal-stretch: 1;
-                                            text <=> root.ip-text;
-                                            placeholder-text: "192.168.1.5";
+
+                                        // 指定 IP（仅在指定 IP 模式显示）。
+                                        // 用 if 而不是 visible：visible:false 的元素照样占位。
+                                        if (root.mode-index == 1) : HorizontalLayout {
+                                            height: 32px;
+                                            spacing: 10px;
+                                            vertical-stretch: 0;
+                                            Text {
+                                                text: "IP 地址";
+                                                font-size: 12px;
+                                                color: HfxTheme.text-2b;
+                                                vertical-alignment: center;
+                                            }
+                                            LineEdit {
+                                                horizontal-stretch: 1;
+                                                text <=> root.ip-text;
+                                                placeholder-text: "192.168.1.5";
+                                            }
+                                        }
+
+                                        CheckBox {
+                                            text: "开机自动启动（登录后最小化运行）";
+                                            checked <=> root.autostart;
+                                            toggled => { root.autostart-toggled(root.autostart); }
+                                        }
+
+                                        CheckBox {
+                                            text: "在右键「发送到」菜单里显示「发送到手机」";
+                                            checked <=> root.sendto;
+                                            toggled => { root.sendto-toggled(root.sendto); }
                                         }
                                     }
-
-                                    CheckBox {
-                                        text: "开机自动启动（登录后最小化运行）";
-                                        checked <=> root.autostart;
-                                        toggled => { root.autostart-toggled(root.autostart); }
-                                    }
-
-                                    CheckBox {
-                                        text: "在右键「发送到」菜单里显示「发送到手机」";
-                                        checked <=> root.sendto;
-                                        toggled => { root.sendto-toggled(root.sendto); }
-                                    }
-                                }
+                                }   // = fold（高度动画 + 裁剪的容器，见上面的注释）
 
                                 // ---- 更新提示（有才出现）----
                                 // 高度 32 = 里面那颗「去下载」自带 Button 的高度（原来是 30，被压 2px）
