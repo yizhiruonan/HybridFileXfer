@@ -264,6 +264,31 @@ pub fn pc_handshake<H: Handshaker>(
     }
 }
 
+/// 手机侧约定好的一行字：`REPLY { err: 4, name: "未开启配对" }` 里的 name。
+///
+/// 只认这四个字（两端照这个对，别各写各的 —— 换措辞就等于这条约定失效，
+/// 电脑会把它当成真·未配对，让用户去点一个点了也没用的按钮）。
+const PAIRING_OFF_NAME: &str = "未开启配对";
+
+/// 「HELLO 已经发出去、对端的 REPLY 一个字节都没来、连接就没了」——这条要单独归因。
+///
+/// 真机现场（2026-12-01 22:03，两侧互信、手机「配对与加密」开关关着，电脑点「配对手机…」）：
+/// 手机走明文老路径，把 PAIR_HELLO 当成垃圾 -> 立刻关连接。电脑这边的现象是
+/// `failed to fill whole buffer` -> `配对失败：Io（错误码 0）` -> 引擎 250ms 后重连，
+/// 21 秒建了 40 次连、一个码都没出，用户完全不知道发生了什么。
+///
+/// 为什么把 Io 折成 PeerClosed 是安全的：走到这一行时 HELLO 已经**写成功**了
+/// （上一行的 write_all 通过），所以这里的 IO 错误只可能有两种来源 —— 对端关连接、
+/// 或者本机 socket 坏了。两者都是「这一轮到此为止」，都不该再以 250ms 的节奏重连。
+/// 真正需要区分「对端拒绝」和「本机超时」的地方在 Timeout（它有自己的错误码 1），
+/// 那个分支原样返回，不受影响。
+fn peer_gone_after_hello(err: PairError) -> PairError {
+    match err {
+        PairError::Io => PairError::PeerClosed,
+        other => other,
+    }
+}
+
 fn run<H: Handshaker>(
     io: &mut H,
     identity: &Identity,
@@ -299,9 +324,10 @@ fn run<H: Handshaker>(
     ));
 
     // ---- 第二步：REPLY（A1 下半段） ----
-    let reply = match next_message(io)? {
-        Incoming::Reply(raw) => raw,
-        _ => return Err(PairError::BadRecord),
+    let reply = match next_message(io) {
+        Ok(Incoming::Reply(raw)) => raw,
+        Ok(_) => return Err(PairError::BadRecord),
+        Err(err) => return Err(peer_gone_after_hello(err)),
     };
     crate::log::debug(&format!(
         "配对：收到 PAIR_REPLY（对端「{}」，err={}）",
@@ -310,6 +336,22 @@ fn run<H: Handshaker>(
     if reply.value.err != ERR_NONE {
         // 手机明确说了不继续（例如它已经有一个 PendingPairing，回 PE_BUSY）：
         // 此时它不会再看我们后面发的任何东西，直接按它给的码收尾。
+        //
+        // 例外：`err=4`（PE_UNKNOWN_DEVICE）+ name=「未开启配对」是两端约定的
+        // 「手机没开配对开关」专用应答（2026-12-01 与 android-pair 对齐）。
+        // 为什么借用 4：老版本电脑也认识这个码（未配对），所以新手机回给老电脑
+        // 不会崩；而新电脑靠 name 这一句把它和真·未配对分开 —— 真·未配对的
+        // 处置是「点电脑上的配对手机…」，这条的处置是「去手机上打开开关」，
+        // 两句话不能混（混了就是把用户引到错误的一侧去操作）。
+        if reply.value.err == PairError::UnknownDevice.code()
+            && reply.value.name.contains(PAIRING_OFF_NAME)
+        {
+            crate::log::info(&format!(
+                "配对：手机回「{}」（err=4）—— 它的「配对与加密」开关是关的",
+                reply.value.name
+            ));
+            return Err(PairError::PeerClosed);
+        }
         return Err(PairError::from_code(reply.value.err));
     }
 
@@ -1042,6 +1084,29 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, PairError::Version);
         let _ = handle.join();
+    }
+
+    /// HELLO 发出去之后对端就没了：只有 `Io` 折成 `PeerClosed`，别的错误原样保留。
+    ///
+    /// 为什么这条边界值得钉：把 `Timeout` 也折进去，就等于把「本机预算到了」（对端还在
+    /// 等用户点头）说成「手机没开配对」—— 用户会去关一个本来就开着的开关，而真正的
+    /// 问题是那 65 秒的等待。反过来漏掉 `Io`，就回到今天现场那样：每 250ms 重连一次。
+    #[test]
+    fn only_io_after_hello_becomes_peer_closed() {
+        assert_eq!(peer_gone_after_hello(PairError::Io), PairError::PeerClosed);
+        assert_eq!(
+            peer_gone_after_hello(PairError::Timeout),
+            PairError::Timeout,
+            "本机超时不是「手机没开配对」"
+        );
+        assert_eq!(
+            peer_gone_after_hello(PairError::UserDeclined),
+            PairError::UserDeclined
+        );
+        assert_eq!(
+            peer_gone_after_hello(PairError::Version),
+            PairError::Version, "版本不一致有自己的码 9，不许被吞掉"
+        );
     }
 
     /// flags 的 bit0 必须如实反映模式：门禁靠它区分"用户在场"和"自动重连"。

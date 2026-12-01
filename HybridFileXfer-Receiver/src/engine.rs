@@ -301,6 +301,13 @@ fn refused_headline(err: &std::io::Error) -> &'static str {
         tr("本机开着配对，这台设备没配过", "pairing is on but this device is not paired")
     } else if crate::pairing::wire::is_user_cancelled(err) {
         tr("已取消配对", "pairing was cancelled")
+    } else if crate::pairing::wire::is_peer_not_in_pairing(err) {
+        // 电脑在配对模式、手机没进配对（开关关着是常见情况）：这不是「未配对」，
+        // 那句日志抬头会把人引到错误的方向（去点「配对手机…」，可他已经点了）。
+        tr(
+            "手机没有进入配对（它的「配对与加密」开关多半是关的）",
+            "the phone did not enter pairing (its pairing switch is probably off)",
+        )
     } else {
         tr(
             "无线连接被手机拒绝（未配对）",
@@ -341,6 +348,12 @@ enum Attempt {
     Blocked,
 }
 
+/// 连续几次「连上后立刻断开」就停手给结论（见 `AdbCycle::handshake_fails`）。
+///
+/// 三次配合外面的退避（1s→2s→4s）大约是 7 秒：足够排除一次网络抖动，
+/// 又不会让用户在「配对手机…」窗口前干等。
+const HANDSHAKE_FAIL_LIMIT: u32 = 3;
+
 struct AdbCycle {
     fresh_sent_for: Option<String>,
     last_ensure: Instant,
@@ -370,6 +383,13 @@ struct AdbCycle {
     app_launch_fails: u32,
     /// 「请在手机上打开 App」这句提示已经发给界面了吗（避免每 10 秒重刷一遍）
     app_hint_shown: bool,
+    /// 连续几次「TCP 连上了、但交换没说几句就断」。
+    ///
+    /// 为什么要单独数：`ConnectionRefused`（手机端服务还没 listen）是**建连阶段**的事，
+    /// 值得在 3 秒窗口里每 250ms 再敲一次门；而「连上了又断」敲多少次都是同一句话。
+    /// 真机 2026-12-01 22:03（电脑在配对模式、手机「配对与加密」关着）就是后者：
+    /// 21 秒建了 40 次连、一个配对码都没出，用户什么都没看到。攒到 3 次就给结论并停手。
+    handshake_fails: u32,
 }
 
 impl AdbCycle {
@@ -388,6 +408,7 @@ impl AdbCycle {
             last_app_launch: None,
             app_launch_fails: 0,
             app_hint_shown: false,
+            handshake_fails: 0,
         }
     }
 
@@ -566,6 +587,7 @@ impl AdbCycle {
                     self.connected_once = true;
                     self.stop_notice_shown = false;
                     self.start_fails = 0;
+                    self.handshake_fails = 0;
                     self.app_launch_fails = 0;
                     self.app_hint_shown = false;
                     report_connected(&session, on_state);
@@ -603,7 +625,31 @@ impl AdbCycle {
                         return Attempt::Blocked;
                     }
                     last_error = Some(e.to_string());
-                    if Instant::now() >= deadline
+                    // 「连不上」和「连上了、没说几句就断」是两件事，重试节奏必须分开：
+                    //   * 前者（ConnectionRefused）多半是刚插上线、手机端服务还要一两百
+                    //     毫秒才 listen，值得在这个 3 秒窗口里每 250ms 再敲一次门；
+                    //   * 后者每 250ms 重敲一次不会变好，只会把日志刷成瀑布，而且每敲一次
+                    //     手机端都要从头走一遍连接流程。真机 2026-12-01 22:03：电脑在配对
+                    //     模式、手机没开「配对与加密」，21 秒 40 条建连、0 个配对码。
+                    let connect_stage = e.kind() == std::io::ErrorKind::ConnectionRefused;
+                    if !connect_stage {
+                        self.handshake_fails += 1;
+                        // 连续三次「连上了又断」：这已经不是抖动，是有东西一直在拒绝
+                        // （最常见的就是两端配对开关不一致）。给一句人话然后停手 ——
+                        // 和 PermissionDenied 同等处置，别再靠退避无限试探。
+                        if self.handshake_fails >= HANDSHAKE_FAIL_LIMIT && crate::pairing::enabled()
+                        {
+                            let message = crate::pairing::wire::pairing_off_message();
+                            log::warn(&format!(
+                                "{}（连续 {} 次连上后立刻断开，最后一次：{}）",
+                                message, self.handshake_fails, e
+                            ));
+                            on_state(EngineState::Blocked(message));
+                            return Attempt::Blocked;
+                        }
+                    }
+                    if !connect_stage
+                        || Instant::now() >= deadline
                         || !sleep_unless_stopped(stop, Duration::from_millis(250))
                     {
                         break;

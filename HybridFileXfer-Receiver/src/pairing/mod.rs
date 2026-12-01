@@ -92,13 +92,24 @@ pub enum PairError {
     TooManyAttempts,
     BadRecord,
     Version,
+    /// 本机判定（**不上线**）：配对请求发出去之后，对端一个字节都没回就把连接关了。
+    ///
+    /// 为什么单列一项：手机配对开关关着时走的是明文老路径，它把 `PAIR_HELLO` 当垃圾，
+    /// 直接关连接；电脑这边只看到 `failed to fill whole buffer`，折成 `Io（码 0）` 之后
+    /// 引擎把它当"可以再试"，于是每 250ms 重连一次（真机 2026-12-01 22:03：21 秒 40 次）。
+    /// 归成这一项之后，`wire::to_io_error` 会把它翻成 `PermissionDenied`，引擎据此
+    /// **当次停手**并给用户一句人话（见 `wire::pairing_off_message`）。
+    ///
+    /// `code()` 仍然是 0（和 `Io` 同一个上线字节）：319 的错误码表只到 9，手机端没有
+    /// 这一项，凭空多一个码只会让它把我们的 ABORT 当成 `BadRecord`。
+    PeerClosed,
 }
 
 impl PairError {
     /// 上线用的错误码（文档 §5.8 的表）。
     pub fn code(self) -> u8 {
         match self {
-            PairError::Io => 0,
+            PairError::Io | PairError::PeerClosed => 0,
             PairError::Timeout => 1,
             PairError::UserDeclined => 2,
             PairError::BadSignature => 3,
@@ -115,6 +126,7 @@ impl PairError {
     pub fn msg_zh(self) -> &'static str {
         match self {
             PairError::Io => "本机读写错误",
+            PairError::PeerClosed => "手机没有开启「配对与加密」（两端开关不一致）",
             PairError::Timeout => "配对超时，请重新连接",
             PairError::UserDeclined => "已取消配对",
             PairError::BadSignature => "对方身份校验失败（可能有人在冒充）",

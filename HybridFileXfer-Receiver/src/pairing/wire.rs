@@ -553,7 +553,10 @@ fn to_io_error(err: PairError) -> io::Error {
         | PairError::Revoked
         | PairError::UserDeclined
         | PairError::TooManyAttempts
-        | PairError::SasMismatch => io::ErrorKind::PermissionDenied,
+        | PairError::SasMismatch
+        // 手机没进配对（它把 PAIR_HELLO 当垃圾直接关了连接）：重试一万次也是同一件事，
+        // 和未配对/被吊销同属「对端的明确决定」，引擎据此当次停手。
+        | PairError::PeerClosed => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::InvalidData,
     };
     // 四种原因的文案必须分得开（用户照着做的动作完全不同）：
@@ -570,6 +573,8 @@ fn to_io_error(err: PairError) -> io::Error {
             err.msg_zh(),
             err.code()
         ),
+        // 这条已经是给用户看的人话（含该点哪儿），不套「安全配对未通过」那层模板。
+        PairError::PeerClosed => pairing_off_message(),
         _ => format!("安全配对未通过：{}（PE {}）", err.msg_zh(), err.code()),
     };
     io::Error::new(kind, text)
@@ -601,7 +606,10 @@ pub fn is_user_cancelled(err: &io::Error) -> bool {
 
 /// 这条错误有没有自带的、给用户看的动作句（有就原样显示，别套模板）。
 pub fn has_actionable_message(err: &io::Error) -> bool {
-    is_pairing_required(err) || is_unpaired_device(err) || is_user_cancelled(err)
+    is_pairing_required(err)
+        || is_unpaired_device(err)
+        || is_user_cancelled(err)
+        || is_peer_not_in_pairing(err)
 }
 
 /// 「对端要求配对、本端没开」这条死路给用户看的话。
@@ -628,6 +636,33 @@ pub fn pairing_required_message(peer_version: i32) -> String {
          若手机端其实没开这个开关，请把这条日志发给我们）",
         peer_version
     )
+}
+
+/// 「手机没开「配对与加密」」这条死路给用户看的话（和 `pairing_required_message` 是镜像关系）。
+///
+/// 镜像是哪张：那张说的是「手机开着配对、电脑没开」；这张说的是「电脑在配对模式、
+/// 手机没开」—— 两端开关不一致时永远配不上。
+///
+/// **这句话是两端约定好的**（2026-12-01 与 android-pair 对齐），手机侧新固件会在
+/// 认出 `PAIR_HELLO` 之后回一条 `REPLY { err: 4, name: "未开启配对" }`；
+/// 老固件不会回这条（它把 `PAIR_HELLO` 当前 4 个字节读成限速值，抛异常直接关连接），
+/// 所以电脑侧同时保留「对端一个字节都没回就关了连接」这条判据（见
+/// `handshake::peer_gone_after_hello`），两种现象都归到同一句话上。
+///
+/// 为什么必须给出**开关**这条线索：真机上用户看到的是「配对失败」（码 0），
+/// 而他能做的两件事（打开手机开关 / 关掉电脑的 secure_pairing）一个字都没被提示过。
+pub fn pairing_off_message() -> String {
+    "手机没有开启「配对与加密」，请先在手机上打开这个开关再配对".to_string()
+}
+
+/// 这条 io 错误是不是上面那句「手机没开配对」。
+///
+/// 引擎用它把「对端的明确决定」和普通的未配对被拒分开：前者要原样显示那句话，
+/// 因为里面写了该去手机上点哪个开关。判据只认开头那几个字（两端约定的句子），
+/// 别的 `PermissionDenied`（真·未配对 / 被吊销 / 用户取消）不受影响。
+pub fn is_peer_not_in_pairing(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::PermissionDenied
+        && err.to_string().starts_with("手机没有开启「配对与加密」")
 }
 
 /// 这条 io 错误是不是上面那句「对端要求配对」。
@@ -1652,6 +1687,184 @@ mod tests {
         assert!(!received.is_empty(), "手机侧一个字节都没收到");
         let saved = TrustStore::load(&dir.join(TRUST_FILE));
         assert!(saved.is_trusted(&phone_fp), "重新配对成功却没写进信任表");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- 「手机没开配对」：今天两次撞到的现场（2026-12-01 13:50 / 22:03） ----
+
+    /// 手机侧：**收到 HELLO 之后一声不吭把连接关掉**。
+    ///
+    /// 这是今天真机上发生的事（老固件）：配对开关关着时配对段整个不参与，它把
+    /// `PAIR_HELLO` 的前 4 个字节当「限速值」读 → implausible → 抛异常 → 关连接，
+    /// 一个字节都不回。电脑这边只看到 `failed to fill whole buffer`。
+    fn phone_hangs_up_after_hello(listener: TcpListener) -> thread::JoinHandle<Vec<u8>> {
+        thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            {
+                let mut recorded = RecordingStream {
+                    inner: sock.try_clone().unwrap(),
+                    received: &mut received,
+                };
+                let _ = message::read_message(&mut recorded);
+            }
+            // drop 就是 FIN：电脑那边读到的必须是 UnexpectedEof。
+            drop(sock);
+            received
+        })
+    }
+
+    /// 手机侧：回一条 `REPLY { err, name }` 然后关连接（新固件的两端约定走这条）。
+    fn phone_replies_then_closes(
+        listener: TcpListener,
+        phone: Identity,
+        err: u8,
+        name: &'static str,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let rng = SystemRandom::new();
+            if !matches!(
+                message::read_message(&mut sock),
+                Ok(super::super::message::Incoming::Hello(_))
+            ) {
+                return;
+            }
+            let (_, eph_public) = super::super::ecdh::generate(&rng).unwrap();
+            let reply = super::super::message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone.public(),
+                nonce: [0x5au8; super::super::message::NONCE_LEN],
+                name: name.to_string(),
+                err,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            sock.flush().unwrap();
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        })
+    }
+
+    /// 两侧互信 + 电脑点「配对手机…」，而手机没开「配对与加密」—— 今天两次撞到的现场。
+    ///
+    /// 老固件只会关连接，电脑这边看到 `failed to fill whole buffer`；它以前被折成
+    /// `Io（码 0）`，引擎当「可以再试」，于是每 250ms 建一次连（21 秒 40 条、0 个码）。
+    /// 要求：这必须是一条**结论** —— `PermissionDenied`（引擎据此当次停手）+ 一句人话。
+    #[test]
+    fn peer_hanging_up_on_hello_is_a_conclusion_not_a_retry() {
+        let _serial = pair_serial();
+        let dir = temp_dir("hangup");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        // 两侧互信：这台手机本来就在电脑的信任表里（现场就是这样，而且它证明这条
+        // 判断与「配没配过」无关 —— 触发条件是两端开关不一致，不是没配对）。
+        let mut trust = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+        trust.add(*phone.fingerprint(), "Pixel-Wire", 1);
+        trust.save().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = phone_hangs_up_after_hello(listener);
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let device = "192.168.3.106:5740";
+        let err = intercept_at(
+            &mut io,
+            device,
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "对端已经把门关上了，引擎必须据此停手，不能再按 250ms 去敲门：{}",
+            err
+        );
+        assert!(is_peer_not_in_pairing(&err), "文案要能被引擎认出来：{}", err);
+        assert_eq!(
+            err.to_string(),
+            pairing_off_message(),
+            "两端约定的那句话，一个字都不许改"
+        );
+        // 叫停必须落在这台设备上（后续连接一个字节都不发），别的地址不受牵连。
+        assert!(pairing_stopped_message(device).is_some(), "没有记住「这台已停」");
+        assert!(pairing_stopped_message("192.168.3.107:5740").is_none());
+        clear_pairing_stopped();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 新固件按约定回 `err=4` + name=「未开启配对」：同一条结论，也必须停手。
+    #[test]
+    fn peer_reply_pairing_off_is_the_agreed_conclusion() {
+        let _serial = pair_serial();
+        let dir = temp_dir("reply-off");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = phone_replies_then_closes(listener, phone, 4, "未开启配对");
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let err = intercept_at(
+            &mut io,
+            "192.168.3.108:5740",
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(err.to_string(), pairing_off_message());
+        clear_pairing_stopped();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 真·未知设备回的也是 `err=4`：**不能被上面的新判断吃掉**。
+    ///
+    /// 两种处置完全不同：这一条要用户「在电脑上点『配对手机…』」，而上一条要用户
+    /// 「去手机上打开开关」。混了就是把用户引到错的一侧去操作。
+    #[test]
+    fn plain_unknown_device_reply_keeps_its_meaning() {
+        let _serial = pair_serial();
+        let dir = temp_dir("reply-unknown");
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = phone_replies_then_closes(listener, phone, 4, "Pixel-Wire");
+        let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let err = intercept_at(
+            &mut io,
+            "192.168.3.109:5740",
+            Gate {
+                enabled: true,
+                mode: Mode::RequestPairing,
+            },
+            PAIR_MIN_VERSION,
+            Duration::from_secs(10),
+            &dir,
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(!is_peer_not_in_pairing(&err), "真·未配对不许被说成手机没开开关：{}", err);
+        assert!(
+            is_unpaired_device(&err),
+            "真·未配对要继续按老语义处理（教用户点电脑上的『配对手机…』）：{}",
+            err
+        );
+        assert!(err.kind() == io::ErrorKind::PermissionDenied);
+        clear_pairing_stopped();
         let _ = fs::remove_dir_all(&dir);
     }
 
