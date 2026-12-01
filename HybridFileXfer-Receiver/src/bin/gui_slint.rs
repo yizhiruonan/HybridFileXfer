@@ -2484,7 +2484,7 @@ fn main() -> Result<(), slint::PlatformError> {
             apply_system_accent(&ui, "启动");
         } else {
             log::info(
-                "[ACCENT] 启动：使用系统强调色=关（主色用品牌蓝 #005FB8 浅色 / #60CDFF 深色）",
+                "[ACCENT] 启动：使用系统强调色=关（主色用 Win11 默认强调蓝 AccentFillColorDefault：#0078D4 浅色 / #4CC2FF 深色）",
             );
         }
     }
@@ -3138,6 +3138,10 @@ fn main() -> Result<(), slint::PlatformError> {
         #[cfg(windows)]
         let push_state_tick = Arc::clone(&push_state);
 
+        // 切页淡入的起点（None = 没在淡入）。由下面那条 16ms Timer 独占读写，
+        // 所以用 Rc<RefCell> 而不是 Cell：Timer 的闭包是 move 进去的，要共享同一份。
+        let fade_start: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
+
         // 16ms = 60Hz，和原生复制对话框一个节拍。
         //
         // 历史是 150ms（6.7fps）—— 用户直接说「进度一卡一卡的，黑的速率线也卡」。
@@ -3153,6 +3157,28 @@ fn main() -> Result<(), slint::PlatformError> {
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
             let tick_t0 = std::time::Instant::now();
             let Some(ui) = ui_weak.upgrade() else { return };
+            // ---- 切页淡入（150ms）----
+            // app.slint 的 changed tab 把 page-fade 归零，这里每帧把它往 1 推一格。
+            // 曲线 cubic-bezier(0,0,0,1)（WIN11-THEME.md 第四节「标签页切换（内容）」）：
+            // 两个控制点是 (0,0)/(0,1)，所以 x(t)=t³、y(t)=3t²-2t³；
+            // 拿到进度 p 先开三次根得到 t，再算 y。这就是 decelerate 的准确值，
+            // 不是「大概减个速」。
+            // 只写 opacity 一个属性，不碰任何布局数值；推满了就把计时器清掉，之后不再每帧写。
+            {
+                let f = ui.get_page_fade();
+                let mut slot = fade_start.borrow_mut();
+                if f < 1.0 {
+                    let t0 = *slot.get_or_insert_with(std::time::Instant::now);
+                    let p = (t0.elapsed().as_secs_f32() / 0.150).min(1.0);
+                    let t = p.cbrt();
+                    ui.set_page_fade((3.0 * t * t - 2.0 * t * t * t).clamp(0.0, 1.0));
+                    if p >= 1.0 {
+                        *slot = None;
+                    }
+                } else if slot.is_some() {
+                    *slot = None;
+                }
+            }
             // ---- 取消确认框：独立窗口，跟着「哪个传输窗口的 cancel-ask」弹/收 ----
             // 传完 / 已经取消 / 用户选了任意一项 → 状态位被清掉 → 这里把窗口收起来。
             if let Some(aw) = ask_weak.upgrade() {
