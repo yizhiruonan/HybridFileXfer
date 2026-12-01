@@ -2297,6 +2297,50 @@ fn group_sas(code: &str) -> String {
     }
 }
 
+// ---- 标题栏配色（DWM）----
+//
+// 标题栏归 DWM 画，Slint 一行都管不到。两件事都得由 Rust 告诉它：
+//   ① 深还是浅（DWMWA_USE_IMMERSIVE_DARK_MODE，见 tray_win::set_titlebar_dark）；
+//   ② **具体哪种颜色**（DWMWA_CAPTION_COLOR = 35，Win11 22000+，见 tray_win::set_caption_color）。
+//
+// 只做 ① 不做 ② 的后果（2026-12-01 用户报的就是这个）：浅色模式下标题栏是系统纯白
+// #FFFFFF，正文是 Win11 基色 #F3F3F3，并排放着就是「灰底 + 一条白标题栏」，
+// 用户原话「窗口标题和背景色同色」。
+//
+// 颜色必须等于**该窗口自己的正文本色**：给白底小窗配灰标题栏，和给灰底窗口配白标题栏
+// 一样刺眼。所以这张表对着 app.slint 里每个窗口的 background 写 ——
+// HfxTheme.sunken-3 = 浅 #F3F3F3 / 深 #202020，HfxTheme.surface = 浅 #FFFFFF / 深 #2C2C2C。
+// 改那两个 token 的时候必须回来同步这里（这里是 Rust，读不到 Slint 的 token）。
+fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 5] {
+    // 主窗口正文是 sunken-3（#F3F3F3 / #202020）→ 标题栏用同一个值。
+    let sunken = if dark { (0x20, 0x20, 0x20) } else { (0xF3, 0xF3, 0xF3) };
+    // 原生对话框：标题栏 #F1F3F9，比主体 #F0F0F0 略偏蓝一档 —— **原生就是这样**，
+    // 别"顺手统一"成同色（lead 照原生「删除多个项目」框逐像素量的）。
+    let dlg = if dark { (0x2B, 0x2B, 0x2B) } else { (0xF1, 0xF3, 0xF9) };
+    // 发送到手机小窗没跟着改原生风格，正文还是 surface（#FFFFFF / #2C2C2C）。
+    let surface = if dark { (0x2C, 0x2C, 0x2C) } else { (0xFF, 0xFF, 0xFF) };
+    [
+        (WINDOW_TITLE, sunken),
+        // 配对窗口 / 取消确认框：原生对话框主体色 dlg-bg
+        ("配对手机", dlg),
+        ("取消接收", dlg),
+        ("取消发送", dlg),
+        ("发送到手机", surface),
+    ]
+}
+
+/// 给一扇窗画标题栏：深色开关 + 标题栏/边框颜色。
+///
+/// 找不到窗口就安静返回（小窗还没建、或者已经销毁）；
+/// 老系统上 DWM 会拒绝 35 号属性，`set_caption_color` 内部静默跳过 —— 美化失败不该影响开窗。
+fn paint_window_frame(title: &str, dark: bool, color: (u8, u8, u8)) {
+    let Some(hwnd) = tray_win::find_window_titled(title) else {
+        return;
+    };
+    tray_win::set_titlebar_dark(hwnd, dark);
+    tray_win::set_caption_color(hwnd, color.0, color.1, color.2);
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -2665,9 +2709,29 @@ fn main() -> Result<(), slint::PlatformError> {
     // Slint 没有单独的"启动窗口背景"，根 Rectangle 就是第一帧，所以布局前设好就不闪。
     {
         let theme = ui.global::<HfxTheme>();
-        theme.set_mode(state.lock().unwrap().config.theme_mode as i32);
+        let mode = state.lock().unwrap().config.theme_mode as i32;
+        theme.set_mode(mode);
         // 让 Slint 自带控件（输入框 / 下拉）也进入同一档明暗；global 没有 init 回调，只能这里喊一声
         theme.invoke_sync_palette();
+        // **每个窗口各有一份 global**：配对窗口 / 取消确认框 / 发送小窗都是独立创建的 Window，
+        // 它们自己的 HfxTheme.mode 还是默认 0（跟随系统）。只设主窗口那一个的话，
+        // 应用内选深色时这几个小窗仍是浅色 —— 2026-12-01 实测：配对窗口正文在深色下
+        // 还是 #F3F3F3。
+        {
+            let t = pair_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
+        {
+            let t = ask_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
+        {
+            let t = push_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
     }
     // 系统强调色：同样必须在窗口显示前设好，否则第一帧是品牌蓝、随后跳色。
     {
@@ -2725,15 +2789,17 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         });
     }
-    // 标题栏是 DWM 画的，Slint 管不到；不特意告诉它"用深色"，就会是"深色界面 + 白标题栏"。
+    // 标题栏是 DWM 画的，Slint 管不到：不告诉它用深色，就是「深色界面 + 白标题栏」；
+    // 不告诉它具体颜色，浅色模式下是纯白 #FFFFFF，而正文是 Win11 基色 #F3F3F3，
+    // 又变成「灰底 + 白标题栏」。所以深色开关和颜色两样都要设，见 paint_window_frame。
     // 刚 show 的时候 hwnd 可能还没建好，所以先延时补一次。
     {
         let weak = ui.as_weak();
         let apply = move || {
             if let Some(ui) = weak.upgrade() {
                 let dark = ui.global::<HfxTheme>().get_dark();
-                if let Some(hwnd) = tray_win::find_window_titled(WINDOW_TITLE) {
-                    tray_win::set_titlebar_dark(hwnd, dark);
+                for (title, color) in window_frames(dark) {
+                    paint_window_frame(title, dark, color);
                 }
             }
         };
@@ -3161,10 +3227,33 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
-        // 用户在下拉里换了明暗：界面立刻重绑颜色（HfxTheme 是全局的，
-        // 主窗口、传输窗口、取消确认框、发送小窗一起变），这里只负责存盘。
+        // 用户在下拉里换了明暗：界面立刻重绑颜色。
+        //
+        // 注意：HfxTheme **不是**进程级单例，而是每个 Window 根各一份 ——
+        // 主窗口那份改完，配对窗口 / 取消确认框 / 发送小窗仍停在原来的明暗上
+        // （2026-12-01 实测：应用内切深色，配对窗口正文还是浅色 #F3F3F3）。
+        // 所以这里要把另外三个窗口的 global 一起设一遍。
         let st = Arc::clone(&state);
+        let pair_theme = pair_win.as_weak();
+        let ask_theme = ask_win.as_weak();
+        let push_theme = push_win.as_weak();
         ui.global::<HfxTheme>().on_appearance_changed(move |mode| {
+            let mode = mode.clamp(0, 2) as i32;
+            if let Some(w) = pair_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
+            if let Some(w) = ask_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
+            if let Some(w) = push_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
             let mut s = st.lock().unwrap();
             s.config.theme_mode = mode.clamp(0, 2) as u8;
             let path = s.config_path.clone();

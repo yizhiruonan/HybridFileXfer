@@ -54,6 +54,30 @@ pub fn set_titlebar_dark(hwnd: HwndVal, dark: bool) {
     }
 }
 
+/// 给「Windows 自己画的标题栏」上色（Win11 的 DWMWA_CAPTION_COLOR）。
+///
+/// 为什么要它：上面那个 `set_titlebar_dark` 只决定标题栏用**深色的系统色**还是
+/// **浅色的系统色**，具体是哪种灰由系统说了算 —— 浅色模式下就是纯白 #FFFFFF，
+/// 而我们的窗口正文是 Win11 基色 #F3F3F3，并排放着就是「灰底 + 一条白标题栏」，
+/// 用户一眼就看见那道白条（2026-12-01 用户原话：「窗口标题和背景色同色」）。
+/// 要让两者同色只能自己指定。
+///
+/// 属性号：DWMWA_BORDER_COLOR = 34，DWMWA_CAPTION_COLOR = 35（Win11 22000+）。
+/// **老系统（Win10）上这两个属性会返回失败**：静默跳过，标题栏保持系统默认，
+/// 绝不因为一个美化把开窗流程搞崩。
+///
+/// 注意 DWM 收的是 COLORREF：0x00BBGGRR（低字节是 R），和 0xRRGGBB 正好反着 ——
+/// 直接传 RGB 会得到蓝红互换的标题栏（#F3F3F3 / #202020 这种灰看不出，
+/// 换成有彩色就立刻露馅），所以这里按 COLORREF 拼。
+pub fn set_caption_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
+    let color: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+    let ptr = &color as *const u32 as *const std::ffi::c_void;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 35, ptr, 4);
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+    }
+}
+
 // windows-sys 0.59 没有导出 RegisterClassW，自己声明
 #[link(name = "user32")]
 extern "system" {

@@ -67,6 +67,19 @@ export global HfxTheme {
     out property <color> danger: dark ? #FF99A4 : #C42B1C;
     out property <color> disabled-fill: dark ? #333333 : #E6E9ED;
 
+    // ---- 原生对话框一套（2026-12-01 用户：「改成纯粹的 windows 风格，配色 1:1 套用」）----
+    // 数值是 lead 照原生「删除多个项目」框逐像素量的，浅色那一列**别改**：
+    // 主体 #F0F0F0 / 按钮填充 #FDFDFD / 按钮描边 #D0D0D0 / 默认按钮焦点环 #0078D4 / 正文 #000000。
+    // 标题栏 #F1F3F9 和主体**不是同色**（原生就这样，别"顺手统一"）——
+    // 它由 Rust 用 DWMWA_CAPTION_COLOR 画，见 gui_slint.rs 的 window_frames。
+    // 深色列是按 Win11 暗色对话框取的对应档，只为不让深色下突然冒出一块白。
+    out property <color> dlg-bg: dark ? #202020 : #F0F0F0;
+    out property <color> dlg-btn-fill: dark ? #2B2B2B : #FDFDFD;
+    out property <color> dlg-btn-fill-hover: dark ? #323232 : #F5F5F5;
+    out property <color> dlg-btn-border: dark ? #3A3A3A : #D0D0D0;
+    out property <color> dlg-text: dark ? #FFFFFF : #000000;
+    out property <color> dlg-focus: dark ? #4CC2FF : #0078D4;
+
     // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #60CDFF，白字会糊，
     // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字（= 现状）。
     // 跟着系统强调色时一律白字 —— 强调色已经按"白字 >= 4.5:1"调过，这个组合是验过的
@@ -220,6 +233,53 @@ component AskButton inherits Rectangle {
     ta := TouchArea { clicked => { root.clicked(); } }
 }
 
+// 纯 Windows 原生风格的按钮（原生「删除多个项目」框里那种）。
+//
+// 为什么新做一个而不是改 AskButton：AskButton 是应用自己那套（32 高、13px、默认项加粗），
+// 主窗口各处都在用。对话框要的是**原生**：26 高、最小宽 76、圆角 4、
+// 填充 #FDFDFD、描边 #D0D0D0、正文 12px **常规**（用户明确说不要加粗）。
+// 默认按钮（按下回车就响应的那颗）靠 2px #0078D4 的焦点环区分 —— 原生也是这么表示的，
+// 不是靠加粗或反白。
+export component NativeButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> default-button: false;
+    callback clicked();
+
+    // 外层只负责焦点环：内层按钮缩进 2px，环才不会被自己的边框盖住。
+    height: 26px;
+    min-width: 76px;
+    border-radius: 5px;
+    border-width: root.default-button ? 2px : 0px;
+    border-color: HfxTheme.dlg-focus;
+    background: transparent;
+
+    body := Rectangle {
+        x: root.default-button ? 2px : 0px;
+        y: root.default-button ? 2px : 0px;
+        width: parent.width - (root.default-button ? 4px : 0px);
+        height: parent.height - (root.default-button ? 4px : 0px);
+        border-radius: 4px;
+        border-width: 1px;
+        border-color: HfxTheme.dlg-btn-border;
+        background: ta.has-hover ? HfxTheme.dlg-btn-fill-hover : HfxTheme.dlg-btn-fill;
+
+        Text {
+            width: parent.width - 16px;
+            height: parent.height;
+            x: 8px;
+            text: root.label;
+            color: HfxTheme.dlg-text;
+            font-size: 12px;
+            font-weight: 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
 export struct DeviceRow {
     name: string,
     state: string,
@@ -343,9 +403,11 @@ export component CancelAskWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        // 底色 #FFFFFF = 参考图 docs/explorer-copy-dialog.png 客户区 (5,60) 取的，
-        // 原生对话框就是纯白，不用再压（原来的 #FFFFFF 本来就对，保留并注明出处）
-        background: HfxTheme.surface;
+        // 原生对话框主体色 #F0F0F0（浅）/ #202020（深）。
+        // 原来是纯白 #FFFFFF（照 docs/explorer-copy-dialog.png 的客户区取的）——
+        // 那次取的是**传输窗口**的参考图；2026-12-01 用户拿原生「删除多个项目」框
+        // 重新对了一遍，实测主体是 #F0F0F0，标题栏 #F1F3F9（不同色，原生就这样）。
+        background: HfxTheme.dlg-bg;
         border-width: 1px;
         // #D0D0D0 = Windows 11 控件的细描边（用户给的 ContentDialog 值），原来是 #C8C8C8；
         // 压淡一档是为了和「浅灰底按钮」同一套灰度，别让边框抢眼
@@ -355,12 +417,14 @@ export component CancelAskWindow inherits Window {
             padding: 16px;
             spacing: 8px;
 
+            // 这一句是**正文**（对话框里的问句），不是窗口标题 —— 标题在标题栏里。
+            // 12px 常规、纯黑：用户要求「不要加粗」；原生的正文就是 9pt 常规。
             Text {
                 text: root.sending ? "取消发送？" : "取消接收？";
-                font-size: 15px;
-                font-weight: 600;
-                // #000000 = 参考图正文文字的最暗像素（(60,141)、(46,50)），原来是 #1A1A1A
-                color: HfxTheme.text;
+                font-size: 12px;
+                font-weight: 400;
+                // #000000 = 原生正文色（lead 实测 (0,0,0)），原来是 #1A1A1A
+                color: HfxTheme.dlg-text;
             }
             Text {
                 text: root.sending
@@ -380,26 +444,26 @@ export component CancelAskWindow inherits Window {
             }
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
-                height: 32px;
+                height: 26px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                // 三颗都用 AskButton：浅灰底 + 细边框 + 深色字（见文件上半部分的组件注释）。
-                // 以前是 SecondaryButton(#FFFFFF) + PrimaryButton(#005FB8 蓝底白字)，
-                // 那颗蓝底就是用户说的「太鲜艳」；现在默认项只用「深一档的灰 + 加粗」表示。
-                AskButton {
+                // 原生按钮（26 高 / 圆角 4 / #FDFDFD 填充 / #D0D0D0 描边 / 12px 常规）。
+                // 以前是 AskButton：32 高、13px、默认项字重 600 —— 用户说的"加粗字体"就是它。
+                NativeButton {
                     width: 92px;
                     label: root.sending ? "继续发送" : "继续接收";
                     clicked => { root.dismiss(); }
                 }
-                AskButton {
+                NativeButton {
                     width: 128px;
                     label: "不保留，删掉";
                     clicked => { root.discard(); }
                 }
-                AskButton {
+                NativeButton {
                     width: 104px;
                     label: "保留进度";
-                    primary: true;
+                    // 默认按钮：回车就保留进度（最保守的那颗，不会丢半截文件数据）
+                    default-button: true;
                     clicked => { root.keep(); }
                 }
             }
@@ -429,16 +493,13 @@ export component PairWindow inherits Window {
     in-out property <string> sas: "--- ---";
     // 结束态的一句话（成功 / 已取消 / 失败原因）。只占一行，别在这里塞解释。
     in-out property <string> status-text: "";
+    // 标题只出现在**标题栏**里（原生对话框就是如此）：正文再写一遍「配对手机」，
+    // 就成了用户说的"不像 Windows" —— 一个窗口两个标题。
     title: "配对手机";
     width: 420px;
-    // 高度按内容走，只留一个下限。
-    //
-    // 176 = 16 上留白 + 18 标题 + 10 间距 + 46 六位码 + 6 间距 + 17 一行提示
-    //     + 10 间距 + 32 按钮 + 16 下留白 ≈ 171，取整到 176。
-    // 为什么不干脆"和内容一样高"：phase 0 与结束态的内容高度不同，不垫一个下限的话，
-    // 用户点完「同意」窗口会突然缩短 —— 那一下比多留几像素难看得多。
-    // 为什么不再写死 438：内容砍掉三分之二之后，438 的下半截全是空白。
-    min-height: 176px;
+    // 高度按内容走，只留一个下限（136 = 16 + 六位码 34 + 6 + 提示 17 + 10 + 按钮 26 + 16）。
+    // 下限是为了 phase 0 和结束态高度一致：点完「同意」窗口突然缩一截比多留几像素难看得多。
+    min-height: 136px;
 
     callback cancel-clicked();
     callback close-clicked();
@@ -446,7 +507,13 @@ export component PairWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: HfxTheme.surface;
+        // 原生对话框主体色（浅 #F0F0F0 / 深 #202020）。
+        //
+        // 2026-12-01 两轮用户意见：先说「背景太亮了，与设置页背景同色就行」（那时是纯白 →
+        // sunken-3），再说「改成纯粹的 windows 风格，配色 1:1 套用」（→ 原生实测的 #F0F0F0）。
+        // 标题栏**不是**这个色（原生是 #F1F3F9），由 Rust 用 DWMWA_CAPTION_COLOR 单独画，
+        // 见 gui_slint.rs 的 window_frames。
+        background: HfxTheme.dlg-bg;
         border-width: 1px;
         border-color: HfxTheme.border-strong-2;
 
@@ -454,38 +521,34 @@ export component PairWindow inherits Window {
             padding: 16px;
             spacing: 10px;
 
-            Text {
-                text: "配对手机";
-                font-size: 15px;
-                font-weight: 600;
-                color: HfxTheme.text;
-            }
-
             // ---- 等手机确认：六位码 + 一行提示（提示不许折成两行）----
             if root.phase == 0 : VerticalLayout {
                 spacing: 6px;
                 Text {
                     text: root.sas;
-                    font-size: 40px;
-                    font-weight: 700;
-                    letter-spacing: 6px;
+                    // 26px 但**常规字重**：用户明确说不要加粗。原来 40px/700 是照着
+                    // "大数字要醒目"调的，放到原生风格里就像贴了一张海报。
+                    font-size: 26px;
+                    font-weight: 400;
+                    letter-spacing: 4px;
                     horizontal-alignment: center;
-                    color: HfxTheme.accent;
+                    color: HfxTheme.dlg-text;
                 }
                 Text {
                     text: "在手机上点「同意」";
                     font-size: 12px;
-                    color: HfxTheme.text-2;
+                    color: HfxTheme.dlg-text;
                     horizontal-alignment: center;
                     overflow: elide;
                 }
             }
 
             // ---- 结束态：一行结果（不静默关窗，也不写第二段解释）----
+            // 用正文色而不是绿/黄：原生对话框不靠字体颜色表达成败，靠词本身。
             if root.phase != 0 : Text {
                 text: root.status-text;
                 font-size: 12px;
-                color: root.phase == 1 ? HfxTheme.success : (root.phase == 2 ? HfxTheme.text-2 : HfxTheme.warning);
+                color: HfxTheme.dlg-text;
                 horizontal-alignment: center;
                 overflow: elide;
             }
@@ -493,18 +556,20 @@ export component PairWindow inherits Window {
             Rectangle { vertical-stretch: 1; }
 
             HorizontalLayout {
-                height: 32px;
+                height: 26px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                if root.phase == 0 : AskButton {
-                    width: 96px;
+                // 默认按钮（回车就响应）靠 2px 焦点环表示，不用加粗/反白 —— 原生也这样。
+                if root.phase == 0 : NativeButton {
+                    width: 88px;
                     label: "取消";
+                    default-button: true;
                     clicked => { root.cancel-clicked(); }
                 }
-                if root.phase != 0 : AskButton {
-                    width: 80px;
+                if root.phase != 0 : NativeButton {
+                    width: 88px;
                     label: "关闭";
-                    primary: true;
+                    default-button: true;
                     clicked => { root.close-clicked(); }
                 }
             }
@@ -1237,18 +1302,19 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                     HorizontalLayout {
-                                        height: 32px;
+                                        height: 26px;
                                         spacing: 8px;
                                         Rectangle { horizontal-stretch: 1; }
-                                        AskButton {
-                                            width: 80px;
+                                        // 清理确认框属于"破坏性操作的三选一"，和原生确认框同类：
+                                        // 用原生按钮，别在这里混一套应用自己的按钮（只改一半会更怪）。
+                                        NativeButton {
+                                            width: 88px;
                                             label: "取消";
                                             clicked => { root.cleanup-cancel(); }
                                         }
-                                        AskButton {
+                                        NativeButton {
                                             width: 104px;
                                             label: "确认清理";
-                                            primary: true;
                                             clicked => { root.cleanup-confirm(); }
                                         }
                                     }
