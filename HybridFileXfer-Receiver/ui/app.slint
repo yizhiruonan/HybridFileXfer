@@ -80,13 +80,17 @@ export global HfxTheme {
     // 用户在设置里勾了「使用系统强调色」时，改用 Rust 从注册表读来的系统强调色
     // （已经过对比度护栏调整，保证白字 >= 4.5:1，见 src/bin/accent_win.rs）。
     in-out property <bool> use-accent: false;
-    in-out property <color> accent-custom: #0078D4;
-    in-out property <color> accent-hover-custom: #1A85D8;
-    out property <color> accent: use-accent ? accent-custom : (dark ? #4CC2FF : #0078D4);
-    out property <color> accent-2: use-accent ? accent-custom : (dark ? #4CC2FF : #0078D4);
-    // AccentFillColorSecondary（90% 强调色）：合成到卡片底上 = 浅 #1985D8 / 深 #48B3EA。
-    // 0.9*0 + 0.1*251 = 25 → #19；0.9*120 + 0.1*251 = 133 → #85；0.9*212 + 0.1*251 = 216 → #D8
-    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #48B3EA : #1985D8);
+    in-out property <color> accent-custom: #005FB8;
+    in-out property <color> accent-hover-custom: #196FBF;
+    // #0078D4 是**基础强调色**（SystemAccentColor）；填充控件（实心按钮 / 下划线 / 进度条）
+    // 用的是它深一档的派生值 —— Win11 浅色主题下就是 #005FB8，深色主题是 #4CC2FF。
+    // 2026-12-01 与 lead 核对：WIN11-THEME.md 第三节把「基础强调色」和「填充档」混成了一件事，
+    // 先按 #0078D4 铺下去会让实心按钮比 Win11 的按钮浅一档。这里用的是填充档。
+    out property <color> accent: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    out property <color> accent-2: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    // AccentFillColorSecondary（90% 强调色）合成到卡片底 #FBFBFB 上 = 浅 #196FBF / 深 #48B3EA。
+    // 浅：#005FB8 = (0,95,184)；0.9*0+0.1*251=25→#19；0.9*95+0.1*251=111→#6F；0.9*184+0.1*251=191→#BF
+    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #48B3EA : #196FBF);
     // ---- 语义色：文档（WinUI 令牌表）没有收，沿用 Fluent 的 SystemFillColor 语义档 ----
     out property <color> success: dark ? #6CCB5F : #0F7B0F;
     out property <color> success-2: dark ? #5CB84F : #0E6E0E;
