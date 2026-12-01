@@ -687,6 +687,10 @@ export component AppWindow inherits Window {
     // 2026-12-01 用户定的方向：「已信任设备直接放接收器主UI里」。
     // 配对窗口只负责亮数字，看表和清理由这一页负责 —— 配对那 30 秒里没人要翻这张表。
     in-out property <[TrustedRow]> trusted: [];
+    // 列表的显示高度，由 Rust 按行数算好送进来（refresh_trusted 用 trust_list_height 算）。
+    // 为什么不在 Slint 里算：Rust 那边还要拿它算窗口高度，两处各写一份迟早会错开。
+    // 写死 68px 时 4 条记录只露 2 条，而"找出重复的那两条"正是这一页的理由。
+    in-out property <length> trust-list-h: 68px;
     // 同名多身份时建议清理的条数（>0 才出现「清理同名旧记录」入口）
     in-out property <int> trust-dup-count: 0;
     in-out property <bool> cleanup-pending: false;
@@ -957,7 +961,10 @@ export component AppWindow inherits Window {
 
                                 Text { text: "接收文件夹"; font-size: 11px; color: HfxTheme.text-3; }
                                 HorizontalLayout {
-                                    height: 30px;
+                                    // 32 而不是 30：里面是 LineEdit + 两颗自带 Button（32 高），
+                                    // 行高比子控件矮 2px 就会被压住/裁掉底边 —— 和「移除」按钮
+                                    // 那次是同一类（行高 < 子控件高），2026-12-01 全仓排查时一起修的。
+                                    height: 32px;
                                     vertical-stretch: 0;
                                     spacing: 6px;
                                     LineEdit {
@@ -1148,11 +1155,23 @@ export component AppWindow inherits Window {
                                 }
 
                                 if root.trusted.length > 0 : ScrollView {
-                                    height: 68px;
+                                    // 高度由 Rust 按行数算好送进来（trust-list-h）：
+                                    // 写死 68px 时 4 条记录只露 2 条，用户第一眼看不到"重复的那两条"，
+                                    // 而找出重复正是这一页存在的理由。上限 200px，再多就滚动。
+                                    height: root.trust-list-h;
                                     VerticalLayout {
+                                        // 行间距 4：行高 32（下面 HorizontalLayout 写死）＋ 4 = 每行占 36，
+                                        // 这个 36 和 gui_slint.rs 的 trust_list_height 是**同一个口径**，
+                                        // 改一边必须改另一边（列表高度写小了就会出现滚动条/末行被裁）。
+                                        spacing: 4px;
                                         for row[i] in root.trusted : VerticalLayout {
                                             spacing: 0px;
+                                            // 行高 32 是被**按钮高度**撑出来的，不是随手写的：
+                                            // 这颗「移除」是 26 高（原生对话框按钮的尺寸），上下各留 3px；
+                                            // 以前这里没写高度、按钮却是 32 高（还按每行 20 算），
+                                            // 相邻两行的按钮必然互相压住 —— 用户说的"贴得太近"就是这个。
                                             HorizontalLayout {
+                                                height: 32px;
                                                 spacing: 8px;
                                                 Text {
                                                     text: row.name;
@@ -1175,15 +1194,21 @@ export component AppWindow inherits Window {
                                                     vertical-alignment: center;
                                                 }
                                                 AskButton {
-                                                    width: 56px;
+                                                    width: 64px;
+                                                    height: 26px;
                                                     label: "移除";
                                                     clicked => { root.remove-trusted(i); }
                                                 }
                                             }
+                                            // 「同名 N 个身份」挂在**这一行下面**：32 的行高塞不进第二行字，
+                                            // 所以它单独占一行（13px ≈ 10px 字 + 行距），
+                                            // trust_list_height 里每有一条这样的记录就多加 13。
                                             if row.dup != "" : Text {
+                                                height: 13px;
                                                 text: row.dup;
                                                 font-size: 10px;
                                                 color: HfxTheme.warning;
+                                                overflow: elide;
                                             }
                                         }
                                     }
@@ -1468,8 +1493,9 @@ export component AppWindow inherits Window {
                                 }
 
                                 // ---- 更新提示（有才出现）----
+                                // 高度 32 = 里面那颗「去下载」自带 Button 的高度（原来是 30，被压 2px）
                                 if (root.update-state == 2) : HorizontalLayout {
-                                    height: 30px;
+                                    height: 32px;
                                     vertical-stretch: 0;
                                     spacing: 8px;
                                     Rectangle {

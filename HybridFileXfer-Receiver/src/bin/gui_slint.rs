@@ -2253,8 +2253,34 @@ fn refresh_trusted(win: &AppWindow) {
             },
         });
     }
+    let list_h = trust_list_height(&rows);
     win.set_trusted(slint::ModelRc::new(slint::VecModel::from(rows)));
+    win.set_trust_list_h(list_h);
     win.set_trust_dup_count(store.same_name_stale().len() as i32);
+}
+
+/// 已信任列表该多高。
+///
+/// 每行 **36px**（app.slint 里行高 32 + 行间距 4）；带「同名 N 个身份」小字的那行再加 13。
+/// 下限 68px（单条记录时卡片不至于瘪成一条线），上限 200px（再多就滚动）。
+///
+/// 这个函数是**列表高度和窗口高度唯一的口径**：refresh_trusted 把结果送进 Slint 的
+/// trust-list-h，主循环再拿同一个 property 去算 want_h。两边各算一份一定会错开 ——
+/// 这里原来按每行 20px 算，而行里的「移除」按钮是 32px 高：按钮比行高还高 12px，
+/// 相邻两行必然压住（用户 2026-12-01 说的「移除按钮还是贴得太近」）。
+/// 现在的自洽关系：按钮 26、行 32、行距 4 → 两个按钮边框之间 10px。
+fn trust_list_height(rows: &[TrustedRow]) -> f32 {
+    const ROW_H: f32 = 32.0;
+    const ROW_GAP: f32 = 4.0;
+    const DUP_LINE_H: f32 = 13.0;
+    let mut h = ROW_GAP;
+    for row in rows {
+        h += ROW_H + ROW_GAP;
+        if !row.dup.as_str().is_empty() {
+            h += DUP_LINE_H;
+        }
+    }
+    h.clamp(68.0, 200.0)
 }
 
 /// 六位码按「3+3」分组显示（`010559` → `010 559`）。
@@ -2612,6 +2638,13 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+
+    // 开机先把表填上。
+    //
+    // 以前只有"操作之后"才刷新（配对成功 / 移除 / 清理），于是程序一启动「设备」页就写着
+    // 「还没有已信任的设备」—— 而 trusted.json 里明明有 3 条。用户第一眼看到的是
+    // 「我配过的设备没了」，这比任何提示都吓人。2026-12-01 复拍截图时才发现的。
+    refresh_trusted(&ui);
 
     // 小窗的落位 / 置顶状态（Slint 回调和主循环共用）
     #[cfg(windows)]
@@ -4981,11 +5014,14 @@ fn main() -> Result<(), slint::PlatformError> {
             //   一行结果 = 间距 6 + 文字 20 = 26
             // 宁可多给几像素也不给少：给多了会被设备页里可拉伸的那张卡吃掉，
             // 给少了的症状是右侧挂滚动条、卡片下半截要滚才看得见。
-            const TRUST_CARD_H: f32 = 161.0;
+            // 卡里除列表之外的部分（161 - 列表基准 68 = 93）是固定的；列表按行数长高，
+            // 增量从 Slint 的 trust-list-h 读回来（口径只有 trust_list_height 一处）。
+            const TRUST_CARD_BASE_H: f32 = 161.0;
+            let trust_card_h = TRUST_CARD_BASE_H + (ui.get_trust_list_h() - 68.0);
             const TRUST_CLEANUP_H: f32 = 98.0;
             const TRUST_NOTICE_H: f32 = 26.0;
             let trust_h = if ui.get_tab() == 1 {
-                TRUST_CARD_H
+                trust_card_h
                     + if ui.get_cleanup_pending() {
                         TRUST_CLEANUP_H
                     } else {
