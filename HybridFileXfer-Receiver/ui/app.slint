@@ -415,7 +415,18 @@ export component PairWindow inherits Window {
     in-out property <[TrustedRow]> trusted: [];
     title: "配对手机";
     width: 460px;
-    height: 438px;
+    // 高度按内容算，438 只作下限。
+    //
+    // 内容的自然高度（100% 缩放下实测）：16 上留白 + 18 标题 + 8 + 14 说明 + 6
+    // + 46 六位码 + 6 + 26 提示两行 + 8 + 1 分隔 + 8 + 14「已信任设备」 + 8
+    // + 26 边界说明两行 + 8 + 118 列表 + 8 + 32 按钮行 + 16 下留白 ≈ 389px；
+    // 窗口开 438 时按钮行下面还剩 49px（中间那根 vertical-stretch 撑出来的）。
+    //
+    // 为什么不写死 height: 438px：VerticalLayout 装不下时不会「溢出」，它会把子元素
+    // 压到 0 高 —— 用户看到的就是「内容叠在一块」。而这个余量吃的是字体度量：
+    // 换台机器、文字多折一行（+13px 两行就 +26px）就可能吃干净。写 min-height
+    // 之后，内容真要更高时窗口自己长大，不再把元素压扁。
+    min-height: 438px;
 
     callback cancel-clicked();
     callback close-clicked();
@@ -502,8 +513,12 @@ export component PairWindow inherits Window {
             ScrollView {
                 height: 118px;
                 VerticalLayout {
+                    // 行高不写死：这一行里最高的东西是「移除」那颗 AskButton，它自己
+                    // 固定 32px（见 AskButton 的 height）。以前这里写 height: 30px，
+                    // 于是每颗按钮都比行高一截，画出来就是上面那颗「移除」的下边框被
+                    // 下面那颗压掉 —— 实测相交 56 x 2 = 112 px²，三台设备就有两处。
+                    // 现在让行高由内容决定（= 32px），按钮之间不再有任何重叠。
                     for row[i] in root.trusted : HorizontalLayout {
-                        height: 30px;
                         spacing: 8px;
                         Text {
                             text: row.name;
