@@ -273,29 +273,36 @@ component AskButton inherits Rectangle {
 // 为什么新做一个而不是改 AskButton：AskButton 是应用自己那套（32 高、13px、默认项加粗），
 // 主窗口各处都在用。对话框要的是**原生**：26 高、最小宽 76、圆角 4、
 // 填充 #FDFDFD、描边 #D0D0D0、正文 12px **常规**（用户明确说不要加粗）。
-// 默认按钮（按下回车就响应的那颗）靠 2px #0078D4 的焦点环区分 —— 原生也是这么表示的，
-// 不是靠加粗或反白。
+// 默认按钮（按下回车就响应的那颗）靠 #0078D4 的一圈细环区分 —— 原生也是这么表示的，
+// 不是靠加粗或反白。环的**厚度是 1px，不是 2px**：2026-12-02 用原生 TaskDialog 实测
+// （comctl32 同一个控件，Explorer 的删除框就是它），详见下面 border-width 那段。
 export component NativeButton inherits Rectangle {
     in property <string> label: "";
     in property <bool> default-button: false;
     callback clicked();
 
-    // 外层只负责焦点环：内层按钮缩进 2px，环才不会被自己的边框盖住。
+    // 外圈这一层就负责「描边」本身：普通按钮是 #D0D0D0，默认按钮换成强调色环。
+    // 内层 body 缩进 1px、自己不再画描边 —— 原生就是这样：环上内侧紧贴填充，没有第二道灰边。
+    //
+    // 厚度 1px 是量出来的（原生 TaskDialog，366x160 的抓图，PrintWindow 直采）：
+    //   「是(Y)」按钮外框 x207..272 / y119..141，中心行 y=131 的水平剖面：
+    //     x=207 (0,120,212) → x=208 起 (253,253,253) 填充 → x=272 (0,120,212) → x=273 背景
+    //   (0,120,212) 就是 #0078D4；左/右/上/下各**只有 1 个像素**，环内侧直接是 #FDFDFD 填充，
+    //   同一排的「否(N)」描边是 (208,208,208) = #D0D0D0。
+    // 之前写的是 2px 环 + 内缩 2px：用户 2026-12-02 反馈「描边边框太粗」就是它（2 > 1，差一倍）。
     height: 26px;
     min-width: 76px;
     border-radius: 5px;
-    border-width: root.default-button ? 2px : 0px;
-    border-color: HfxTheme.dlg-focus;
+    border-width: 1px;
+    border-color: root.default-button ? HfxTheme.dlg-focus : HfxTheme.dlg-btn-border;
     background: transparent;
 
     body := Rectangle {
-        x: root.default-button ? 2px : 0px;
-        y: root.default-button ? 2px : 0px;
-        width: parent.width - (root.default-button ? 4px : 0px);
-        height: parent.height - (root.default-button ? 4px : 0px);
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
         border-radius: 4px;
-        border-width: 1px;
-        border-color: HfxTheme.dlg-btn-border;
         background: ta.has-hover ? HfxTheme.dlg-btn-fill-hover : HfxTheme.dlg-btn-fill;
 
         Text {
@@ -594,17 +601,23 @@ export component PairWindow inherits Window {
                 height: 26px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                // 默认按钮（回车就响应）靠 2px 焦点环表示，不用加粗/反白 —— 原生也这样。
+                // 这里**不设** default-button，一颗蓝环都不画。
+                //
+                // 用户 2026-12-02 反馈：「取消按钮描边边框太粗」。根因不是 2px 该改 1px，
+                // 而是这扇窗**只有一个按钮**，原生在单按钮提示框上根本不画强调色环 ——
+                // Win11 的「默认按钮」环只在有多个按钮、需要指明「回车落到哪颗」时才出现
+                // （Explorer 的多选删除框里是「是(Y)」那颗）。只有一个按钮时，回车就是它，
+                // 没得选，也就不标。所以按钮就是普通描边（#D0D0D0 1px），不要环。
+                //
+                // 结束态的「关闭」同理：那扇窗里也只有它一颗。
                 if root.phase == 0 : NativeButton {
                     width: 88px;
                     label: "取消";
-                    default-button: true;
                     clicked => { root.cancel-clicked(); }
                 }
                 if root.phase != 0 : NativeButton {
                     width: 88px;
                     label: "关闭";
-                    default-button: true;
                     clicked => { root.close-clicked(); }
                 }
             }
