@@ -867,6 +867,43 @@ export component AppWindow inherits Window {
         padding: 0px;
         spacing: 0px;
 
+        // ---- 焦点落脚点：专门用来「把焦点从别处挪走」 ----------------
+        //
+        // 为什么需要它：fluent 的 ComboBox 一有焦点就画 2px 焦点环
+        // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
+        // 而它**被点开一次就一直持有焦点** —— 点开时 common/combobox-base.slint:152 做了
+        // `root.focus()`，选完项 popup 关掉后焦点仍留在内部 FocusScope 上（:126 的
+        // changed has-focus 只顺带把 popup-has-focus 清掉，不还焦点），于是那条边一直亮着。
+        //
+        // 试过、不管用的：在 selected 里同步调 `self.clear-focus()` —— 实测选完那两列边照旧
+        // （#191919/#171717 浅色、#FFFFFF 深色）。两种解释都指向同一件事：真焦点在它内部那个
+        // FocusScope 上（fluent 的 ComboBox 还把 has-focus 重新导出成了 out property），
+        // 组件根上同步撤一下根本撤不掉，或者撤掉了又被 popup 关窗装回来。
+        // **管用的**：把焦点挪到别的可聚焦元素上 —— 实测点一下旁边的 LineEdit，那两列立刻
+        // 回到卡片底色。所以放一个 0 尺寸的 FocusScope 当落脚点。
+        //
+        // 为什么撤焦点要**延后到 Timer 里**（这个坑很值钱）：selected 是在 popup 还开着的时候
+        // 发出的 —— 鼠标点选项是先 select() 再 popup.close()（fluent/combobox.slint:120 起的
+        // 列表项 clicked），键盘 ↓ 更早，move-selection-down() 里当场就 select() 了
+        // （common/combobox-base.slint:37）。在 selected 里同步抢焦点，popup 的 FocusScope 当场
+        // 失焦，随后的 popup.close() / 回车关窗再也不会发生：实测下拉框**一直挂在屏幕上**，
+        // 而 UIA 又报 Collapsed（popup-has-focus 已经被清掉），看起来就是「关不掉」。
+        // 所以改成一次性 Timer：等 popup 关干净了再让焦点走。
+        //
+        // 放在窗口最外层、且这个 VerticalLayout 的 spacing 是 0：两个都 0 宽 0 高，视觉与布局
+        // 都不影响（id 在 if 里可以往外引用，反过来不行，所以只能放外面 —— 见上面 limit-focus 那段）。
+        focus-anchor := FocusScope { width: 0px; height: 0px; }
+        blur-timer := Timer {
+            // 200ms：够 popup 关干净，又不至于让焦点环在眼前晃。
+            // 每次 selected 都重开一次（连按 ↓ 只会在最后一次之后 200ms 才挪焦点）。
+            interval: 200ms;
+            running: false;
+            triggered => {
+                self.running = false;
+                focus-anchor.focus();
+            }
+        }
+
         // ---------------- 选设备横幅（跨页） ----------------
         // 多设备时手机推文件但没指定目标：这是「现在就得回答」的打断式询问，
         // 不该被标签页藏起来，所以放在标签栏之上，三页都看得见。
@@ -1443,10 +1480,35 @@ export component AppWindow inherits Window {
                                         // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0
                                         // 写回全局，把 Rust 刚设好的 2（深色）覆盖掉。
                                         current-index: HfxTheme.mode;
-                                        // selected 回传的是**文字**不是下标，所以在这一处把文字对回 0/1/2。
+                                        // selected 回传的是**文字**不是下标（Slint 1.18：
+                                        // common/combobox-base.slint:16 callback selected(current-value: string)），
+                                        // 所以在这一处把文字对回 0/1/2。
+                                        //
+                                        // 为什么这里要把焦点挪走：fluent 的 ComboBox 一有焦点就画一圈 2px 焦点环
+                                        // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
+                                        // 而选完一项后焦点**留在控件上** —— 那条边就一直亮着。实测（浅色，右边框里侧两列）：
+                                        // 未操作 #EFEFEF（就是描边本身），选完变 #191919/#171717；深色下同样两列变 #FFFFFF。
+                                        // 用户说的「选完黑边不消失」就是它。
+                                        //
+                                        // 用 selected 而不是 changed current-index：后者在启动时（Rust 设 mode）和
+                                        // 程序改值时也会空响一次，撤焦点就会误伤；selected 只在**用户选中**那一刻发。
+                                        // （注意 selected 发得比 popup 关掉还早，所以不能在这里同步抢焦点 —— 见下面那行。）
+                                        //
+                                        // 覆盖不到的情形（写在这里，免得下一个人以为已经全覆盖）：
+                                        // 打开下拉 → 一项都不选 → 按 Esc 或点空白处关掉。这条路径没有 selected，
+                                        // 焦点环会留在控件上。做不到的原因不是「没想到」：Slint 1.18 的 fluent ComboBox
+                                        // 只重新导出了 model / enabled / has-focus / current-index / current-value / selected，
+                                        // 下拉开合状态在私有的 ComboBoxBase.popup-has-focus 里
+                                        // （common/combobox-base.slint:14），外部拿不到「下拉关了」这个信号，
+                                        // 也就没有地方挂 clear-focus()。它也不属于本次要修的 bug（用户报的是「选了之后」）。
                                         selected(text) => {
                                             HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
                                             HfxTheme.appearance-changed(HfxTheme.mode);
+                                            // 别在这里**同步**撤焦点：self.clear-focus() 实测撤不掉，
+                                            // 而挪到别的元素上又会把 popup 卡在屏幕上（popup 还没关）。
+                                            // 交给窗口里那个一次性 Timer + 0 尺寸落脚点：
+                                            // 理由与实测数据都写在窗口最外层的 focus-anchor / blur-timer 上。
+                                            blur-timer.running = true;
                                         }
                                     }
 
@@ -1616,6 +1678,12 @@ export component AppWindow inherits Window {
                                                 width: 200px;
                                                 model: ["自动发现（USB / 局域网）", "指定 IP"];
                                                 current-index <=> root.mode-index;
+                                                // 选完撤焦点，别留焦点环 —— 和上面「主题」那颗同一个毛病
+                                                // （实测浅色 #191919/#171717、深色 #FFFFFF 两列边），理由和 Esc 那条
+                                                // 覆盖不到的说明都写在「主题」那颗上，不再抄一遍。
+                                                // 这里既然已经用 <=> 双向绑定，就只加 selected，绝不加
+                                                // changed current-index —— 那条会和绑定互相触发。
+                                                selected(v) => { blur-timer.running = true; }
                                             }
                                             Rectangle { horizontal-stretch: 1; }
                                         }
