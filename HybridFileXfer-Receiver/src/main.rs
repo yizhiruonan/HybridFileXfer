@@ -139,7 +139,7 @@ fn run() -> i32 {
     // 首次配对时电脑必须把 6 位配对码显示出来：手机那头显示了、这头什么都没有，
     // 「两边对着看」就只剩一边，SAS 防中间人的意义归零。这里打到 stdout（宽度固定，
     // 一眼能圈出来），日志里另有一份（wire::run 里那句 info）。
-    hfx_receiver::pairing::wire::set_sas_reporter(Some(Arc::new(|code: &str| {
+    hfx_receiver::pairing::wire::set_sas_reporter(Some(Arc::new(|_device: &str, code: &str| {
         println!();
         println!("  ┌── 配对码 ────────────────────┐");
         println!("  │         {}         │", code);

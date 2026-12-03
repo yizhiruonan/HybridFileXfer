@@ -2469,13 +2469,21 @@ fn main() -> Result<(), slint::PlatformError> {
     // 已信任设备列表**不在这个窗口里**（2026-12-01 用户定的方向）：它在主窗口的
     // 「设备」页，配对时没人要翻那张表。
     let pair_win = PairWindow::new()?;
+    // 这串码是**哪台设备**的。界面上的「取消」按它来取消 —— 只取消这一台。
+    // 不记这个就只能"取消所有正在配对的"，等于用户在 A 上点取消、把 B 也一起取消了。
+    let pair_device: std::sync::Arc<std::sync::Mutex<String>> =
+        std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     // 6 位配对码的出口：握手线程（等手机确认的那 65 秒里）回调 → 投到 UI 线程显示。
     // 用的是 wire 里**现成的**槽，和命令行 --pair 走同一个出口（不另写一套握手）。
     {
         let weak = pair_win.as_weak();
+        let pair_device = pair_device.clone();
         hfx_receiver::pairing::wire::set_sas_reporter(Some(std::sync::Arc::new(
-            move |code: &str| {
+            move |device: &str, code: &str| {
                 let text = group_sas(code);
+                if let Ok(mut slot) = pair_device.lock() {
+                    *slot = device.to_string();
+                }
                 let weak = weak.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     if let Some(win) = weak.upgrade() {
@@ -2529,10 +2537,21 @@ fn main() -> Result<(), slint::PlatformError> {
     // 这个窗口只剩这两颗按钮（「已信任设备」的移除与清理搬到主窗口「设备」页了）。
     pair_win.on_cancel_clicked({
         let weak = pair_win.as_weak();
+        let pair_device = pair_device.clone();
         move || {
             // 真的给手机发 PAIR_ABORT（码 3 = 用户拒绝）：只关窗口不发帧的话，
             // 手机那边会一直停在"等待确认"，用户以为电脑取消了、手机还挂着 —— 就是个僵尸会话。
-            hfx_receiver::pairing::wire::request_abort();
+            //
+            // 按**这台设备**记账：屏幕上那串码是谁的，取消的就是谁，不连带别的设备。
+            let device = pair_device
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            if device.is_empty() {
+                log::warn("[PAIR] 用户取消配对，但配对框上没有设备名，取消请求没有落点");
+            } else {
+                hfx_receiver::pairing::wire::request_abort_for(&device);
+            }
             log::info("[PAIR] 用户取消配对：已请求 PAIR_ABORT（码 3）");
             if let Some(win) = weak.upgrade() {
                 // 界面上要有**看得见**的结果，不许静默关窗；但只给一行（细节在日志里）

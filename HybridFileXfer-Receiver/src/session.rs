@@ -6580,7 +6580,7 @@ mod secure_session_e2e {
         let hook = {
             let reported = reported.clone();
             let go_tx = go_tx.clone();
-            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
                 reported.lock().unwrap().push(code.to_string());
                 let _ = go_tx.lock().unwrap().send(());
             })));
@@ -6774,7 +6774,7 @@ mod secure_session_e2e {
         }
         let hooks = {
             let reported = reported.clone();
-            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
                 reported.lock().unwrap().push(code.to_string());
             })));
             wire::set_pairing_mode(true);
@@ -6893,7 +6893,7 @@ mod secure_session_e2e {
         }
         let hooks = {
             let reported = reported.clone();
-            wire::set_sas_reporter(Some(Arc::new(move |code: &str| {
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
                 reported.lock().unwrap().push(code.to_string());
             })));
             Hooks

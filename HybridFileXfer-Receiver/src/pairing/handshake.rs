@@ -226,7 +226,9 @@ impl Handshaker for TcpStream {
 /// （等手机回 CONFIRM）。等握手返回时窗口已经关了 —— 那时用户早就确认过了。
 ///
 /// 只在首次配对（对端原本不在信任表里）时回调：已配对的重连没有可比对的东西。
-pub type SasObserver<'a> = Option<&'a dyn Fn(&str)>;
+/// 回调参数：(设备名, 配对码)。设备名不是给人看的装饰 —— 界面上的「取消」要靠它
+/// 只取消这一台，见 `wire::request_abort_for`。
+pub type SasObserver<'a> = Option<&'a dyn Fn(&str, &str)>;
 
 /// 等对端 CONFIRM 时的轮询粒度。只决定「用户点了取消之后最多多久生效」，
 /// 不影响协议里的任何预算（65 秒还是 65 秒）。
@@ -246,6 +248,7 @@ fn is_timeoutish(err: &io::Error) -> bool {
 /// "网络断了"——否则它会按断线处理、3 秒后自动重连，用户看到两台设备反复连反复断。
 pub fn pc_handshake<H: Handshaker>(
     io: &mut H,
+    device: &str,
     identity: &Identity,
     trust: &TrustStore,
     mode: Mode,
@@ -253,7 +256,7 @@ pub fn pc_handshake<H: Handshaker>(
     rng: &SystemRandom,
     on_sas: SasObserver<'_>,
 ) -> PairResult<Established> {
-    match run(io, identity, trust, mode, timeouts, rng, on_sas) {
+    match run(io, device, identity, trust, mode, timeouts, rng, on_sas) {
         Ok(done) => Ok(done),
         Err(err) => {
             // 顺序不能反：先尽力把 ABORT 送出去，再礼让关连接。反了就是"先 RST 后送信"。
@@ -291,6 +294,7 @@ fn peer_gone_after_hello(err: PairError) -> PairError {
 
 fn run<H: Handshaker>(
     io: &mut H,
+    device: &str,
     identity: &Identity,
     trust: &TrustStore,
     mode: Mode,
@@ -300,7 +304,9 @@ fn run<H: Handshaker>(
 ) -> PairResult<Established> {
     // 上一次连接里用户点过「取消」的话，那个请求已经没意义了：每次握手开始时清掉，
     // 否则第一个 200ms 轮询就会把这一次也顺手打断（"点一次取消，之后再也配不上"）。
-    crate::pairing::wire::clear_abort_request();
+    //
+    // **只清本设备**：用户对设备 A 点的取消，不许因为 B 开始连接就被抹掉。
+    crate::pairing::wire::clear_abort_request(device);
     // ---- 第一步：HELLO（A1 上半段） ----
     let (eph_private, eph_public) = ecdh::generate(rng)?;
     let hello = Hello {
@@ -413,7 +419,7 @@ fn run<H: Handshaker>(
             keys.sas_code
         ));
         if let Some(cb) = on_sas {
-            cb(&keys.sas_code);
+            cb(device, &keys.sas_code);
         }
     }
 
@@ -443,7 +449,7 @@ fn run<H: Handshaker>(
     // peek 不消费字节，所以"读到一半超时"那种丢帧情况不会发生。
     let deadline = Instant::now() + wait;
     let confirm = loop {
-        if crate::pairing::wire::take_abort_request() {
+        if crate::pairing::wire::take_abort_request(device) {
             crate::log::info("配对：用户在本机点了取消，已发 PAIR_ABORT（码 3 用户拒绝）");
             // 这里 return 之后由 pc_handshake 统一发 ABORT + 礼让关连接，
             // 和所有其它失败路径走同一段收尾代码。
@@ -764,7 +770,7 @@ mod tests {
     ) -> PairResult<Established> {
         let mut sock = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let rng = SystemRandom::new();
-        pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng, None)
+        pc_handshake(&mut sock, "test-dev", identity, trust, mode, timeouts, &rng, None)
     }
 
     /// 同上，但把回调给界面的 6 位码收集起来 —— 用来判「这一次到底报没报码」。
@@ -783,7 +789,7 @@ mod tests {
         let codes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let sink = {
             let codes = std::sync::Arc::clone(&codes);
-            move |code: &str| {
+            move |_device: &str, code: &str| {
                 codes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -791,7 +797,7 @@ mod tests {
             }
         };
         let result =
-            pc_handshake(&mut sock, identity, trust, mode, timeouts, &rng, Some(&sink));
+            pc_handshake(&mut sock, "test-dev", identity, trust, mode, timeouts, &rng, Some(&sink));
         let codes = codes.lock().unwrap_or_else(|e| e.into_inner()).clone();
         (result, codes)
     }

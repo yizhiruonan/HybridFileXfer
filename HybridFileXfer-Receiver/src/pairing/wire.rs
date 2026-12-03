@@ -20,7 +20,7 @@
 //!    `drain_before_close`，而漏了就会让"我拒绝了你"变成"连接被重置"，
 //!    手机会按断线 3 秒重连、两台设备反复连反复断。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -79,10 +79,12 @@ static PAIR_REQUEST: AtomicBool = AtomicBool::new(false);
 /// 为什么是"推"而不是"拉"：配对码只在首次配对的那 65 秒里有用（见
 /// `handshake::SasObserver`），而 CLI/GUI 在这段时间里正好**在等** `connect` 返回。
 /// 它们没法"轮询一个还没返回的结果"，所以必须由握手路径主动交出去。
-static SAS_REPORTER: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>> = Mutex::new(None);
+/// 回调的第二个参数是**设备名**：界面上只有一颗「取消」，它必须知道这串码是哪台设备的，
+/// 否则用户在 A 上点取消会连 B 一起取消（2026-12-03 的跨设备误伤就是这么来的）。
+static SAS_REPORTER: Mutex<Option<Arc<dyn Fn(&str, &str) + Send + Sync>>> = Mutex::new(None);
 
 /// 注册配对码出口（`None` = 注销）。可以不注册：不注册时配对码只进日志。
-pub fn set_sas_reporter(reporter: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
+pub fn set_sas_reporter(reporter: Option<Arc<dyn Fn(&str, &str) + Send + Sync>>) {
     match SAS_REPORTER.lock() {
         Ok(mut slot) => *slot = reporter,
         // 锁中毒 = 别的线程在上报时 panic 了。配对码不能因为这件事丢掉，
@@ -91,38 +93,53 @@ pub fn set_sas_reporter(reporter: Option<Arc<dyn Fn(&str) + Send + Sync>>) {
     }
 }
 
-fn report_sas(code: &str) {
+fn report_sas(device: &str, code: &str) {
     let reporter = match SAS_REPORTER.lock() {
         Ok(slot) => slot.clone(),
         Err(poisoned) => poisoned.into_inner().clone(),
     };
     if let Some(reporter) = reporter {
         // 回调里出 panic 不该把整条配对搞死：撞坏了就只丢这一次显示，日志里还有一份。
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reporter(code)));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reporter(device, code)));
     }
 }
 
-/// 用户在本机点了「取消」。
+/// 用户在本机点了「取消」——**按设备记账**，不是一个进程级开关。
 ///
 /// 只在**首次配对等待那 65 秒**里有意义：置位之后握手那边（pc_handshake 的
 /// CONFIRM 轮询）会在 200ms 内看到，主动放弃并按既有失败路径发 PAIR_ABORT 给手机 ——
 /// 手机端因此不会留下"一直停在等待确认"的僵尸会话。协议里本来就有 ABORT（码 3 = 用户拒绝），
 /// 所以这条取消走的是**现成的**协议路径，没有新帧。
-static ABORT_REQUEST: AtomicBool = AtomicBool::new(false);
+///
+/// **为什么必须按设备分开**（2026-12-03 修）：进程级单值有两个方向的错 ——
+/// 设备 B 开始连接时 `run()` 开头的清理会把用户在 A 上刚点的取消擦掉（取消丢失，A 继续等）；
+/// 反过来 A 的取消也会打断 B 正在等的确认。两种失败形态都是「用户点了取消，系统当没听见」。
+///
+/// 取消谁，由界面决定：配对框上那 6 位码是**哪台设备**的，SAS 回调会把设备名一起带上来，
+/// 界面据此只取消这一台 —— 不搞"取消全部正在配对的"，那等于替用户把另一台也取消了。
+static ABORT_REQUEST: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// 界面上的「取消」：请求放弃本次配对。
-pub fn request_abort() {
-    ABORT_REQUEST.store(true, Ordering::SeqCst);
+fn abort_set() -> std::sync::MutexGuard<'static, HashSet<String>> {
+    // 锁中毒 = 持有期间 panic 过。取消这件事不能因此失效，直接取回内容继续用。
+    ABORT_REQUEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// 取走一次取消请求（取一次就清，避免影响下一次连接）。
-pub(crate) fn take_abort_request() -> bool {
-    ABORT_REQUEST.swap(false, Ordering::SeqCst)
+/// 界面上的「取消」：请求放弃**这台设备**的本次配对。
+pub fn request_abort_for(device: &str) {
+    abort_set().insert(device.to_string());
 }
 
-/// 清掉残留的取消请求（每次握手开始时调，别让上一次的取消把这一次打死）。
-pub(crate) fn clear_abort_request() {
-    ABORT_REQUEST.store(false, Ordering::SeqCst);
+/// 取走这台设备的一次取消请求（取一次就清，避免影响下一次连接）。
+pub(crate) fn take_abort_request(device: &str) -> bool {
+    abort_set().remove(device)
+}
+
+/// 清掉**这台设备**残留的取消请求（每次握手开始时调，别让上一次的取消把这一次打死）。
+///
+/// 只清自己：别的设备的取消是用户对那台设备的决定，没有替它撤回的道理。
+pub(crate) fn clear_abort_request(device: &str) {
+    abort_set().remove(device);
 }
 
 /// 「这台设备已经停过」的闩（key = 设备标识，见 `intercept_at` 的 `device`）。
@@ -433,7 +450,7 @@ fn intercept_at<H: Handshaker>(
         ));
         return Ok(None);
     }
-    match run(io, gate, restore, dir) {
+    match run(io, device, gate, restore, dir) {
         // 握手成功 = 这次连接从下一条消息起必须走记录层。keys 交给调用方，
         // 这里不持有：本函数返回之后它就不该再有任何"忘记关掉加密"的机会。
         Ok(keys) => Ok(Some(keys)),
@@ -461,6 +478,7 @@ fn intercept_at<H: Handshaker>(
 
 fn run<H: Handshaker>(
     io: &mut H,
+    device: &str,
     gate: Gate,
     restore: Duration,
     dir: &Path,
@@ -472,11 +490,12 @@ fn run<H: Handshaker>(
     let timeouts = Timeouts::default();
     // 首次配对时 pc_handshake 会回调这里（在第一对 CONFIRM 之前、进 pair_pending 等待之前）：
     // 日志留一份，再交给 CLI/GUI 显示。
-    let on_sas = |code: &str| {
-        report_sas(code);
+    let on_sas = |device: &str, code: &str| {
+        report_sas(device, code);
     };
     let done = handshake::pc_handshake(
         io,
+        device,
         &identity,
         &trust,
         gate.mode,
@@ -1322,7 +1341,8 @@ mod tests {
         // 600ms 之后模拟用户点界面上的「取消」
         let clicker = thread::spawn(|| {
             thread::sleep(Duration::from_millis(600));
-            request_abort();
+            // 界面上点的是「这一台」的取消（配对框上显示的就是它的码）
+            request_abort_for("192.168.3.105:5740");
         });
         let started = std::time::Instant::now();
         let err = intercept_at(
@@ -1391,6 +1411,48 @@ mod tests {
     /// 具体会怎么坏：一条用例的 `run()` 开头会 `clear_abort_request()`，它会正好把
     /// 另一条用例刚点下的「取消」擦掉 —— 那条用例于是等满 pair_pending（真发生过：整轮
     /// 测试卡在 `cancelling_a_pending_pair_sends_abort_and_returns_at_once` 上不动）。
+    // ---- 取消请求必须按设备记账（task-14）----
+    //
+    // 这两条盯的是同一件事的两面：用户在 A 上点的取消，不许因为 B 也在配对就丢掉或跑偏。
+    // 旧实现是一个进程级 bool，这两条都会红。
+
+    /// ① 取消 A，不许让 B 的等待提前结束。
+    #[test]
+    fn cancelling_one_device_does_not_abort_another() {
+        let a = "192.168.3.201:5740";
+        let b = "192.168.3.202:5740";
+        clear_abort_request(a);
+        clear_abort_request(b);
+
+        request_abort_for(a);
+
+        // 先让 B（另一台正在等确认的设备）来看一眼：它**不许**把 A 的取消当成自己的。
+        // 顺序很重要 —— 旧实现里谁先看到这个进程级开关谁就被取消，先问 B 才抓得住。
+        assert!(
+            !take_abort_request(b),
+            "取消 A 不该让 B 的 CONFIRM 等待被打断：那是替用户取消了另一台设备"
+        );
+        assert!(take_abort_request(a), "A 自己的取消必须还在（用户点的是它）");
+    }
+
+    /// ② B 开始连接，不许把 A 的取消擦掉。
+    #[test]
+    fn another_device_starting_keeps_the_pending_cancel() {
+        let a = "192.168.3.203:5740";
+        let b = "192.168.3.204:5740";
+        clear_abort_request(a);
+        clear_abort_request(b);
+
+        request_abort_for(a);
+        // 这就是握手开头那句 clear：只许清自己
+        clear_abort_request(b);
+
+        assert!(
+            take_abort_request(a),
+            "用户对 A 点的取消被 B 的开始连接擦掉了 —— 现象是「点了取消，系统当没听见」"
+        );
+    }
+
     /// 只锁**真的走握手**的用例；开关关着 / 版本门禁挡住的那些提前返回，不占锁。
     fn pair_serial() -> std::sync::MutexGuard<'static, ()> {
         crate::ratelimit::TEST_SERIAL
@@ -1528,9 +1590,9 @@ mod tests {
 
         // 电脑交出去的所有配对码：重连时"不许产生新码"就靠它数（码只从握手内部出来）。
         let codes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
-        let reporter: Arc<dyn Fn(&str) + Send + Sync> = {
+        let reporter: Arc<dyn Fn(&str, &str) + Send + Sync> = {
             let codes = Arc::clone(&codes);
-            Arc::new(move |code: &str| {
+            Arc::new(move |_device: &str, code: &str| {
                 codes
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1554,7 +1616,7 @@ mod tests {
         let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let clicker = thread::spawn(|| {
             thread::sleep(Duration::from_millis(600));
-            request_abort();
+            request_abort_for(device);
         });
         let first = intercept_at(
             &mut io,
@@ -1641,7 +1703,7 @@ mod tests {
         let mut io_a = TcpStream::connect(("127.0.0.1", port_a)).unwrap();
         let clicker = thread::spawn(|| {
             thread::sleep(Duration::from_millis(600));
-            request_abort();
+            request_abort_for(device_a);
         });
         let _ = intercept_at(
             &mut io_a,
@@ -1718,7 +1780,7 @@ mod tests {
         let mut io = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let clicker = thread::spawn(|| {
             thread::sleep(Duration::from_millis(600));
-            request_abort();
+            request_abort_for(device);
         });
         let _ = intercept_at(
             &mut io,
