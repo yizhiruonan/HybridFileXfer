@@ -4121,6 +4121,10 @@ impl<R: ChannelIo + ?Sized> Read for TransferReader<'_, R> {
                 Ok(n) => {
                     if n > 0 {
                         self.last_progress = Instant::now();
+                        // 数据通道上收到字节也算「会话还活着」：看门狗盯的是 LAST_FRAME，
+                        // 而大文件传输期间控制通道本来就安静（1 GiB 要 10 秒，一个控制帧都没有），
+                        // 不在这里喂它，每传一个大文件都会误报一行「会话疑似卡住」（实测 85 次）。
+                        crate::progress::frame();
                     }
                     return Ok(n);
                 }
@@ -4175,6 +4179,9 @@ fn read_transfer_channel(
                 }
                 Err(e) => return Err(e),
             }
+            // 暂停是用户主动按的，不是卡住：这条线程还活着（peek 在探活），
+            // 每圈喂一次看门狗，免得「暂停 30 秒」被误报成会话卡死。
+            crate::progress::frame();
             thread::sleep(TRANSFER_POLL);
         }
         if crate::control::cancelled() {
