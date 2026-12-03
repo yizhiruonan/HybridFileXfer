@@ -65,7 +65,10 @@ pub fn init(file: Option<PathBuf>, verbose: bool) {
                     path.display()
                 ));
             }
-            Err(e) => eprintln!("cannot open log file {}: {}", path.display(), e),
+            Err(e) => console_line(
+                true,
+                &format!("cannot open log file {}: {}", path.display(), e),
+            ),
         }
     }
 }
