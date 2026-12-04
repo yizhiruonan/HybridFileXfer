@@ -2301,7 +2301,10 @@ fn fill_qr_window(win: &QrWindow) {
     let url = hfx_receiver::qr::pair_url(host, hfx_receiver::webserve::WEB_PORT, &token);
     // 5 分钟：够用户拿起手机、对准屏幕、点确认；又不能长到让一枚被拍下的码长期有效
     hfx_receiver::webserve::arm_invite(token.clone(), std::time::Duration::from_secs(300));
-    match hfx_receiver::qr::render(&url, 6, hfx_receiver::qr::QUIET_MODULES) {
+    // 底色跟着窗口走（slint 里 code-bg = 亮色主题取 dlg-bg，暗色主题取白）
+    let bg = win.get_code_bg();
+    let bg = [bg.red(), bg.green(), bg.blue()];
+    match hfx_receiver::qr::render_on(&url, 6, hfx_receiver::qr::QUIET_MODULES, bg) {
         Ok(bitmap) => {
             let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
                 &bitmap.rgba,
@@ -2311,6 +2314,12 @@ fn fill_qr_window(win: &QrWindow) {
             win.set_code(slint::Image::from_rgba8(pixels));
             // 窗口上只留一句话（用户要求精简）：令牌和连接串都不显示 ——
             // 手机端没有手输入口，写出来只会让人以为要输一遍。
+            // 令牌写进日志：真出问题时（比如"扫了没反应"）能一眼看到当时那枚码，
+            // 而不用让用户把屏幕拍下来。
+            log::info(&format!(
+                "扫码连接：出码 {host}:{} 令牌 {token}（5 分钟内有效，一次性）",
+                hfx_receiver::webserve::WEB_PORT
+            ));
             win.set_status_text("用手机扫这个码".into());
             win.set_expired(false);
         }

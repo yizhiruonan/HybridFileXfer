@@ -23,7 +23,20 @@ pub const QUIET_MODULES: u32 = 4;
 /// - module_px：一个模块画多少像素（整数，避免半像素导致扫码器认不出边界）
 /// - quiet_modules：静区宽度（模块数）
 pub fn render(text: &str, module_px: u32, quiet_modules: u32) -> Result<Bitmap, String> {
-    render_with(text, module_px, quiet_modules, QrCodeEcc::Medium)
+    render_on(text, module_px, quiet_modules, [0xFF, 0xFF, 0xFF])
+}
+
+/// 同 render，但静区（也就是"底色"）可以指定颜色。
+///
+/// 界面那边要它和窗口背景同色 —— 白方块贴在灰底对话框里像贴纸（用户 12-04 要求）。
+/// 注意：底色必须比模块亮，否则扫不出来；调用方负责挑一个够亮的颜色。
+pub fn render_on(
+    text: &str,
+    module_px: u32,
+    quiet_modules: u32,
+    bg: [u8; 3],
+) -> Result<Bitmap, String> {
+    render_with_bg(text, module_px, quiet_modules, QrCodeEcc::Medium, bg)
 }
 
 /// 同 render，但可以指定纠错等级（测试和调试用）。
@@ -32,6 +45,17 @@ pub fn render_with(
     module_px: u32,
     quiet_modules: u32,
     ecc: QrCodeEcc,
+) -> Result<Bitmap, String> {
+    render_with_bg(text, module_px, quiet_modules, ecc, [0xFF, 0xFF, 0xFF])
+}
+
+/// 真正的画图函数：纠错等级 + 底色都能指定。
+pub fn render_with_bg(
+    text: &str,
+    module_px: u32,
+    quiet_modules: u32,
+    ecc: QrCodeEcc,
+    bg: [u8; 3],
 ) -> Result<Bitmap, String> {
     if text.is_empty() {
         return Err("二维码内容为空".to_string());
@@ -44,8 +68,14 @@ pub fn render_with(
     let side_modules = modules + quiet_modules * 2;
     let side_px = side_modules * module_px;
 
-    // 先整体刷白（静区就是白的），再把黑模块画上去
-    let mut rgba = vec![255u8; (side_px * side_px * 4) as usize];
+    // 先整体刷成底色（静区就是这个色），再把黑模块画上去
+    let mut rgba = vec![0u8; (side_px * side_px * 4) as usize];
+    for px in rgba.chunks_exact_mut(4) {
+        px[0] = bg[0];
+        px[1] = bg[1];
+        px[2] = bg[2];
+        px[3] = 0xFF;
+    }
     for y in 0..modules {
         for x in 0..modules {
             if !code.get_module(x as i32, y as i32) {
@@ -298,6 +328,28 @@ mod tests {
         let grids = img.detect_grids();
         assert_eq!(grids.len(), 1, "应该正好认出一个二维码");
         let (_, content) = grids[0].decode().expect("解码失败");
+        assert_eq!(content, text);
+    }
+
+    /// 换底色之后，静区真的变成那个颜色，而且照样能扫出来。
+    ///
+    /// 界面那边把底色设成对话框背景（#F0F0F0）：视觉上是融进去了，但底色一旦暗到
+    /// 和模块分不开，码就废了 —— 这条测试把「还能解码」钉住。
+    #[test]
+    fn coloured_background_paints_the_quiet_zone_and_still_scans() {
+        let text = "hfx://pair?h=192.168.3.54&p=5742&t=CHR3UCTG";
+        let bg = [0xF0u8, 0xF0, 0xF0];
+        let bitmap = render_on(text, 6, QUIET_MODULES, bg).unwrap();
+        // 左上角一定落在静区里
+        assert_eq!(&bitmap.rgba[0..3], &bg);
+        // 而且整块图必须还能解回来
+        let w = bitmap.width as usize;
+        let h = bitmap.height as usize;
+        let gray: Vec<u8> = bitmap.rgba.chunks(4).map(|px| px[0]).collect();
+        let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| gray[y * w + x]);
+        let grids = img.detect_grids();
+        assert_eq!(grids.len(), 1, "换底色后应该还能认出一个二维码");
+        let (_, content) = grids[0].decode().expect("换底色后解码失败");
         assert_eq!(content, text);
     }
 }

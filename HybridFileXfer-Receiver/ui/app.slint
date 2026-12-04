@@ -3426,6 +3426,10 @@ export component QrWindow inherits Window {
     in-out property <string> status-text: "用手机扫这个码";
     // 没有局域网地址或者码过期时置 true：码变淡，提示别的
     in-out property <bool> expired: false;
+    // 二维码的底色 = 窗口底色（用户 12-04：二维码背景色和窗口背景色搞成同色）。
+    // 暗色主题下例外：白底的码才扫得出来，暗底上的码就是一张废图。
+    // Rust 那边按这个值画位图（qr::render_on），所以颜色改这里就够了。
+    in-out property <color> code-bg: HfxTheme.dark ? #FFFFFF : HfxTheme.dlg-bg;
 
     title: "扫码连接";
     width: 340px;
@@ -3444,13 +3448,12 @@ export component QrWindow inherits Window {
             padding: 16px;
             spacing: 10px;
 
-            // 二维码本体：白底（静区已经画进位图了，这里只给外框）
+            // 二维码本体：底色和窗口一样（静区已经画进位图了，所以这里不留边框，
+            // 让码直接贴在对话框上）
             Rectangle {
                 horizontal-stretch: 1;
                 vertical-stretch: 1;
-                background: #FFFFFF;
-                border-width: 1px;
-                border-color: HfxTheme.border-strong-2;
+                background: root.code-bg;
                 Image {
                     source: root.code;
                     image-fit: contain;
