@@ -281,4 +281,23 @@ mod tests {
         assert!(parse_pair_url("hfx://pair?h=192.168.3.54&p=5742&t=ABCDEFG0").is_err());
         assert!(parse_pair_url("hfx://pair?h=192.168.3.54&p=5742&t=SHORT").is_err());
     }
+
+    /// 最硬的一条：把画出来的位图**解码回字符串**。
+    ///
+    /// 前面那些测试只能证明「几何形状像二维码」；只有真解码一次，才能证明这张图
+    /// 拿去给手机扫是能认出来的（模块尺寸、静区、黑白极性任何一处错了这里都会红）。
+    #[test]
+    fn rendered_bitmap_decodes_back_to_the_same_text() {
+        let text = "hfx://pair?h=192.168.3.54&p=5742&t=CHR3UCTG";
+        let bitmap = render(text, 6, QUIET_MODULES).unwrap();
+        let w = bitmap.width as usize;
+        let h = bitmap.height as usize;
+        // 取红色通道当灰度：黑模块是 0，白底是 255
+        let gray: Vec<u8> = bitmap.rgba.chunks(4).map(|px| px[0]).collect();
+        let mut img = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| gray[y * w + x]);
+        let grids = img.detect_grids();
+        assert_eq!(grids.len(), 1, "应该正好认出一个二维码");
+        let (_, content) = grids[0].decode().expect("解码失败");
+        assert_eq!(content, text);
+    }
 }

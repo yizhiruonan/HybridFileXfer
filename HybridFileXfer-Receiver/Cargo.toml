@@ -48,6 +48,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_Networking_WinSock",
 ] }
 
+# 只有测试用：把画好的位图**解码回字符串**，证明这张图是真能被扫码器认出来的二维码
+# （纯 Rust，不留 C 依赖）
+[dev-dependencies]
+rqrr = "0.9"
+
 [build-dependencies]
 slint-build = "1.18"
 

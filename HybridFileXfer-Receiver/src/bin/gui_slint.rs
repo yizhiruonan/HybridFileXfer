@@ -2287,6 +2287,43 @@ fn trust_list_height(rows: &[TrustedRow]) -> f32 {
 ///
 /// 手机屏上就是分组显示的（「六位码：010 559」），电脑这边跟着分组，用户的视线
 /// 才不用在两种排版之间来回对。只在界面上分组，日志里仍是完整的六位数。
+/// 生成一枚新令牌、画好二维码、挂上邀请，并把这套东西塞进窗口。
+///
+/// 每次调用（打开窗口、点「换个码」）都会**换掉**上一枚令牌：旧码立刻作废，
+/// 免得用户把码截图发给别人之后还以为关了窗口就没事了。
+fn fill_qr_window(win: &QrWindow) {
+    let Some(host) = hfx_receiver::netif::pick_lan(&hfx_receiver::netif::local_ipv4()) else {
+        win.set_status_text("这台电脑没有局域网地址（先连上 Wi-Fi 或网线）".into());
+        win.set_link_text("".into());
+        win.set_expired(true);
+        return;
+    };
+    let token = hfx_receiver::qr::new_token();
+    let url = hfx_receiver::qr::pair_url(host, hfx_receiver::webserve::WEB_PORT, &token);
+    // 5 分钟：够用户拿起手机、对准屏幕、点确认；又不能长到让一枚被拍下的码长期有效
+    hfx_receiver::webserve::arm_invite(token.clone(), std::time::Duration::from_secs(300));
+    match hfx_receiver::qr::render(&url, 6, hfx_receiver::qr::QUIET_MODULES) {
+        Ok(bitmap) => {
+            let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &bitmap.rgba,
+                bitmap.width,
+                bitmap.height,
+            );
+            win.set_code(slint::Image::from_rgba8(pixels));
+            win.set_link_text(url.as_str().into());
+            // 令牌单独用文字写出来：万一手输（摄像头坏了/没有相机），照着这 8 位也能连
+            let hint = format!("用手机上的「多轨快传」扫这个码（令牌 {token}）");
+            win.set_status_text(hint.as_str().into());
+            win.set_expired(false);
+        }
+        Err(e) => {
+            log::warn(&format!("扫码连接：二维码生成失败（{e}）"));
+            win.set_status_text("二维码生成失败，看日志".into());
+            win.set_expired(true);
+        }
+    }
+}
+
 fn group_sas(code: &str) -> String {
     let code = code.trim();
     if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
@@ -2469,6 +2506,62 @@ fn main() -> Result<(), slint::PlatformError> {
     // 已信任设备列表**不在这个窗口里**（2026-12-01 用户定的方向）：它在主窗口的
     // 「设备」页，配对时没人要翻那张表。
     let pair_win = PairWindow::new()?;
+    // ---- 扫码连接（3.9）：电脑出码，手机扫 ----
+    //
+    // 原理：二维码里装的是 hfx://pair?h=<电脑IP>&p=5742&t=<一次性令牌>。手机扫到之后
+    // 拿令牌 POST…严格说是 GET 到 http://<电脑IP>:5742/qr?t=…&pp=<手机的5740端口> 报到；
+    // 电脑按这次 HTTP 连接的**来源 IP** 认出是哪台手机，然后反向去连它的 5740。
+    // 协议里手机始终是服务端，所以「扫码」省掉的不是连接方向，而是「找 IP」这一步 ——
+    // 公司/学校的无线网经常把 UDP 广播掐掉（AP 隔离、多 VLAN），这时候广播发现永远
+    // 找不到手机，扫码却能连上。
+    let qr_win = QrWindow::new()?;
+    // /qr 的回调跑在 webserve 的线程里：只往引擎的直连队列塞一条，不碰界面对象
+    // （Slint 的窗口对象不是 Send，跨线程碰它直接编译不过）。
+    hfx_receiver::webserve::set_qr_hook(Box::new(|ip, port| {
+        engine::push_manual_peer(ip, port);
+    }));
+    qr_win.on_close_clicked({
+        let qr_weak = qr_win.as_weak();
+        move || {
+            // 关窗即作废旧码：留着它就等于把「谁都能连」的时间窗延长到用户看不见
+            hfx_receiver::webserve::disarm_invite();
+            if let Some(win) = qr_weak.upgrade() {
+                let _ = win.hide();
+            }
+        }
+    });
+    qr_win.on_refresh_clicked({
+        let qr_weak = qr_win.as_weak();
+        move || {
+            if let Some(win) = qr_weak.upgrade() {
+                fill_qr_window(&win);
+            }
+        }
+    });
+    ui.on_qr_clicked({
+        let qr_weak = qr_win.as_weak();
+        let ui_weak = ui.as_weak();
+        let st = Arc::clone(&state);
+        move || {
+            // /qr 端点挂在 webserve（5742）上，而 webserve 是跟着引擎启动的。
+            // 用户点「扫码连接」就是想收文件，所以这里顺手把接收引擎开起来 ——
+            // 不然码能显示、手机扫码报到却没人接。
+            let dir = match st.lock() {
+                Ok(guard) => guard.config.receive_dir.clone(),
+                Err(_) => PathBuf::from("."),
+            };
+            let _ = &dir;
+            hfx_receiver::webserve::init(&hfx_receiver::util::normalize_dir(&dir));
+            if let Some(main) = ui_weak.upgrade() {
+                main.invoke_start_clicked();
+            }
+            if let Some(win) = qr_weak.upgrade() {
+                fill_qr_window(&win);
+                let _ = win.show();
+                log::info("扫码连接：已出码，等手机扫码报到（5 分钟内有效，一次性）");
+            }
+        }
+    });
     // 这串码是**哪台设备**的。界面上的「取消」按它来取消 —— 只取消这一台。
     // 不记这个就只能"取消所有正在配对的"，等于用户在 A 上点取消、把 B 也一起取消了。
     let pair_device: std::sync::Arc<std::sync::Mutex<String>> =

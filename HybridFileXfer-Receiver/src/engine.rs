@@ -9,7 +9,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -792,6 +792,37 @@ enum DiscoveryAttempt {
     Blocked,
 }
 
+/// 扫码报到之后要直连的对端：(IP, 手机监听端口)。
+///
+/// 为什么要有这条通道：平时靠 UDP 广播发现手机，可公司/学校的无线网常常把广播
+/// 或组播掐掉（AP 隔离、多 VLAN），于是电脑永远「没发现手机」。扫码等于用户亲手
+/// 把地址递给电脑，最准；引擎每一轮先看这里，再走广播发现。
+static MANUAL_PEERS: OnceLock<Mutex<Vec<(IpAddr, u16)>>> = OnceLock::new();
+
+fn manual_peers() -> &'static Mutex<Vec<(IpAddr, u16)>> {
+    MANUAL_PEERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// GUI 在扫码报到成功时调用（webserve 的 /qr 回调里）。
+pub fn push_manual_peer(ip: IpAddr, port: u16) {
+    if let Ok(mut queue) = manual_peers().lock() {
+        if !queue.iter().any(|(qip, qport)| *qip == ip && *qport == port) {
+            log::info(&format!("扫码配对：把 {}:{} 插到直连队列最前面", ip, port));
+            queue.push((ip, port));
+        }
+    }
+}
+
+fn take_manual_peer() -> Option<(IpAddr, u16)> {
+    manual_peers().lock().ok().and_then(|mut q| {
+        if q.is_empty() {
+            None
+        } else {
+            Some(q.remove(0))
+        }
+    })
+}
+
 fn try_discovery(
     discovery: &Discovery,
     options: &EngineOptions,
@@ -799,6 +830,11 @@ fn try_discovery(
     on_state: &StateSink,
     backoff: &mut Backoff,
 ) -> DiscoveryAttempt {
+    // 扫码报到过的先连：它比广播更可信，也免得广播被掐时一直「没发现手机」
+    if let Some((ip, port)) = take_manual_peer() {
+        log::info(&format!("{} {}:{}（扫码）", tr("直接连接", "connecting to"), ip, port));
+        return try_connect(ip, port, options, stop, on_state, backoff);
+    }
     let Some(peer) = discovery.best() else {
         return DiscoveryAttempt::NoPeer;
     };
@@ -811,7 +847,19 @@ fn try_discovery(
     );
     log::debug(&message);
     on_state(EngineState::Waiting(message));
-    match Session::connect(peer.ip, peer.port, &home_dir(options), 0) {
+    try_connect(peer.ip, peer.port, options, stop, on_state, backoff)
+}
+
+/// 连一台已知地址的手机，连上就一直跑到会话结束（和广播发现那条路完全同一套）。
+fn try_connect(
+    ip: IpAddr,
+    port: u16,
+    options: &EngineOptions,
+    stop: &Arc<AtomicBool>,
+    on_state: &StateSink,
+    backoff: &mut Backoff,
+) -> DiscoveryAttempt {
+    match Session::connect(ip, port, &home_dir(options), 0) {
         Ok(mut session) => {
             attach_channel_sink(&mut session, on_state);
             report_connected(&session, on_state);
@@ -826,7 +874,7 @@ fn try_discovery(
         }
         Err(e) => {
             if e.kind() == std::io::ErrorKind::PermissionDenied {
-                log::warn(&format!("{} {}: {}", refused_headline(&e), peer.ip, e));
+                log::warn(&format!("{} {}: {}", refused_headline(&e), ip, e));
                 on_state(EngineState::Blocked(blocked_message(&e)));
                 return DiscoveryAttempt::Blocked;
             }
