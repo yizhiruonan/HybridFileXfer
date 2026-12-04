@@ -14,6 +14,8 @@ pub mod netif;
 pub mod pairing;
 pub mod progress;
 pub mod proto;
+/// 二维码：把「连上这台电脑」的信息编成位图（GUI 显示 + 单测都在这里）
+pub mod qr;
 pub mod queue;
 pub mod ratelimit;
 pub mod receiver;

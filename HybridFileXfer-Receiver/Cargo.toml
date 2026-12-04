@@ -28,6 +28,8 @@ ring = "0.17"
 # 更新检测：用 native-tls（走 Windows 证书库），这样系统代理/镜像证书也能校验通过
 ureq = { version = "2", features = ["json", "native-certs"] }
 serde_json = "1"
+# 二维码连接：纯 Rust 实现，不引 C 依赖（能直接编成静态 exe）
+qrcodegen = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
