@@ -3421,10 +3421,9 @@ export component PushWindow inherits Window {
 export component QrWindow inherits Window {
     // 二维码位图（Rust 里用 hfx_receiver::qr::render 画好传进来）
     in-out property <image> code;
-    // 码下面那行字：hfx://pair?h=…&p=…&t=…
-    in-out property <string> link-text: "";
-    // 状态行：等手机扫 / 已报到 / 过期
-    in-out property <string> status-text: "用手机上的「多轨快传」扫这个码";
+    // 只留一行话（用户 12-04：扫码窗口再精简文本）。原来那行 hfx://pair?… 的
+    // 连接串已经删掉 —— 它是给开发者看的，用户照着输也输不对，纯噪声。
+    in-out property <string> status-text: "用手机扫这个码";
     // 没有局域网地址或者码过期时置 true：码变淡，提示别的
     in-out property <bool> expired: false;
 
@@ -3432,7 +3431,6 @@ export component QrWindow inherits Window {
     width: 340px;
     min-height: 440px;
 
-    callback refresh-clicked();
     callback close-clicked();
 
     Rectangle {
@@ -3470,22 +3468,10 @@ export component QrWindow inherits Window {
                 overflow: elide;
             }
 
-            Text {
-                text: root.link-text;
-                font-size: 9px;
-                color: HfxTheme.text-dim;
-                horizontal-alignment: center;
-                overflow: elide;
-            }
-
             HorizontalLayout {
                 height: 26px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                SecondaryButton {
-                    label: "换个码";
-                    clicked => { root.refresh-clicked(); }
-                }
                 SecondaryButton {
                     label: "关闭";
                     clicked => { root.close-clicked(); }

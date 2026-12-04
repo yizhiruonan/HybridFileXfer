@@ -2293,8 +2293,7 @@ fn trust_list_height(rows: &[TrustedRow]) -> f32 {
 /// 免得用户把码截图发给别人之后还以为关了窗口就没事了。
 fn fill_qr_window(win: &QrWindow) {
     let Some(host) = hfx_receiver::netif::pick_lan(&hfx_receiver::netif::local_ipv4()) else {
-        win.set_status_text("这台电脑没有局域网地址（先连上 Wi-Fi 或网线）".into());
-        win.set_link_text("".into());
+        win.set_status_text("这台电脑没有局域网地址（先连 Wi-Fi 或网线）".into());
         win.set_expired(true);
         return;
     };
@@ -2310,10 +2309,9 @@ fn fill_qr_window(win: &QrWindow) {
                 bitmap.height,
             );
             win.set_code(slint::Image::from_rgba8(pixels));
-            win.set_link_text(url.as_str().into());
-            // 令牌单独用文字写出来：万一手输（摄像头坏了/没有相机），照着这 8 位也能连
-            let hint = format!("用手机上的「多轨快传」扫这个码（令牌 {token}）");
-            win.set_status_text(hint.as_str().into());
+            // 窗口上只留一句话（用户要求精简）：令牌和连接串都不显示 ——
+            // 手机端没有手输入口，写出来只会让人以为要输一遍。
+            win.set_status_text("用手机扫这个码".into());
             win.set_expired(false);
         }
         Err(e) => {
@@ -2527,14 +2525,6 @@ fn main() -> Result<(), slint::PlatformError> {
             hfx_receiver::webserve::disarm_invite();
             if let Some(win) = qr_weak.upgrade() {
                 let _ = win.hide();
-            }
-        }
-    });
-    qr_win.on_refresh_clicked({
-        let qr_weak = qr_win.as_weak();
-        move || {
-            if let Some(win) = qr_weak.upgrade() {
-                fill_qr_window(&win);
             }
         }
     });
