@@ -2291,6 +2291,16 @@ fn trust_list_height(rows: &[TrustedRow]) -> f32 {
 ///
 /// 每次调用（打开窗口、点「换个码」）都会**换掉**上一枚令牌：旧码立刻作废，
 /// 免得用户把码截图发给别人之后还以为关了窗口就没事了。
+thread_local! {
+    /// 当前这枚码的截止时间（UI 线程专用：Slint 对象不跨线程，这里也就跟着不跨）。
+    /// fill_qr_window 写、1 秒一拍的过期计时器读、关窗时清空。
+    static QR_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// 码的有效期。和 webserve::arm_invite 的 TTL 必须是同一个数 ——
+/// 两边不一致就会出现「界面说还有效 / 电脑已经不认」或者反过来。
+const QR_TTL: Duration = Duration::from_secs(300);
+
 fn fill_qr_window(win: &QrWindow) {
     let Some(host) = hfx_receiver::netif::pick_lan(&hfx_receiver::netif::local_ipv4()) else {
         win.set_status_text("这台电脑没有局域网地址（先连 Wi-Fi 或网线）".into());
@@ -2300,7 +2310,10 @@ fn fill_qr_window(win: &QrWindow) {
     let token = hfx_receiver::qr::new_token();
     let url = hfx_receiver::qr::pair_url(host, hfx_receiver::webserve::WEB_PORT, &token);
     // 5 分钟：够用户拿起手机、对准屏幕、点确认；又不能长到让一枚被拍下的码长期有效
-    hfx_receiver::webserve::arm_invite(token.clone(), std::time::Duration::from_secs(300));
+    hfx_receiver::webserve::arm_invite(token.clone(), QR_TTL);
+    QR_DEADLINE.with(|slot| slot.set(Some(std::time::Instant::now() + QR_TTL)));
+    // 重新出码要把上一枚的「过期」状态清掉，否则新码一出来就是灰的
+    win.set_expired(false);
     // 底色跟着窗口走（slint 里 code-bg = 亮色主题取 dlg-bg，暗色主题取白）
     let bg = win.get_code_bg();
     let bg = [bg.red(), bg.green(), bg.blue()];
@@ -2532,11 +2545,36 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             // 关窗即作废旧码：留着它就等于把「谁都能连」的时间窗延长到用户看不见
             hfx_receiver::webserve::disarm_invite();
+            QR_DEADLINE.with(|slot| slot.set(None));
             if let Some(win) = qr_weak.upgrade() {
                 let _ = win.hide();
             }
         }
     });
+    // 码的 5 分钟有效期：到点把码置灰，并说清楚下一步（关掉重开）。
+    // 没有这个，用户看到的就是"码还在，扫了却没反应" —— 因为过期只在电脑内部，
+    // 界面上什么都没变。1 秒查一次足够（有效期是分钟级），不跟 16ms 那条渲染定时器抢。
+    let mut qr_expiry_timer: Option<slint::Timer> = None;
+    {
+        let qr_weak = qr_win.as_weak();
+        let expiry_timer = slint::Timer::default();
+        expiry_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(1000),
+            move || {
+                let Some(win) = qr_weak.upgrade() else { return };
+                let Some(deadline) = QR_DEADLINE.with(|slot| slot.get()) else { return };
+                if win.get_expired() || std::time::Instant::now() < deadline {
+                    return;
+                }
+                win.set_expired(true);
+                win.set_status_text("这个码过期了，关掉再点一次「扫码连接」".into());
+                log::info("扫码连接：二维码已过期（5 分钟）");
+            },
+        );
+        // 计时器必须活得和界面一样久：交给 main 的局部变量兜着（run() 返回前不 drop）
+        qr_expiry_timer = Some(expiry_timer);
+    }
     ui.on_qr_clicked({
         let qr_weak = qr_win.as_weak();
         let ui_weak = ui.as_weak();
