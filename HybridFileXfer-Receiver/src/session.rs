@@ -4912,6 +4912,244 @@ mod tests {
         assert!(std::path::Path::new(&folder_path).is_dir());
     }
 
+    /// 电脑推文件时**手机端是接收方**。这块按 HFXServer 的收端时序写：
+    /// 握手 → REQUEST_SEND + RESUME_STATE → 从两条传输通道收块 → 回自己的 RESULT → 读电脑的 RESULT。
+    struct SentBlock {
+        dest: String,
+        index: i32,
+        length: i32,
+        data: Vec<u8>,
+    }
+
+    /// 收一条传输通道上的所有块，直到 EOF。返回（块表，最后一个帧的 opcode）。
+    fn read_sent_blocks(mut r: &TcpStream) -> (Vec<SentBlock>, i16) {
+        let mut blocks = Vec::new();
+        loop {
+            let kind = proto::read_i16(&mut r).unwrap();
+            match kind {
+                transfer::FILE => {
+                    let _file_index = proto::read_i32(&mut r).unwrap();
+                    let dest = proto::read_utf(&mut r).unwrap();
+                    let _mtime = proto::read_i64(&mut r).unwrap();
+                    let _total = proto::read_i64(&mut r).unwrap();
+                    let index = proto::read_i32(&mut r).unwrap();
+                    let length = proto::read_i32(&mut r).unwrap();
+                    let crc = proto::read_i32(&mut r).unwrap() as u32;
+                    let mut data = vec![0u8; length as usize];
+                    if length > 0 {
+                        r.read_exact(&mut data).unwrap();
+                    }
+                    // CRC 在数据前面（见 send_task）：收端先校验再落盘
+                    assert_eq!(
+                        crc32fast::hash(&data),
+                        crc,
+                        "块 #{} 的 CRC32 与帧头里的不一致",
+                        index
+                    );
+                    blocks.push(SentBlock {
+                        dest,
+                        index,
+                        length,
+                        data,
+                    });
+                }
+                // EOF = 这条通道没活了；其它收尾帧（读文件出错等）也是一条通道的终点
+                other => return (blocks, other),
+            }
+        }
+    }
+
+    /// 假的"收文件的手机"：电脑推给它的块全收下，回一帧自己的 RESULT，再读电脑的结论。
+    fn spawn_mock_phone_receiving(
+        listener: TcpListener,
+        sources: Vec<String>,
+        phone_dir: String,
+        pc_dir: String,
+        home_dir: String,
+    ) -> thread::JoinHandle<(Vec<SentBlock>, bool)> {
+        thread::spawn(move || {
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut cr: &TcpStream = &control;
+            let mut cw: &TcpStream = &control;
+            let mut header = [0u8; 4];
+            cr.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut cr).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut cw, true).unwrap();
+            let pc_limit = proto::read_i32(&mut cr).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            // 两条通道（相当于手机报了两张网卡）
+            proto::write_i32(&mut cw, 2).unwrap();
+            for name in ["USB_ADB", "wlan0"] {
+                proto::write_utf(&mut cw, name).unwrap();
+                proto::write_u8(&mut cw, 4).unwrap();
+                cw.write_all(&[127, 0, 0, 1]).unwrap();
+                proto::write_u8(&mut cw, 0).unwrap();
+            }
+            let mut transfers = Vec::new();
+            for _ in 0..2 {
+                let (transfer, _) = listener.accept().unwrap();
+                transfer
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                assert!(!proto::read_utf(&mut cr).unwrap().is_empty());
+                proto::write_bool(&mut cw, true).unwrap();
+                transfers.push(transfer);
+            }
+            // 缓冲握手 + 文件系统 / 家目录
+            proto::write_i32(&mut cw, 512).unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            assert_eq!(
+                proto::read_i32(&mut cr).unwrap(),
+                proto::current_file_system()
+            );
+            assert_eq!(proto::read_utf(&mut cr).unwrap(), home_dir);
+
+            // 手机来取文件：REQUEST_SEND {count, sources...} {phone_dir} {phone_fs} {pc_dir}
+            proto::write_i16(&mut cw, controller::REQUEST_SEND).unwrap();
+            proto::write_i32(&mut cw, sources.len() as i32).unwrap();
+            for source in &sources {
+                proto::write_utf(&mut cw, source).unwrap();
+            }
+            proto::write_utf(&mut cw, &phone_dir).unwrap();
+            proto::write_i32(&mut cw, proto::current_file_system()).unwrap();
+            proto::write_utf(&mut cw, &pc_dir).unwrap();
+            // 紧接着一帧"我已经有哪些块"（这里一个都没有 → 从头传）
+            proto::write_i16(&mut cw, controller::RESUME_STATE).unwrap();
+            proto::write_i32(&mut cw, 0).unwrap();
+            cw.flush().unwrap();
+
+            // 两条通道各起一个读线程，把自己那条收干净
+            let mut handles = Vec::new();
+            for transfer in transfers {
+                handles.push(thread::spawn(move || read_sent_blocks(&transfer)));
+            }
+            let mut blocks: Vec<SentBlock> = Vec::new();
+            let mut last = Vec::new();
+            for handle in handles {
+                let (mut part, end) = handle.join().unwrap();
+                blocks.append(&mut part);
+                last.push(end);
+            }
+            assert_eq!(
+                last,
+                vec![transfer::EOF, transfer::EOF],
+                "两条通道都该以 EOF（数据发完）收尾，而不是中途出错"
+            );
+
+            // 按块还原出手机"落盘"的那个文件，算指纹回给电脑。
+            // 走临时文件是为了复用 sha256_file（和生产代码同一套算法，不另写一份）。
+            let mut by_index = std::collections::BTreeMap::new();
+            for block in &blocks {
+                by_index.insert(block.index, block.data.clone());
+            }
+            let mut whole = Vec::new();
+            for data in by_index.values() {
+                whole.extend_from_slice(data);
+            }
+            let digest = {
+                let path = std::env::temp_dir()
+                    .join(format!("hfx-mock-received-{}.bin", std::process::id()));
+                std::fs::write(&path, &whole).unwrap();
+                let digest = sha256_file(&path).unwrap();
+                let _ = std::fs::remove_file(&path);
+                digest
+            };
+            proto::write_i16(&mut cw, controller::RESULT).unwrap();
+            proto::write_bool(&mut cw, true).unwrap();
+            proto::write_i32(&mut cw, 1).unwrap();
+            proto::write_i64(&mut cw, digest.size as i64).unwrap();
+            cw.write_all(&digest.sha256).unwrap();
+            cw.flush().unwrap();
+
+            // 电脑的结论帧必须在通道收完 EOF 之后才来（先关通道再写结论，手机会判失败）
+            assert_eq!(
+                next_opcode(&mut cr),
+                controller::RESULT,
+                "电脑发完之后应当回一帧 RESULT"
+            );
+            let pc_ok = proto::read_bool(&mut cr).unwrap();
+            let pc_digests = proto::read_i32(&mut cr).unwrap();
+            (blocks, pc_ok && pc_digests == 0)
+        })
+    }
+
+    /// 电脑 → 手机推送的端到端用例（task-8）：REQUEST_SEND 之后切块、过传输通道、收尾对指纹。
+    /// 重点盯三件事：
+    ///   1. 切好的块不重不漏（每块恰好一次，索引连续）；
+    ///   2. 数据逐字节与源文件一致（CRC 与内容都验）；
+    ///   3. 全程走**不加密**通道（mock 从不谈加密，正是真机默认路径），
+    ///      且电脑的 RESULT 在两条通道 EOF 之后才到。
+    #[test]
+    fn sends_files_to_a_mock_phone() {
+        let _serial = rate_serial();
+        let dir = temp_dir("send");
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 源文件故意做成「两块半」：能同时验整块和尾块
+        let payload: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 100))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let source = dir.join("push me.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let source_path = source.to_string_lossy().to_string();
+
+        let phone_dir = "/sdcard/Download/HybridFileXfer".to_string();
+        let server = spawn_mock_phone_receiving(
+            listener,
+            vec![source_path],
+            phone_dir,
+            home.clone(),
+            home.clone(),
+        );
+        let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        session.device = "MOCK-PUSH-PHONE".to_string();
+        let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+        let stop = Arc::new(AtomicBool::new(false));
+        // 手机回完结论就把控制通道关掉 → 电脑这边按 Disconnected 收场
+        let _ = session.run(&receiver, &stop);
+        let (blocks, pc_ok) = server.join().unwrap();
+
+        assert!(pc_ok, "电脑端的结论帧应当是 ok，且发送方向不带指纹表");
+        let expected_blocks = (payload.len() as u64).div_ceil(BLOCK_SIZE) as i32;
+        assert_eq!(
+            blocks.len() as i32,
+            expected_blocks,
+            "块数应当等于 ceil(大小 / BLOCK_SIZE)"
+        );
+        let mut seen: Vec<i32> = blocks.iter().map(|b| b.index).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (0..expected_blocks).collect::<Vec<_>>(),
+            "切块索引必须连续且不重复"
+        );
+        // 两条通道并发抢任务，按索引拼回来才等于原文件
+        let mut rebuilt = vec![0u8; payload.len()];
+        for block in &blocks {
+            assert!(
+                block.dest.ends_with("push me.bin"),
+                "目标路径应当落在手机目录下，实际 {}",
+                block.dest
+            );
+            assert_eq!(block.length as usize, block.data.len());
+            let start = block.index as usize * BLOCK_SIZE as usize;
+            rebuilt[start..start + block.data.len()].copy_from_slice(&block.data);
+        }
+        assert_eq!(rebuilt, payload, "按块拼回来的内容要和源文件逐字节一致");
+    }
+
     /// 2026-11-17：手机端把同一块发了两遍、漏了另一块 ——
     /// 文件大小照样等于声明大小（set_len 预先占满），收到的字节数也"刚好"，
     /// 但内容是坏的。这就是 NEXT-TODO 第 11 条「大小一致、SHA-256 不一致」。
