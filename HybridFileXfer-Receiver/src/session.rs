@@ -5869,6 +5869,12 @@ fn send_task<W: Write>(
             proto::write_i32(stream, crc32fast::hash(&buffer) as i32)?;
             stream.write_all(&buffer)?;
             stream.flush()?;
+            // 发送方向同样要喂看门狗：LAST_FRAME 只在控制通道有帧时才刷新，而
+            // 限速 10MB/s 推 100MB 要整整 10 秒，控制通道一个帧都没有，
+            // 于是每推一个大文件就误报一行「会话疑似卡住：已经 10.x 秒没有任何新帧」
+            // （2026-12-04 真机：10.0s 推完 100.0 MB，紧接着就是这条误报）。
+            // 接收方向在 TransferReader::read 里喂的是同一处，两边对称。
+            crate::progress::frame();
 
             sent.fetch_add(*length as u64, Ordering::Relaxed);
             crate::receiver::PROGRESS.mark_sent(
