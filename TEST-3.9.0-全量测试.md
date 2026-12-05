@@ -12,6 +12,47 @@
 运行环境：Windows 桌面端 + 小米平板 7 Pro（`a6eb08a5`，USB 连接），
 电脑局域网 `192.168.3.54`，测试目录 `C:\Users\nil\Desktop\hfx-rc-run\test-tmp`。
 
+## 〇、15:2x 追加：无线调试 + 第二台手机（Redmi K70 Ultra）
+
+| 项 | 结果 |
+|---|---|
+| `adb pair 192.168.3.119:36307 562535` | ✅ `Successfully paired to ... [guid=adb-HUHES8F6TO5X69H6-B3IqnS]` |
+| `adb connect 192.168.3.119:41531` | ✅ connected（三台设备并列） |
+| 手机端 App | 原来是 3.8.0（versionCode 370），`adb install -r` 升到 **3.9.0** ✅ |
+
+### 发现并修掉的真 bug：一台手机显示成两台
+
+无线调试下同一台手机会同时列两条 adb 通道：
+
+```
+192.168.3.119:41531                                ← adb connect 建的
+adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp  ← mDNS 自动发现的
+```
+
+两条都是 `device` 状态，程序按 serial 当设备，于是**同一台手机连了两次**，
+界面「已连接的设备」显示 **3 台**（平板 1 + 手机 2），多出来的那台永远停在「等待连接」。
+
+改法：`adb.rs` 里按 `ro.serialno`（物理序列号，换通道不变）归并，一台设备只留一条，
+优先 USB > `IP:端口` > mDNS 名。问不到序列号的设备**原样保留**（宁可多一条，不能少一条）。
+
+4 个单元测试（`adb::dedupe_tests`）：同机两通道并成一条 / USB 优先 / 不同手机不并 / 未知身份不丢。
+**改坏验证**：把 `if best.is_empty()` 改成 `if true` → 2 个用例转红（`same_phone_two_transports_collapses_to_one`、
+`usb_wins_over_ip_and_mdns`），还原后 6/6 绿，全量 `cargo test` **208 passed**。
+
+实测：改之前「已连接的设备 3 台」，改之后 **2 台**，log 里只有一条
+`开始连接设备 192.168.3.119:41531` / `检测到手机 192.168.3.119:41531`。
+
+### 卡住：手机连上后立刻被「配对」拒掉
+
+```
+[I] 已连接，通道： USB_ADB, USB_ADB#2, wlan0, wlan0#2, wlan0#3, wlan0#4
+[W] 对端要求配对，本端未开启配对 192.168.3.119:41531: 该设备已开启「配对与加密」，
+    本端未开启配对，连接被拒绝。
+```
+
+这是**设计如此**：K70 Ultra 上开着「配对与加密（实验）」，电脑端 `secure_pairing = 0`。
+两条路 —— 电脑端配对一次，或关掉手机那个开关。⬜ 待定
+
 ## 一、自动化测试
 
 | # | 项 | 命令 | 结果 |
