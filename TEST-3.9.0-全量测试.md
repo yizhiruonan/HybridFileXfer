@@ -113,12 +113,31 @@ Android 细分：`PairCryptoTest` 8、`PairHandshakeTest` 5、`PairingManagerTes
 
 | # | 项 | 为什么还没测 |
 |---|---|---|
-| 8 | 双机同传（两台同时连、并发传） | ⬜ 等双设备插上 |
+| 8 | 双机同传（两台同时连、并发传） | ⬜ **设备已就位**（平板 USB + K70 无线），可直接测 |
 | 9 | 扫码配对（本轮包） | ⬜ 上一版 12-05 13:03 扫过；这版改过对话框边框和标题栏，需要再扫一次 |
 | 10 | 局域网扫码（没有 adb 时走广播 + 报到） | ⬜ 需要拔掉 USB 或第二台手机走 Wi-Fi |
 | 11 | 取消接收 / 取消发送 交互 | ⬜ 需要一台设备在传的过程中点取消 |
 | 12 | 断点续传（`.hfxpart`） | ⬜ 大文件中途断开，需要人工断线 |
 | 13 | 界面卡顿 ≤ 1 帧（UI 线程 2561 ms 那次） | ⬜ 需要两台设备同时传，抓 16 ms tick 的掉帧数 |
+
+## 三·补、15:5x 状态：配对门禁改动未验证（**测试当前是红的**）
+
+点过「配对手机…」之后，进程内 `pairing::set_enabled(true)` 一直粘着，`gate()` 把它当成
+"本端开着配对"，于是没接配对协议的小米平板被一起拒掉。改法是新增
+`wire::request_user_pairing()`，`gate()` 只认用户显式要求过的配对。
+
+改动已落盘，但**编译验证没做完**，`cargo test --lib` 有 5 个会话用例红：
+
+- `pairing_on_makes_the_whole_session_encrypted`
+- `pairing_mode_stays_on_across_retries`
+- `first_pairing_reports_the_six_digit_code_before_confirm`
+- `every_channel_header_goes_out_before_the_first_reply`
+- `without_pairing_mode_an_unknown_phone_is_aborted`
+
+原因：`session::secure_session_e2e` 的 `PairingOn` 夹具（`session.rs` ~6388 行）只调
+`set_enabled_for_test(true)`，缺一句 `request_user_pairing()`。⬜ 待修
+
+**在这个全绿之前，上面 §三 的待测项与发布都要等。**
 
 ## 四、这轮顺手确认的历史问题
 
