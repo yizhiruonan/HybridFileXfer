@@ -37,15 +37,28 @@ pub struct Config {
     pub speed_limit_mb: u32,
     /// 安全配对（PAIR）总开关，默认**关闭**。
     ///
-    /// 关闭时握手与 3.7.1（VERSION_CODE 309）逐字节一致：不插 PAIR 消息、不加密，
-    /// 所以任何一个 KAT 不过、或真机上出现回归，改这一行就能整条链路退回，
+    /// 关闭时（默认）握手与**同为 319** 的对端逐字节一致：不插 PAIR 消息、不加密。
+    /// 与 3.7.1（309）相比结构与字段次序完全相同，**只有版本字段从 309 变成 319** ——
+    /// 而版本判定是严格相等，所以 309 与 319 **不会**互通（有意打断，见 proto::VERSION_CODE），
+    /// 发版说明里必须写明这一条。
+    /// 这样任何一个 KAT 不过、或真机上出现回归，改这一行就能整条链路退回明文，
     /// 不用回滚代码。打开后要求两端都是 319 且都开着，否则按版本不匹配拒绝
     /// （见 _worklog/dev-docs/PAIRING-PLAN.md 的 §6 兼容矩阵）。
+    /// **3.8.0 的配对是实验功能**：电脑端目前只有命令行 `--pair` 能发起，图形界面版
+    /// 没有「配对手机」按钮 —— 只打开手机端开关、坐等电脑弹窗是等不到的。
     pub secure_pairing: bool,
     /// 独立传输窗口上次被用户拖到的位置（物理像素，窗口左上角）。
     /// None = 还没摆过 / 用户没拖过，第一次出现时自己贴到工作区右下角。
     /// 两个坐标都必须有：文件被手改坏、只剩半行时当作没存过。
     pub xfer_win_pos: Option<(i32, i32)>,
+    /// 界面明暗：0 跟随系统 / 1 浅色 / 2 深色（和手机端一个说法，存文件所以冷启动不闪）
+    pub theme_mode: u8,
+    /// 使用 Windows 系统强调色（设置里的「使用系统强调色」），默认**关**。
+    ///
+    /// 默认关的理由和手机端的动态取色一致：开着它，同一台机器、同一份日志，
+    /// 用户改一下强调色界面就不一样，别人收到的 bug 截图复现不出来。
+    /// 想用的人自己去设置里打开。
+    pub use_system_accent: bool,
 }
 
 impl Default for Config {
@@ -64,6 +77,10 @@ impl Default for Config {
             // 默认关闭：这个开关是新协议的"安全绳"，不许默认打开。
             secure_pairing: false,
             xfer_win_pos: None,
+            // 默认跟随系统：老用户升级后看到的就是系统该有的样子，不用重新选一遍
+            theme_mode: 0,
+            // 默认关：界面主色保持品牌蓝，谁想要跟着系统变谁自己开
+            use_system_accent: false,
         }
     }
 }
@@ -162,6 +179,17 @@ impl Config {
                 "secure_pairing" | "pairing" => {
                     cfg.secure_pairing = !(value == "0" || value.eq_ignore_ascii_case("false"));
                 }
+                // 明暗 / 风格：越界一律钳回 0，别让一个手改坏的数字把界面弄成空白
+                "theme_mode" | "dark_mode" => {
+                    cfg.theme_mode = match value.parse::<u8>() {
+                        Ok(m) if m <= 2 => m,
+                        _ => 0,
+                    };
+                }
+                // 1 = 打开（默认关闭），写法与 minimize_to_tray / sendto 一致
+                "use_system_accent" | "system_accent" => {
+                    cfg.use_system_accent = !(value == "0" || value.eq_ignore_ascii_case("false"));
+                }
                 "xfer_win_x" => {
                     win_x = value.parse::<i32>().ok();
                 }
@@ -205,8 +233,19 @@ impl Config {
              # 用户拖过就记住；拔掉副屏 / 改分辨率后位置落到屏幕外会自动回落右下角\n\
              xfer_win_x = {}\n\
              xfer_win_y = {}\n\
-             # 安全配对（1 开启 / 0 关闭）。关闭时与旧版逐字节一致；开启要求两端都支持配对\n\
-             secure_pairing = {}\n",
+             # 安全配对（1 开启 / 0 关闭，默认 0 = 与 3.7.x 行为一致）。开启要求两端都支持配对。\n\
+             # 开启后「每次连接都允许配对新设备」（与命令行 --pair 的粘性语义相同）：\n\
+             #   * 已配对过的设备：每次连接都走认证（2 秒级，无需人工比对，通道加密）；\n\
+             #   * 没配对过的设备：**明确报错**并提示在电脑端点「配对手机…」（不会静默重试）；\n\
+             #   * 手机上没开「配对与加密」时：按明文老路径连接，不受影响。\n\
+             # 只想临时配一台、不想常开这个开关：用界面上的「配对手机…」按钮（它不写配置）。\n\
+             secure_pairing = {}\n\
+             # 界面明暗：0 跟随系统 / 1 浅色 / 2 深色\n\
+             theme_mode = {}\n\
+             # 使用系统强调色（1 开启 / 0 关闭）。开启后主按钮/选中/进度条跟随\n\
+             # Windows「个性化 → 颜色」里的强调色；默认关\n\
+             use_system_accent = {}\n\
+",
             self.receive_dir.display(),
             self.port,
             self.adb_path
@@ -230,7 +269,9 @@ impl Config {
             self.xfer_win_pos
                 .map(|(_, y)| y.to_string())
                 .unwrap_or_default(),
-            if self.secure_pairing { "1" } else { "0" }
+            if self.secure_pairing { "1" } else { "0" },
+            self.theme_mode,
+            if self.use_system_accent { "1" } else { "0" }
         );
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);

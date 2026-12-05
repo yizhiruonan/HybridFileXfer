@@ -27,6 +27,9 @@ struct Args {
     lang: Option<Lang>,
     /// 307：本机限速（MB/s），0 = 不限速。和手机端互相协商，取非零里较小的一个。
     speed_limit_mb: Option<u32>,
+    /// 允许配对新手机（首次配对）。**粘到进程结束**：引擎每 ~20 秒重试一次，
+    /// 一次性开关在第一次失败后就不会再进配对模式（见 `wire::set_pairing_mode`）。
+    pair: bool,
 }
 
 fn main() {
@@ -133,7 +136,35 @@ fn run() -> i32 {
     log::init(Some(exe_dir.join("receiver.log")), args.verbose);
     // 命令行版虽然能看见 stderr，但开机脚本里那点输出没人看；落盘才查得到
     log::install_panic_hook();
+    // 首次配对时电脑必须把 6 位配对码显示出来：手机那头显示了、这头什么都没有，
+    // 「两边对着看」就只剩一边，SAS 防中间人的意义归零。这里打到 stdout（宽度固定，
+    // 一眼能圈出来），日志里另有一份（wire::run 里那句 info）。
+    hfx_receiver::pairing::wire::set_sas_reporter(Some(Arc::new(|_device: &str, code: &str| {
+        println!();
+        println!("  ┌── 配对码 ────────────────────┐");
+        println!("  │         {}         │", code);
+        println!("  └──────────────────────────────┘");
+        println!("   手机上显示的数字必须与它一致。不一致就是有人在中间拦截，请点取消。");
+        println!();
+    })));
     print_banner(&cfg, &config_path, &exe_dir, args.ip, limit_from_cli);
+
+    if args.pair {
+        // `--pair` 一步到位：既表示「本次运行允许配对」，也隐式打开配对总开关。
+        // 只开其中一个的话，用户会得到一个「什么都不做、也不报错」的运行 —— 那是今天
+        // 真机上已经踩过一次的坑（库好了，但没有任何入口把它打开）。
+        hfx_receiver::pairing::set_enabled(true);
+        // 同上：记牢"用户自己要配对"，配完一台别把没接配对协议的老设备一起拒掉。
+        hfx_receiver::pairing::wire::request_user_pairing();
+        hfx_receiver::pairing::wire::set_pairing_mode(true);
+        let line = i18n::tr(
+            "配对模式：开 —— 每次连接都会尝试配对一台新手机（比对 6 位码）",
+            "pairing mode: on - every connection may pair a new phone (compare the 6 digits)",
+        );
+        log::info(line);
+        println!(" {}", line);
+        println!();
+    }
 
     let mode = if args.discover {
         ConnectMode::Discovery
@@ -145,11 +176,19 @@ fn run() -> i32 {
     };
     let options = engine::options_from_config(&cfg, mode, &exe_dir);
     let stop = Arc::new(AtomicBool::new(false));
-    engine::run(options, stop, Arc::new(|state: EngineState| {
-        if let EngineState::Retrying(message) = state {
-            let _ = message;
-        }
-    }));
+    engine::run(
+        options,
+        stop,
+        Arc::new(|state: EngineState| {
+            // 命令行版也要把「不会自动重试」那类结论打到屏幕上。
+            // 以前这个闭包什么都不做：Blocked 的说明只进了日志文件，用户在终端里
+            // 看到的是程序在不停重试、然后一声不响地退出 —— 等于没说。
+            if let EngineState::Blocked(message) = state {
+                println!();
+                println!(" {}{}", i18n::tr("无法连接：", "cannot connect: "), message);
+            }
+        }),
+    );
     0
 }
 
@@ -237,6 +276,7 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
         match arg.as_str() {
             "-h" | "--help" => args.help = true,
             "-v" | "--verbose" => args.verbose = true,
+            "--pair" => args.pair = true,
             "--print-config" => args.print_config = true,
             "-d" | "--receive-dir" | "--dir" => {
                 args.receive_dir = Some(PathBuf::from(next_value(&mut it, &arg)?));
@@ -321,6 +361,7 @@ fn print_usage() {
             "      --component <name>    手机上要启动的组件\n",
             "      --lang <zh|en>        日志语言\n",
             "      --speed-limit <mbps>  限速（MB/s，0 = 不限速），与手机端取较小值\n",
+            "      --pair                允许配对新手机：手机显示 6 位码，本程序也显示同样的 6 位码\n",
             "      --print-config        打印配置后退出\n",
             "  -v, --verbose             输出调试信息\n",
             "  -h, --help                显示帮助\n",

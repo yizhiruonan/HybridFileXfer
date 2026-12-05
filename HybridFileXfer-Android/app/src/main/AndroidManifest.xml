@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 扫码连接电脑：只扫一个二维码，不拍照、不录像 -->
+    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission
@@ -136,8 +138,15 @@
             android:exported="false" />
 
         <!-- 新的 Miuix(Compose) 界面 -->
+        <!--
+            configChanges="uiMode"：换主题时 HfxTheme 会让系统改"这个应用的明暗"（API 31+ 的
+            setApplicationNightMode）。不声明它，Activity 会被系统重建一次 —— 当前停在哪个 tab、
+            滚动到哪儿、弹窗开着都会被重来一遍，慢放能看出"闪一下"。Compose 自己会跟着 uiMode
+            配置变化重组（LocalConfiguration 走 onConfigurationChanged 更新），不需要重建。
+        -->
         <activity
             android:name=".compose.MiuixMainActivity"
+            android:configChanges="uiMode"
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.HybridFileXfer2" >
@@ -146,7 +155,50 @@
 
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- 扫码连接：系统相机扫到 hfx://pair?... 时直接唤起本 App 完成报到。
+                 用系统相机的人不少，没必要逼他们先开 App 再扫一次。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="pair"
+                    android:scheme="hfx" />
+            </intent-filter>
         </activity>
+
+        <!--
+            扫一扫的界面（zxing 的 CaptureActivity）。
+
+            库自带的 manifest 把它写成 android:screenOrientation="sensorLandscape"
+            （zxing-android-embedded 4.3.0 的 aar 里就是这一句），App 不覆盖它，
+            **竖屏点「扫一扫」就会被强制横屏** —— 2026-12-05 用户报的就是这个。
+
+            这里覆盖成 unspecified：扫码界面按"用户进入时"的方向起来（竖屏进来是竖屏，
+            横屏进来还是横屏），再由入口的 ScanOptions.setOrientationLocked(true) 把那一帧钉住，
+            不会跟着传感器乱转。故意不写 portrait 也不写 landscape —— 写死任何一侧都是同一个 bug。
+            退出后回到 MiuixMainActivity，它自己没有方向策略，照旧按它原来的规矩来。
+            tools:replace 是给清单合并器看的：不然库里那句 sensorLandscape 会赢。
+        -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="unspecified"
+            tools:replace="android:screenOrientation" />
+
+        <!--
+            扫码界面实际的宿主：App 自己的 HfxScanActivity（继承库里的 CaptureActivity）。
+
+            为什么要自己声明一个：库的布局把底部提示 TextView 贴在窗口最底下，且不处理 insets，
+            而本项目 targetSdk 36 在 Android 15+ 被强制 edge-to-edge —— 提示被手势导航条盖住，
+            只剩顶端几个像素（2026-12-05 用户报「最下面文字截断」）。
+            HfxScanActivity 只给那一个 TextView 加 systemBars 内边距，相机预览仍然全屏。
+        -->
+        <activity
+            android:name=".compose.HfxScanActivity"
+            android:exported="false"
+            android:screenOrientation="unspecified"
+            android:theme="@style/zxing_CaptureTheme" />
     </application>
 
 </manifest>

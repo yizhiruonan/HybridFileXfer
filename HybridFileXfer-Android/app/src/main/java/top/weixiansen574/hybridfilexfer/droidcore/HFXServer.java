@@ -287,6 +287,59 @@ public class HFXServer extends HFXService {
                 return false;
             }
             ctChannel.writeBoolean(true);//版本正确匹配
+            // 版本判定之后的那一半握手搬到 finishHandshake：逻辑一字未改，只是位置变了。
+            // 这样配对（PAIR）才有地方插进去，而不用两条线程抢同一条控制通道。
+            Tail tail = finishHandshake(ctChannel, listener, interfaceList,
+                    localBufferCount, remoteBufferCount, callback);
+            connections = tail.connections;
+            success = tail.ok;
+            return tail.ok;
+        } finally {
+            if (!success) {
+                //只清理本次连接的资源，共享监听套接字继续用
+                unregister(this);
+                releaseBuffers();
+                closeConnections(connections);
+                this.connections = null;
+                try {
+                    ctChannel.close();
+                } catch (IOException ignored) {
+                }
+                this.ctChannel = null;
+            }
+        }
+    }
+
+    /** 握手结果：成功与否 + 已建立的传输通道（失败时由调用方清理）。 */
+    private static final class Tail {
+        final boolean ok;
+        final List<TransferConnection> connections;
+
+        Tail(boolean ok, List<TransferConnection> connections) {
+            this.ok = ok;
+            this.connections = connections;
+        }
+    }
+
+    /**
+     * 版本判定之后的那一半握手：308 限速 → 网卡列表 → 传输通道 → 缓冲区块 → 注册。
+     *
+     * <p>从 startServer **原样搬出来，没有改一个字符**（含缩进）。下面那对花括号就是为了让
+     * 整段保持原来的嵌套深度，别「顺手」删掉 —— 删了 git diff 就再也看不出这是搬家。
+     *
+     * <p>为什么需要它：配对正好发生在版本判定与限速之间，而配对要把连接交给后台线程；
+     * 接手的那条线程必须能继续把这段尾巴跑完，否则 accept 线程会和它抢同一条控制通道。
+     *
+     * <p><b>调用约束：任何时刻只允许一条线程进入本方法。</b>调用方必须已经完成交接 ——
+     * 要么同步直接调用，要么把连接所有权交出去之后**立刻 return**，不许「交完还往下走」。
+     */
+    private Tail finishHandshake(DataByteChannel ctChannel, ServerListener listener,
+                                 List<ServerNetInterface> interfaceList, int localBufferCount,
+                                 int remoteBufferCount, StartServerCallback callback)
+            throws IOException {
+        List<TransferConnection> connections = null;
+        try {
+        {
             // ---- 308：限速值两端共用 ----
             //
             // 线序和电脑端（session.rs 的 connect）严格对应，位置一字不差：
@@ -390,7 +443,7 @@ public class HFXServer extends HFXService {
             listener.endWantTransfers();
             if (connections.isEmpty()) {
                 //一条都没连上，本次握手放弃；监听还在，电脑会重连
-                return false;
+                return new Tail(false, connections);
             }
 
             LinkedBlockingDeque<ByteBuffer> buffers = this.buffers;
@@ -398,7 +451,7 @@ public class HFXServer extends HFXService {
             ctChannel.writeInt(remoteBufferCount);
             if (!ctChannel.readBoolean()) {
                 callback.onPcOOM();
-                return false;
+                return new Tail(false, connections);
             }
             //创建缓冲区块
             for (int i = 0; i < localBufferCount; i++) {
@@ -408,7 +461,7 @@ public class HFXServer extends HFXService {
                 } else {
                     ctChannel.writeBoolean(false);
                     callback.onMeOOM(i, localBufferCount);
-                    return false;
+                    return new Tail(false, connections);
                 }
             }
             ctChannel.writeBoolean(true);
@@ -418,7 +471,6 @@ public class HFXServer extends HFXService {
             this.remoteHomeDir = ctChannel.readUTF();
             this.connections = connections;
             register(this);
-            success = true;
             // 309：握手成功后先推一帧队列快照 —— 电脑那边一连上就能显示「手机上还有几个文件等着」，
             // 不用等到第一次传输开始。
             // 推不动不算握手失败：会话本身已经建立（这一帧只是界面用的），
@@ -429,23 +481,20 @@ public class HFXServer extends HFXService {
                 top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手后推 QUEUE_STATE 失败", e);
             }
             callback.onConnectSuccess();
-            return true;
-        } finally {
-            if (!success) {
-                //只清理本次连接的资源，共享监听套接字继续用
-                unregister(this);
-                releaseBuffers();
-                closeConnections(connections);
-                this.connections = null;
-                try {
-                    ctChannel.close();
-                } catch (IOException ignored) {
-                }
-                this.ctChannel = null;
-            }
+            return new Tail(true, connections);
         }
-    }
-
+         } catch (IOException | RuntimeException | Error e) {
+            // 原实现在 startServer 的 finally 里用同一个局部变量清理传输通道；搬出来之后
+            // 那个变量留在本方法里，所以异常路径上等价地补一次 —— 否则握手中途失败会漏关
+            // 已经建立的传输通道（closeConnections 可重复调用，与原来的 finally 等价）。
+            int left = connections == null ? 0 : connections.size();
+            // 这一行是那条「漏关」唯一能被看见的地方：失败本来就少见，漏关几条传输通道的
+            // 现象是「下次连接少几条可用通道」，不记数字就只能靠猜。
+            top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手中途失败，关闭 " + left + " 条传输通道");
+            closeConnections(connections);
+            throw e;
+        }
+   }
     private static void closeConnections(List<TransferConnection> connections) {
         if (connections == null) {
             return;

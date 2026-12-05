@@ -25,12 +25,67 @@ use slint::ComponentHandle;
 use slint::Model as _;
 
 #[cfg(windows)]
+mod accent_win;
+#[cfg(windows)]
 mod tray_win;
 
 /// 窗口标题（托盘线程靠它找到主窗口）
 const WINDOW_TITLE: &str = "多轨快传";
 /// 传输窗口标题（"正在传输" / "已完成" / "接收失败" 会变，所以只在需要时按它找主窗口）
 #[allow(dead_code)]
+/// 刷新「标题栏明暗」的函数：启动时注册，用户换主题时再调一次。
+/// 用 thread_local 而不是 static：Slint 的回调都在 UI 线程，Rc 就够；
+/// 塞进 static 还得加锁，反而更容易在回调里自锁。
+thread_local! {
+    static TITLEBAR_APPLY: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// 上一次真正应用过的强调色原始值。DWM 对一次改色有时会连发两条消息，
+    /// 不去重的话日志里会出现两条一模一样、时间差不到 1 秒的记录，看着像出了两次问题。
+    static LAST_ACCENT_RAW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 最近一次应用标题栏时界面的明暗。扫码窗口是"按需弹出"的，
+    /// 弹出来那一刻要单独补画一次，得知道当前是深色还是浅色。
+    static LAST_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 读系统强调色 → 过对比度护栏 → 写进 HfxTheme，并把「原始 → 调整后 → 对比度」写进日志。
+///
+/// 为什么必须打这三段：界面上那个颜色不是用户选的、也不是我们写死的，是**算出来的**。
+/// 不打日志的话，以后有人看到界面主色不对，只能去猜是哪一步来的。
+/// 返回 false 表示没读到 / 没应用（此时界面保持品牌蓝）。
+#[cfg(windows)]
+fn apply_system_accent(ui: &AppWindow, reason: &str) -> bool {
+    let Some(r) = accent_win::read_system_accent() else {
+        log::warn(&format!(
+            "[ACCENT] {reason}：读不到系统强调色（AccentColorMenu / ColorizationColor 都没有），保持品牌蓝"
+        ));
+        return false;
+    };
+    LAST_ACCENT_RAW.with(|c| {
+        c.set(r.raw_accent_menu.or(r.raw_colorization).unwrap_or(0));
+    });
+    let (final_rgb, ct, adjusted) = accent_win::fit_for_white_text(r.rgb, accent_win::MIN_CONTRAST);
+    let (hover, hover_ct) = accent_win::hover_of(final_rgb);
+    {
+        let theme = ui.global::<HfxTheme>();
+        theme.set_accent_custom(slint::Color::from_rgb_u8(final_rgb.0, final_rgb.1, final_rgb.2));
+        theme.set_accent_hover_custom(slint::Color::from_rgb_u8(hover.0, hover.1, hover.2));
+    }
+    log::info(&format!(
+        "[ACCENT] {reason}：来源={} 原始={}(0x{:08X}) DWM={}(0x{:08X}) 调整后={} 白字对比度={:.2}:1 {} 悬停={} 对比度={:.2}:1",
+        r.source,
+        accent_win::hex(r.rgb),
+        r.raw_accent_menu.unwrap_or(0),
+        accent_win::hex(accent_win::dwm_rgb(r.raw_colorization.unwrap_or(0))),
+        r.raw_colorization.unwrap_or(0),
+        accent_win::hex(final_rgb),
+        ct,
+        if adjusted { "（已按护栏调整）" } else { "（达标，未调整）" },
+        accent_win::hex(hover),
+        hover_ct,
+    ));
+    true
+}
+
 const TRANSFER_TITLE: &str = "正在传输";
 /// 取消确认框的窗口标题（app.slint 里 CancelAskWindow 的 title，两边要一致）
 const ASK_TITLE: &str = "取消接收";
@@ -1004,6 +1059,8 @@ fn device_status_text(state: &EngineState) -> String {
         EngineState::Waiting(_) => "正在连接…".to_string(),
         // 协议版本不匹配那种：一直连不上、还在重试。行照样列出、照样能点（用户自己决定）
         EngineState::Retrying(_) => "连不上 · 重试中".to_string(),
+        // 未配对：重试一万次也不会变，标签必须和「重试中」区分开
+        EngineState::Blocked(_) => "未配对 · 不会自动重试".to_string(),
         EngineState::Stopped => "已断开".to_string(),
     }
 }
@@ -2108,6 +2165,269 @@ fn transfer_window_cap(screen_h: i32) -> f32 {
     }
 }
 
+// ---- 已信任设备：读表、格式化、刷新「设备」页 ----
+//
+// 这张表 2026-12-01 从配对窗口搬到了主窗口的「设备」页（用户原话：「已信任设备直接放
+// 接收器主UI里」）。配对窗口中只留六位码，不再有任何列表。
+
+/// 信任表的路径（`save` / `load` 都走它，别在两处各写一遍）。
+fn trust_path() -> PathBuf {
+    hfx_receiver::pairing::wire::pairing_dir().join(hfx_receiver::pairing::wire::TRUST_FILE)
+}
+
+/// 每次都要重读（不是启动时读一次）：用户在别处配对 / 移除了记录，这里得跟着变；
+/// 文件只有几行，重读的代价可以忽略。
+fn load_trust() -> hfx_receiver::pairing::trust::TrustStore {
+    hfx_receiver::pairing::trust::TrustStore::load(&trust_path())
+}
+
+/// 时间戳 → 界面上给人看的「2026-12-01 22:40」（本地时间）。0 = 老文件里没记。
+fn trust_time(unix_secs: u64) -> String {
+    if unix_secs == 0 {
+        return "未知".to_string();
+    }
+    hfx_receiver::util::format_local_datetime(unix_secs)
+}
+
+/// 指纹前 8 位：列表里那一列就是这个，用户靠它区分同名设备。
+///
+/// 界面上没人念得出 32 位（真机 2026-11-29 截图里那串 `b126182de51e8e…` 就是错的），
+/// 完整指纹只进日志，排查时和「安全配对：…（指纹 …）」那几行对得上。
+fn hint8(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    hfx_receiver::pairing::identity::fingerprint_text(&device.fingerprint)
+        .chars()
+        .take(8)
+        .collect()
+}
+
+/// 一条记录的一句话描述（清理确认框用）：和列表里看到的那三样一一对应。
+fn describe_trusted(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    format!(
+        "{} {}（上次见到 {}）",
+        device.name,
+        hint8(device),
+        trust_time(device.last_seen)
+    )
+}
+
+/// 日志用：指纹写全、两个时间都写，便于和 `安全配对：…（指纹 …）` 那几行对齐。
+fn describe_trusted_full(device: &hfx_receiver::pairing::trust::TrustedDevice) -> String {
+    format!(
+        "{} {}（配于 {}，上次见到 {}）",
+        device.name,
+        hfx_receiver::pairing::identity::fingerprint_text(&device.fingerprint),
+        trust_time(device.paired_at),
+        trust_time(device.last_seen)
+    )
+}
+
+/// 重新画「设备」页里的已信任设备列表。
+///
+/// 一行给三样：名字、指纹前 8 位、**绝对**的「上次见到」（相对说法会把「11 分钟前刚加、
+/// 之后再没用过」这条唯一能分辨同一台还是两台设备的线索糊掉）；外加 >1 条同名记录时
+/// 在该行下面补一行小字「同名 N 个身份」。
+///
+/// 不在这里合并任何记录：名字是机型默认名，程序没有能力分辨「同一台换了身份」和
+/// 「另一台同型号」，能做的只是**标出来**，把删不删交给用户（见清理入口）。
+fn refresh_trusted(win: &AppWindow) {
+    let store = load_trust();
+    let mut name_count: Vec<(String, usize)> = Vec::new();
+    for device in store.devices() {
+        match name_count.iter_mut().find(|(n, _)| *n == device.name) {
+            Some((_, count)) => *count += 1,
+            None => name_count.push((device.name.clone(), 1)),
+        }
+    }
+    let mut rows: Vec<TrustedRow> = Vec::new();
+    for device in store.devices() {
+        let same = name_count
+            .iter()
+            .find(|(n, _)| *n == device.name)
+            .map(|(_, count)| *count)
+            .unwrap_or(1);
+        rows.push(TrustedRow {
+            name: device.name.clone().into(),
+            hint: hint8(device).into(),
+            seen: trust_time(device.last_seen).into(),
+            dup: if same > 1 {
+                format!("同名 {} 个身份（点「清理同名旧记录」可删旧的那条）", same).into()
+            } else {
+                "".into()
+            },
+        });
+    }
+    let list_h = trust_list_height(&rows);
+    win.set_trusted(slint::ModelRc::new(slint::VecModel::from(rows)));
+    win.set_trust_list_h(list_h);
+    win.set_trust_dup_count(store.same_name_stale().len() as i32);
+}
+
+/// 已信任列表该多高。
+///
+/// 每行 **36px**（app.slint 里行高 32 + 行间距 4）；带「同名 N 个身份」小字的那行再加 13。
+/// 下限 68px（单条记录时卡片不至于瘪成一条线），上限 200px（再多就滚动）。
+///
+/// 这个函数是**列表高度和窗口高度唯一的口径**：refresh_trusted 把结果送进 Slint 的
+/// trust-list-h，主循环再拿同一个 property 去算 want_h。两边各算一份一定会错开 ——
+/// 这里原来按每行 20px 算，而行里的「移除」按钮是 32px 高：按钮比行高还高 12px，
+/// 相邻两行必然压住（用户 2026-12-01 说的「移除按钮还是贴得太近」）。
+/// 现在的自洽关系：按钮 26、行 32、行距 4 → 两个按钮边框之间 10px。
+fn trust_list_height(rows: &[TrustedRow]) -> f32 {
+    const ROW_H: f32 = 32.0;
+    const ROW_GAP: f32 = 4.0;
+    const DUP_LINE_H: f32 = 13.0;
+    let mut h = ROW_GAP;
+    for row in rows {
+        h += ROW_H + ROW_GAP;
+        if !row.dup.as_str().is_empty() {
+            h += DUP_LINE_H;
+        }
+    }
+    h.clamp(68.0, 200.0)
+}
+
+/// 六位码按「3+3」分组显示（`010559` → `010 559`）。
+///
+/// 手机屏上就是分组显示的（「六位码：010 559」），电脑这边跟着分组，用户的视线
+/// 才不用在两种排版之间来回对。只在界面上分组，日志里仍是完整的六位数。
+/// 生成一枚新令牌、画好二维码、挂上邀请，并把这套东西塞进窗口。
+///
+/// 每次调用（打开窗口、点「换个码」）都会**换掉**上一枚令牌：旧码立刻作废，
+/// 免得用户把码截图发给别人之后还以为关了窗口就没事了。
+thread_local! {
+    /// 当前这枚码的截止时间（UI 线程专用：Slint 对象不跨线程，这里也就跟着不跨）。
+    /// fill_qr_window 写、1 秒一拍的过期计时器读、关窗时清空。
+    static QR_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// 码的有效期。和 webserve::arm_invite 的 TTL 必须是同一个数 ——
+/// 两边不一致就会出现「界面说还有效 / 电脑已经不认」或者反过来。
+const QR_TTL: Duration = Duration::from_secs(300);
+
+fn fill_qr_window(win: &QrWindow) {
+    let Some(host) = hfx_receiver::netif::pick_lan(&hfx_receiver::netif::local_ipv4()) else {
+        win.set_status_text("这台电脑没有局域网地址（先连 Wi-Fi 或网线）".into());
+        win.set_expired(true);
+        return;
+    };
+    let token = hfx_receiver::qr::new_token();
+    let url = hfx_receiver::qr::pair_url(host, hfx_receiver::webserve::WEB_PORT, &token);
+    // 5 分钟：够用户拿起手机、对准屏幕、点确认；又不能长到让一枚被拍下的码长期有效
+    hfx_receiver::webserve::arm_invite(token.clone(), QR_TTL);
+    QR_DEADLINE.with(|slot| slot.set(Some(std::time::Instant::now() + QR_TTL)));
+    // 重新出码要把上一枚的「过期」状态清掉，否则新码一出来就是灰的
+    win.set_expired(false);
+    // 底色跟着窗口走（slint 里 code-bg = 亮色主题取 dlg-bg，暗色主题取白）
+    let bg = win.get_code_bg();
+    let bg = [bg.red(), bg.green(), bg.blue()];
+    match hfx_receiver::qr::render_on(&url, 6, hfx_receiver::qr::QUIET_MODULES, bg) {
+        Ok(bitmap) => {
+            let pixels = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(
+                &bitmap.rgba,
+                bitmap.width,
+                bitmap.height,
+            );
+            win.set_code(slint::Image::from_rgba8(pixels));
+            // 窗口上只留一句话（用户要求精简）：令牌和连接串都不显示 ——
+            // 手机端没有手输入口，写出来只会让人以为要输一遍。
+            // 令牌写进日志：真出问题时（比如"扫了没反应"）能一眼看到当时那枚码，
+            // 而不用让用户把屏幕拍下来。
+            log::info(&format!(
+                "扫码连接：出码 {host}:{} 令牌 {token}（5 分钟内有效，一次性）",
+                hfx_receiver::webserve::WEB_PORT
+            ));
+            win.set_status_text("用手机扫这个码".into());
+            win.set_expired(false);
+        }
+        Err(e) => {
+            log::warn(&format!("扫码连接：二维码生成失败（{e}）"));
+            win.set_status_text("二维码生成失败，看日志".into());
+            win.set_expired(true);
+        }
+    }
+}
+
+fn group_sas(code: &str) -> String {
+    let code = code.trim();
+    if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        // 还没拿到码（占位符）或格式意外：原样显示，别自己编一串数字出来。
+        code.to_string()
+    }
+}
+
+// ---- 标题栏配色（DWM）----
+//
+// 标题栏归 DWM 画，Slint 一行都管不到。两件事都得由 Rust 告诉它：
+//   ① 深还是浅（DWMWA_USE_IMMERSIVE_DARK_MODE，见 tray_win::set_titlebar_dark）；
+//   ② **具体哪种颜色**（DWMWA_CAPTION_COLOR = 35，Win11 22000+，见 tray_win::set_caption_color）。
+//
+// 只做 ① 不做 ② 的后果（2026-12-01 用户报的就是这个）：浅色模式下标题栏是系统纯白
+// #FFFFFF，正文是 Win11 基色 #F3F3F3，并排放着就是「灰底 + 一条白标题栏」，
+// 用户原话「窗口标题和背景色同色」。
+//
+// 颜色必须等于**该窗口自己的正文本色**：给白底小窗配灰标题栏，和给灰底窗口配白标题栏
+// 一样刺眼。所以这张表对着 app.slint 里每个窗口的 background 写 ——
+// HfxTheme.sunken-3 = 浅 #F3F3F3 / 深 #202020，HfxTheme.surface = 浅 #FFFFFF / 深 #2C2C2C。
+// 改那两个 token 的时候必须回来同步这里（这里是 Rust，读不到 Slint 的 token）。
+fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 6] {
+    // 主窗口正文是 sunken-3（#F3F3F3 / #202020）→ 标题栏用同一个值。
+    let sunken = if dark { (0x20, 0x20, 0x20) } else { (0xF3, 0xF3, 0xF3) };
+    // 三个对话框（配对 / 取消接收 / 取消发送）的正文本色是 HfxTheme.dlg-bg。
+    //
+    // 12-01 曾经故意用原生对话框的 #F1F3F9（比正文 #F0F0F0 浅一档，原生确实如此）；
+    // 12-05 用户看扫码窗口时明确要求「统一同色，然后消除接缝」，于是这三扇也改成正文色，
+    // 并且把正文框的**上边框**去掉（见 app.slint 里那三个 Rectangle 的 border-top-width: 0）
+    // —— 上边框就是那道 1px 的 #E4E4E4 接缝，实测在标题栏下面第 31 行。
+    let dlg = if dark { (0x20, 0x20, 0x20) } else { (0xF0, 0xF0, 0xF0) };
+    // 发送到手机小窗没跟着改原生风格，正文还是 surface（#FFFFFF / 2C2C2C）。
+    let surface = if dark { (0x2C, 0x2C, 0x2C) } else { (0xFF, 0xFF, 0xFF) };
+    // 扫码窗口（用户 12-05：「窗口标题颜色和窗口背景色弄成同色」）：
+    // 它的正文就是 HfxTheme.dlg-bg（#F0F0F0 / #202020），标题栏取同一个值 ——
+    // 和上面那三个"照原生故意差一档"的对话框不同，这一扇用户明确要求同色。
+    let qr = if dark { (0x20, 0x20, 0x20) } else { (0xF0, 0xF0, 0xF0) };
+    [
+        (WINDOW_TITLE, sunken),
+        // 配对窗口 / 取消确认框：原生对话框主体色 dlg-bg
+        ("配对手机", dlg),
+        ("取消接收", dlg),
+        ("取消发送", dlg),
+        ("发送到手机", surface),
+        ("扫码连接", qr),
+    ]
+}
+
+/// 给一扇窗画标题栏：深色开关 + 标题栏/边框颜色。
+///
+/// 找不到窗口就安静返回（小窗还没建、或者已经销毁）；
+/// 老系统上 DWM 会拒绝 35 号属性，`set_caption_color` 内部静默跳过 —— 美化失败不该影响开窗。
+/// 只画扫码窗口的标题栏（用户 12-05：标题和正文同色）。
+///
+/// 单独一条而不是复用 `TITLEBAR_APPLY`：那份闭包里抓着主窗口的 weak，
+/// 这里只是"窗口刚显示，补一帧颜色"，不需要惊动整张表。
+fn paint_qr_frame() {
+    let dark = LAST_DARK.with(|c| c.get());
+    let (_, color) = window_frames(dark)
+        .into_iter()
+        .find(|(title, _)| *title == "扫码连接")
+        .unwrap_or(("扫码连接", (0xF0, 0xF0, 0xF0)));
+    paint_window_frame("扫码连接", dark, color);
+}
+
+fn paint_window_frame(title: &str, dark: bool, color: (u8, u8, u8)) {
+    let Some(hwnd) = tray_win::find_window_titled(title) else {
+        return;
+    };
+    tray_win::set_titlebar_dark(hwnd, dark);
+    tray_win::set_caption_color(hwnd, color.0, color.1, color.2);
+    // 外沿单独上色（= HfxTheme.border-strong-2）：Slint 那边不再画自己的边框，
+    // 否则会在标题栏下面露出一道 1px 接缝（用户 12-05 要求消除）。
+    // set_caption_color 里已经把 34 号属性设成了标题栏色，所以这行必须在它之后。
+    let border = if dark { (0x3A, 0x3A, 0x3A) } else { (0xE4, 0xE4, 0xE4) };
+    tray_win::set_border_color(hwnd, border.0, border.1, border.2);
+}
+
 fn main() -> Result<(), slint::PlatformError> {
     let exe_dir = std::env::current_exe()
         .ok()
@@ -2229,6 +2549,334 @@ fn main() -> Result<(), slint::PlatformError> {
     // 「发送到手机」小窗：右键推送只弹它，不再把整个接收器主界面弹出来。
     // 三屏：选设备 / 发送中 / 已发送（见 app.slint 的 PushWindow + 上面的 PushRound）。
     let push_win = PushWindow::new()?;
+    // 配对窗口（独立窗口）：**只有** 六位码 + 一行提示 + 一个按钮（见 app.slint）。
+    //
+    // 为什么不塞进主窗口：主窗口高度是按基线卡死的（设置卡每多一行就把「开始接收」
+    // 顶出可视区），所以配对这类"偶尔用一次"的东西一律走独立窗口。
+    // 已信任设备列表**不在这个窗口里**（2026-12-01 用户定的方向）：它在主窗口的
+    // 「设备」页，配对时没人要翻那张表。
+    let pair_win = PairWindow::new()?;
+    // ---- 扫码连接（3.9）：电脑出码，手机扫 ----
+    //
+    // 原理：二维码里装的是 hfx://pair?h=<电脑IP>&p=5742&t=<一次性令牌>。手机扫到之后
+    // 拿令牌 POST…严格说是 GET 到 http://<电脑IP>:5742/qr?t=…&pp=<手机的5740端口> 报到；
+    // 电脑按这次 HTTP 连接的**来源 IP** 认出是哪台手机，然后反向去连它的 5740。
+    // 协议里手机始终是服务端，所以「扫码」省掉的不是连接方向，而是「找 IP」这一步 ——
+    // 公司/学校的无线网经常把 UDP 广播掐掉（AP 隔离、多 VLAN），这时候广播发现永远
+    // 找不到手机，扫码却能连上。
+    let qr_win = QrWindow::new()?;
+    // /qr 的回调跑在 webserve 的线程里：只往引擎的直连队列塞一条，不碰界面对象
+    // （Slint 的窗口对象不是 Send，跨线程碰它直接编译不过）。
+    hfx_receiver::webserve::set_qr_hook(Box::new(|ip, port| {
+        engine::push_manual_peer(ip, port);
+    }));
+    qr_win.on_close_clicked({
+        let qr_weak = qr_win.as_weak();
+        move || {
+            // 关窗即作废旧码：留着它就等于把「谁都能连」的时间窗延长到用户看不见
+            hfx_receiver::webserve::disarm_invite();
+            QR_DEADLINE.with(|slot| slot.set(None));
+            if let Some(win) = qr_weak.upgrade() {
+                let _ = win.hide();
+            }
+        }
+    });
+    // 码的 5 分钟有效期：到点把码置灰，并说清楚下一步（关掉重开）。
+    // 没有这个，用户看到的就是"码还在，扫了却没反应" —— 因为过期只在电脑内部，
+    // 界面上什么都没变。1 秒查一次足够（有效期是分钟级），不跟 16ms 那条渲染定时器抢。
+    let mut qr_expiry_timer: Option<slint::Timer> = None;
+    {
+        let qr_weak = qr_win.as_weak();
+        let expiry_timer = slint::Timer::default();
+        expiry_timer.start(
+            slint::TimerMode::Repeated,
+            Duration::from_millis(1000),
+            move || {
+                let Some(win) = qr_weak.upgrade() else { return };
+                let Some(deadline) = QR_DEADLINE.with(|slot| slot.get()) else { return };
+                if win.get_expired() || std::time::Instant::now() < deadline {
+                    return;
+                }
+                win.set_expired(true);
+                win.set_status_text("这个码过期了，关掉再点一次「扫码连接」".into());
+                log::info("扫码连接：二维码已过期（5 分钟）");
+            },
+        );
+        // 计时器必须活得和界面一样久：交给 main 的局部变量兜着（run() 返回前不 drop）
+        qr_expiry_timer = Some(expiry_timer);
+    }
+    ui.on_qr_clicked({
+        let qr_weak = qr_win.as_weak();
+        let ui_weak = ui.as_weak();
+        let st = Arc::clone(&state);
+        move || {
+            // /qr 端点挂在 webserve（5742）上，而 webserve 是跟着引擎启动的。
+            // 用户点「扫码连接」就是想收文件，所以这里顺手把接收引擎开起来 ——
+            // 不然码能显示、手机扫码报到却没人接。
+            let dir = match st.lock() {
+                Ok(guard) => guard.config.receive_dir.clone(),
+                Err(_) => PathBuf::from("."),
+            };
+            let _ = &dir;
+            hfx_receiver::webserve::init(&hfx_receiver::util::normalize_dir(&dir));
+            if let Some(main) = ui_weak.upgrade() {
+                main.invoke_start_clicked();
+            }
+            if let Some(win) = qr_weak.upgrade() {
+                fill_qr_window(&win);
+                let _ = win.show();
+                // 标题栏颜色要在**窗口建出来之后**才画得上（DWM 按 hwnd 设）。
+                // 这里是"显示这一刻"，比启动时那次 apply() 晚得多，所以单独补一次；
+                // 再加个 300ms 的补画，防有些机器 show() 之后 hwnd 晚一帧才就绪。
+                paint_qr_frame();
+                slint::Timer::single_shot(Duration::from_millis(300), paint_qr_frame);
+                log::info("扫码连接：已出码，等手机扫码报到（5 分钟内有效，一次性）");
+            }
+        }
+    });
+    // 这串码是**哪台设备**的。界面上的「取消」按它来取消 —— 只取消这一台。
+    // 不记这个就只能"取消所有正在配对的"，等于用户在 A 上点取消、把 B 也一起取消了。
+    let pair_device: std::sync::Arc<std::sync::Mutex<String>> =
+        std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    // 6 位配对码的出口：握手线程（等手机确认的那 65 秒里）回调 → 投到 UI 线程显示。
+    // 用的是 wire 里**现成的**槽，和命令行 --pair 走同一个出口（不另写一套握手）。
+    {
+        let weak = pair_win.as_weak();
+        let pair_device = pair_device.clone();
+        hfx_receiver::pairing::wire::set_sas_reporter(Some(std::sync::Arc::new(
+            move |device: &str, code: &str| {
+                let text = group_sas(code);
+                if let Ok(mut slot) = pair_device.lock() {
+                    *slot = device.to_string();
+                }
+                let weak = weak.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    if let Some(win) = weak.upgrade() {
+                        win.set_sas(text.as_str().into());
+                        win.set_phase(0);
+                        win.set_status_text("".into());
+                        let _ = win.show();
+                    }
+                });
+            },
+        )));
+    }
+    // ---- 「配对手机…」：入口按钮 ----
+    //
+    // 和命令行 `--pair` **完全相同的三件套**（main.rs 里也是这三行）：
+    //   ① 打开配对总开关（协议层允许 PAIR）；② 本次运行都按配对模式连接（粘住的开关，
+    //   否则第一次超时之后就再也回不到配对模式）；③ 登记一次性的"允许人工配对"。
+    // GUI 只是换了个入口，握手路径一行没改。
+    ui.on_pair_clicked({
+        let ui_weak = ui.as_weak();
+        let pair_weak = pair_win.as_weak();
+        let st = Arc::clone(&state);
+        move || {
+            hfx_receiver::pairing::set_enabled(true);
+            // 记牢"是用户自己要配对"：配完一台之后 set_enabled 仍然粘着，
+            // 没这条标志的话别的设备（没接配对协议的老手机）会被一起拒掉。
+            hfx_receiver::pairing::wire::request_user_pairing();
+            hfx_receiver::pairing::wire::set_pairing_mode(true);
+            hfx_receiver::pairing::wire::request_pairing();
+            log::info("[PAIR] 界面上点了「配对手机…」：已打开配对开关并进入配对模式");
+            // 列表在主窗口的「设备」页：每次开配对顺手刷一次（用户可能刚在别处改过文件）
+            if let Some(win) = ui_weak.upgrade() {
+                refresh_trusted(&win);
+            }
+            if let Some(win) = pair_weak.upgrade() {
+                win.set_phase(0);
+                win.set_sas("--- ---".into());
+                win.set_status_text("".into());
+                let _ = win.show();
+            }
+            // 用户点「配对手机」时多半还没点「开始接收」：顺手把引擎开起来。
+            // 已经在跑就不重复启动（那会变成两个引擎抢同一个端口）。
+            let running = st.lock().map(|s| s.engine.is_some()).unwrap_or(false);
+            if !running {
+                if let Some(ui) = ui_weak.upgrade() {
+                    ui.invoke_start_clicked();
+                }
+            }
+        }
+    });
+
+    // ---- 配对窗口：取消 / 关闭 ----
+    //
+    // 这个窗口只剩这两颗按钮（「已信任设备」的移除与清理搬到主窗口「设备」页了）。
+    pair_win.on_cancel_clicked({
+        let weak = pair_win.as_weak();
+        let pair_device = pair_device.clone();
+        move || {
+            // 真的给手机发 PAIR_ABORT（码 3 = 用户拒绝）：只关窗口不发帧的话，
+            // 手机那边会一直停在"等待确认"，用户以为电脑取消了、手机还挂着 —— 就是个僵尸会话。
+            //
+            // 按**这台设备**记账：屏幕上那串码是谁的，取消的就是谁，不连带别的设备。
+            let device = pair_device
+                .lock()
+                .map(|slot| slot.clone())
+                .unwrap_or_default();
+            if device.is_empty() {
+                log::warn("[PAIR] 用户取消配对，但配对框上没有设备名，取消请求没有落点");
+            } else {
+                hfx_receiver::pairing::wire::request_abort_for(&device);
+            }
+            log::info("[PAIR] 用户取消配对：已请求 PAIR_ABORT（码 3）");
+            if let Some(win) = weak.upgrade() {
+                // 界面上要有**看得见**的结果，不许静默关窗；但只给一行（细节在日志里）
+                win.set_phase(2);
+                win.set_status_text("已取消配对，已通知手机".into());
+            }
+        }
+    });
+    pair_win.on_close_clicked({
+        let weak = pair_win.as_weak();
+        move || {
+            if let Some(win) = weak.upgrade() {
+                let _ = win.hide();
+            }
+        }
+    });
+
+    // ---- 「设备」页：已信任设备列表（移除 / 清理同名旧记录）----
+    ui.on_remove_trusted({
+        let ui_weak = ui.as_weak();
+        move |index: i32| {
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut store = load_trust();
+            let entry = store
+                .devices()
+                .get(index as usize)
+                .map(|d| (d.name.clone(), d.fingerprint));
+            let Some((name, fingerprint)) = entry else {
+                return;
+            };
+            if !store.remove(&fingerprint) {
+                return;
+            }
+            let note = match store.save() {
+                Ok(()) => {
+                    log::info(&format!(
+                        "[PAIR] 已移除信任设备 {}（记录已从 trusted.json 删除）",
+                        name
+                    ));
+                    // 一行说清后果就够了：手机那边仍以为配过，得它自己清。
+                    format!("已移除「{}」。手机那边仍需自己清掉这条记录。", name)
+                }
+                Err(e) => {
+                    log::warn(&format!("[PAIR] 移除信任设备后写盘失败：{}", e));
+                    format!("移除「{}」失败：写不进 trusted.json", name)
+                }
+            };
+            win.set_trust_notice(note.into());
+            refresh_trusted(&win);
+        }
+    });
+
+    // 清理同名旧记录：两步（先摆清单，用户确认才删）。
+    //
+    // 为什么需要它：真机上同一台平板换过身份，电脑里就并排两条「24091RPADC」。
+    // 程序**不自动删**（同名也可能是另一台同型号设备，删错就是数据丢失），
+    // 但得给一个能一键收拾的入口。默认保留每组里「最近用过」的那条，
+    // 规则在 TrustStore::same_name_stale 里，这里只负责把结果原样告诉用户。
+    ui.on_cleanup_trusted({
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let store = load_trust();
+            let stale = store.same_name_stale();
+            if stale.is_empty() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("没有需要清理的记录（每条名字只有一个身份）。".into());
+                refresh_trusted(&win);
+                return;
+            }
+            let mut lines: Vec<String> = Vec::new();
+            lines.push(format!(
+                "准备删除 {} 条同名旧身份（每组只保留最近用过的那条）：",
+                stale.len()
+            ));
+            for device in &stale {
+                lines.push(format!("· {}", describe_trusted(device)));
+            }
+            // 保留的那几条挤成一行：用户需要知道"留下的是哪个"，但不需要再看一遍时间。
+            let keep: Vec<String> = store
+                .devices()
+                .iter()
+                .filter(|d| stale.iter().any(|s| s.name == d.name))
+                .filter(|d| !stale.iter().any(|s| s.fingerprint == d.fingerprint))
+                .map(|d| format!("{} {}", d.name, hint8(d)))
+                .collect();
+            if !keep.is_empty() {
+                lines.push(format!("保留：{}", keep.join("、")));
+            }
+            win.set_trust_notice("".into());
+            win.set_cleanup_text(lines.join("\n").into());
+            win.set_cleanup_pending(true);
+        }
+    });
+    ui.on_cleanup_confirm({
+        let ui_weak = ui.as_weak();
+        move || {
+            let Some(win) = ui_weak.upgrade() else {
+                return;
+            };
+            let mut store = load_trust();
+            let stale = store.same_name_stale();
+            if stale.is_empty() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("没有需要清理的记录。".into());
+                refresh_trusted(&win);
+                return;
+            }
+            for device in &stale {
+                store.remove(&device.fingerprint);
+            }
+            let removed_full: Vec<String> = stale.iter().map(describe_trusted_full).collect();
+            let note = match store.save() {
+                Ok(()) => {
+                    log::info(&format!(
+                        "[PAIR] 用户手动清理同名旧记录：删掉 {} 条（{}）",
+                        stale.len(),
+                        removed_full.join("、")
+                    ));
+                    format!("已删除 {} 条同名旧身份。", stale.len())
+                }
+                Err(err) => {
+                    // 内存里删了、盘上没删：必须说清「还在」，不能让用户以为收拾干净了。
+                    log::warn(&format!("[PAIR] 清理同名旧记录后写盘失败：{}", err));
+                    "删除没写进 trusted.json，记录还在。".to_string()
+                }
+            };
+            win.set_cleanup_pending(false);
+            win.set_cleanup_text("".into());
+            win.set_trust_notice(note.into());
+            refresh_trusted(&win);
+        }
+    });
+    ui.on_cleanup_cancel({
+        let ui_weak = ui.as_weak();
+        move || {
+            if let Some(win) = ui_weak.upgrade() {
+                win.set_cleanup_pending(false);
+                win.set_cleanup_text("".into());
+                win.set_trust_notice("".into());
+            }
+        }
+    });
+
+    // 开机先把表填上。
+    //
+    // 以前只有"操作之后"才刷新（配对成功 / 移除 / 清理），于是程序一启动「设备」页就写着
+    // 「还没有已信任的设备」—— 而 trusted.json 里明明有 3 条。用户第一眼看到的是
+    // 「我配过的设备没了」，这比任何提示都吓人。2026-12-01 复拍截图时才发现的。
+    refresh_trusted(&ui);
+
     // 小窗的落位 / 置顶状态（Slint 回调和主循环共用）
     #[cfg(windows)]
     let push_state = Arc::new(Mutex::new(PushWinState::default()));
@@ -2243,6 +2891,114 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.set_tray(state.lock().unwrap().config.minimize_to_tray);
     ui.set_sendto(state.lock().unwrap().config.sendto);
     ui.set_speed_limit_text(state.lock().unwrap().config.speed_limit_mb.to_string().into());
+    // 明暗：必须在窗口显示前写进 HfxTheme。
+    // 第一帧就按用户上次选的画 —— 晚一步的话会先白一帧再跳深色，就是"冷启动闪白"。
+    // Slint 没有单独的"启动窗口背景"，根 Rectangle 就是第一帧，所以布局前设好就不闪。
+    {
+        let theme = ui.global::<HfxTheme>();
+        let mode = state.lock().unwrap().config.theme_mode as i32;
+        theme.set_mode(mode);
+        // 让 Slint 自带控件（输入框 / 下拉）也进入同一档明暗；global 没有 init 回调，只能这里喊一声
+        theme.invoke_sync_palette();
+        // **每个窗口各有一份 global**：配对窗口 / 取消确认框 / 发送小窗都是独立创建的 Window，
+        // 它们自己的 HfxTheme.mode 还是默认 0（跟随系统）。只设主窗口那一个的话，
+        // 应用内选深色时这几个小窗仍是浅色 —— 2026-12-01 实测：配对窗口正文在深色下
+        // 还是 #F3F3F3。
+        {
+            let t = pair_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
+        {
+            let t = ask_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
+        {
+            let t = push_win.global::<HfxTheme>();
+            t.set_mode(mode);
+            t.invoke_sync_palette();
+        }
+    }
+    // 系统强调色：同样必须在窗口显示前设好，否则第一帧是品牌蓝、随后跳色。
+    {
+        let on = state.lock().unwrap().config.use_system_accent;
+        ui.global::<HfxTheme>().set_use_accent(on);
+        if on {
+            apply_system_accent(&ui, "启动");
+        } else {
+            log::info(
+                "[ACCENT] 启动：使用系统强调色=关（主色用 Win11 默认强调蓝 AccentFillColorDefault：#0078D4 浅色 / #4CC2FF 深色）",
+            );
+        }
+    }
+    // 改色不重启：DWM 在用户改「个性化 → 颜色」后广播 WM_DWMCOLORIZATIONCOLORCHANGED，
+    // 窗口过程只置标志位（理由见 accent_win.rs 顶部：注册表落盘可能比消息晚、别在窗口过程里碰 UI），
+    // 这里用一个 300ms 的定时器做「读注册表 + 重绑颜色」。没改色时每 300ms 只是一次原子读。
+    {
+        let weak = ui.as_weak();
+        let st = Arc::clone(&state);
+        let timer = slint::Timer::default();
+        timer.start(
+            slint::TimerMode::Repeated,
+            std::time::Duration::from_millis(300),
+            move || {
+                if !accent_win::take_change() {
+                    return;
+                }
+                let Some(ui) = weak.upgrade() else { return };
+                if !st.lock().unwrap().config.use_system_accent {
+                    log::info("[ACCENT] 系统强调色变了，但「使用系统强调色」是关的，界面不变");
+                    return;
+                }
+                // 去重：同一次改色可能来两条通知，值没变就别再刷一条一样的日志、再改一次界面
+                let now_raw = accent_win::read_system_accent()
+                    .and_then(|r| r.raw_accent_menu.or(r.raw_colorization))
+                    .unwrap_or(0);
+                if now_raw != 0 && LAST_ACCENT_RAW.with(|c| c.get()) == now_raw {
+                    log::info("[ACCENT] 收到改色通知，但注册表里的值没变，忽略");
+                    return;
+                }
+                apply_system_accent(&ui, "系统强调色变了");
+            },
+        );
+        // Timer 是 RAII 的：丢了就停。程序活多久它就要活多久，所以故意留着不放。
+        std::mem::forget(timer);
+    }
+    // 窗口过程得等窗口真的建出来才装得上（show 之后），所以延时补一次。
+    {
+        slint::Timer::single_shot(std::time::Duration::from_millis(700), || {
+            if let Some(hwnd) = tray_win::find_window_titled(WINDOW_TITLE) {
+                accent_win::install(hwnd);
+                log::info("[ACCENT] 已挂上窗口过程：改「个性化 → 颜色」后不重启就跟着变");
+            } else {
+                log::warn("[ACCENT] 没找到主窗口句柄，改色后需要重启才生效");
+            }
+        });
+    }
+    // 标题栏是 DWM 画的，Slint 管不到：不告诉它用深色，就是「深色界面 + 白标题栏」；
+    // 不告诉它具体颜色，浅色模式下是纯白 #FFFFFF，而正文是 Win11 基色 #F3F3F3，
+    // 又变成「灰底 + 白标题栏」。所以深色开关和颜色两样都要设，见 paint_window_frame。
+    // 刚 show 的时候 hwnd 可能还没建好，所以先延时补一次。
+    {
+        let weak = ui.as_weak();
+        let apply = move || {
+            if let Some(ui) = weak.upgrade() {
+                let dark = ui.global::<HfxTheme>().get_dark();
+                LAST_DARK.with(|c| c.set(dark));
+                for (title, color) in window_frames(dark) {
+                    paint_window_frame(title, dark, color);
+                }
+            }
+        };
+        let apply = std::rc::Rc::new(apply);
+        apply();
+        slint::Timer::single_shot(std::time::Duration::from_millis(500), {
+            let apply = apply.clone();
+            move || apply()
+        });
+        TITLEBAR_APPLY.with(|slot| *slot.borrow_mut() = Some(apply));
+    }
     ui.set_status_kind(0);
     // 之前勾选过就确保快捷方式还在（换电脑/程序挪位置后路径会变）
     if state.lock().unwrap().config.sendto {
@@ -2659,6 +3415,78 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
     {
+        // 用户在下拉里换了明暗：界面立刻重绑颜色。
+        //
+        // 注意：HfxTheme **不是**进程级单例，而是每个 Window 根各一份 ——
+        // 主窗口那份改完，配对窗口 / 取消确认框 / 发送小窗仍停在原来的明暗上
+        // （2026-12-01 实测：应用内切深色，配对窗口正文还是浅色 #F3F3F3）。
+        // 所以这里要把另外三个窗口的 global 一起设一遍。
+        let st = Arc::clone(&state);
+        let pair_theme = pair_win.as_weak();
+        let ask_theme = ask_win.as_weak();
+        let push_theme = push_win.as_weak();
+        ui.global::<HfxTheme>().on_appearance_changed(move |mode| {
+            let mode = mode.clamp(0, 2) as i32;
+            if let Some(w) = pair_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
+            if let Some(w) = ask_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
+            if let Some(w) = push_theme.upgrade() {
+                let t = w.global::<HfxTheme>();
+                t.set_mode(mode);
+                t.invoke_sync_palette();
+            }
+            let mut s = st.lock().unwrap();
+            s.config.theme_mode = mode.clamp(0, 2) as u8;
+            let path = s.config_path.clone();
+            let config = s.config.clone();
+            drop(s);
+            if let Err(e) = config.save(&path) {
+                log::warn(&format!("保存外观设置失败: {e}"));
+            }
+            // 用户换了明暗：标题栏跟着一起变（DWM 画的那一条不归 Slint 管）
+            TITLEBAR_APPLY.with(|slot| {
+                if let Some(f) = slot.borrow().as_ref() {
+                    f();
+                }
+            });
+        });
+    }
+    {
+        // 用户勾了「使用系统强调色」：马上读一次并应用，然后存盘。
+        // 读不到的话**把开关退回关**：否则界面显示"开着"、颜色却没变，比直接失败更迷惑。
+        let st = Arc::clone(&state);
+        let weak = ui.as_weak();
+        ui.global::<HfxTheme>().on_use_accent_toggled(move |on| {
+            let mut effective = on;
+            if let Some(ui) = weak.upgrade() {
+                if on {
+                    if !apply_system_accent(&ui, "开关打开") {
+                        ui.global::<HfxTheme>().set_use_accent(false);
+                        ui.set_message("读不到系统强调色，主色保持品牌蓝".into());
+                        effective = false;
+                    }
+                } else {
+                    log::info("[ACCENT] 开关关闭：主色回到品牌蓝");
+                }
+            }
+            let mut s = st.lock().unwrap();
+            s.config.use_system_accent = effective;
+            let path = s.config_path.clone();
+            let config = s.config.clone();
+            drop(s);
+            if let Err(e) = config.save(&path) {
+                log::warn(&format!("保存「使用系统强调色」设置失败: {e}"));
+            }
+        });
+    }
+    {
         let st = Arc::clone(&state);
         let weak = ui.as_weak();
         ui.on_speed_limit_changed(move |text| {
@@ -2751,6 +3579,8 @@ fn main() -> Result<(), slint::PlatformError> {
         let ui_pending = Arc::clone(&ui_pending);
         // 取消确认框那个独立窗口
         let ask_weak = ask_win.as_weak();
+        // 配对窗口：等手机确认期间要显示 6 位码，结局（连上 / 被拒）也由这里翻页
+        let pair_weak = pair_win.as_weak();
         // tick 耗时统计（HFX_TICK_STAT=1 时每秒往日志写一行）：
         // 用来确认「卡」到底是 tick 太重，还是渲染跟不上。
         // env 查询放到循环外：std::env::var 每拍都做一次是白烧（虽然不贵，但没必要）
@@ -2778,6 +3608,10 @@ fn main() -> Result<(), slint::PlatformError> {
         #[cfg(windows)]
         let push_state_tick = Arc::clone(&push_state);
 
+        // 切页淡入的起点（None = 没在淡入）。由下面那条 16ms Timer 独占读写，
+        // 所以用 Rc<RefCell> 而不是 Cell：Timer 的闭包是 move 进去的，要共享同一份。
+        let fade_start: Rc<RefCell<Option<std::time::Instant>>> = Rc::new(RefCell::new(None));
+
         // 16ms = 60Hz，和原生复制对话框一个节拍。
         //
         // 历史是 150ms（6.7fps）—— 用户直接说「进度一卡一卡的，黑的速率线也卡」。
@@ -2793,6 +3627,34 @@ fn main() -> Result<(), slint::PlatformError> {
         timer.start(slint::TimerMode::Repeated, Duration::from_millis(16), move || {
             let tick_t0 = std::time::Instant::now();
             let Some(ui) = ui_weak.upgrade() else { return };
+            // ---- 切页淡入（150ms）----
+            // app.slint 的 changed tab 把 page-fade 归零，这里每帧把它往 1 推一格。
+            // 曲线 cubic-bezier(0,0,0,1)（WIN11-THEME.md 第四节「标签页切换（内容）」）：
+            // 两个控制点是 (0,0)/(0,1)，所以 x(t)=t³、y(t)=3t²-2t³；
+            // 拿到进度 p 先开三次根得到 t，再算 y。这就是 decelerate 的准确值，
+            // 不是「大概减个速」。
+            // 只写 opacity 一个属性，不碰任何布局数值；推满了就把计时器清掉，之后不再每帧写。
+            {
+                let f = ui.get_page_fade();
+                let mut slot = fade_start.borrow_mut();
+                // f == 0 只有一处会写：app.slint 的 changed tab（每次切页写一次）。
+                // 见到 0 就把计时器丢掉，让这一轮从 now 重新计时 —— 否则连着切两次页时，
+                // 第二轮会沿用第一轮的起点，看着像「没动就到位了」。
+                if f <= 0.0 {
+                    *slot = None;
+                }
+                if f < 1.0 {
+                    let t0 = *slot.get_or_insert_with(std::time::Instant::now);
+                    let p = (t0.elapsed().as_secs_f32() / 0.150).min(1.0);
+                    let t = p.cbrt();
+                    ui.set_page_fade((3.0 * t * t - 2.0 * t * t * t).clamp(0.0, 1.0));
+                    if p >= 1.0 {
+                        *slot = None;
+                    }
+                } else if slot.is_some() {
+                    *slot = None;
+                }
+            }
             // ---- 取消确认框：独立窗口，跟着「哪个传输窗口的 cancel-ask」弹/收 ----
             // 传完 / 已经取消 / 用户选了任意一项 → 状态位被清掉 → 这里把窗口收起来。
             if let Some(aw) = ask_weak.upgrade() {
@@ -2932,6 +3794,18 @@ fn main() -> Result<(), slint::PlatformError> {
                                 retrying = Some(format!("{who}：{reason}"));
                             }
                         }
+                        // 未配对也走「重试中」那一路显示（都是「没连上 + 一句原因」），
+                        // 原因里已经写明「不会自动重试」，用户不会一直等它自己好
+                        EngineState::Blocked(reason) => {
+                            if retrying.is_none() {
+                                let who = s
+                                    .device_names
+                                    .get(device)
+                                    .cloned()
+                                    .unwrap_or_else(|| device.clone());
+                                retrying = Some(format!("{who}：{reason}"));
+                            }
+                        }
                         EngineState::Stopped => {}
                     }
                 }
@@ -2943,6 +3817,34 @@ fn main() -> Result<(), slint::PlatformError> {
                     .values()
                     .filter(|st| matches!(st, EngineState::Connected(_)))
                     .count();
+                // ---- 配对窗口的结局 ----
+                // 用户点了「配对手机…」之后，窗口先是「等手机确认」；
+                //   * 引擎连上了 → 配对成功，这台设备已经写进信任表；
+                //   * 引擎报错（未配对 / 用户取消 / 超时）→ 把那句话原样显示，
+                //     用户不必去翻日志才知道发生了什么。
+                // 只在 phase == 0（还在等）时翻页：用户已经点了「取消配对」的话，
+                // 「已取消配对」那句不能被后面的错误覆盖成"失败"。
+                if let Some(pw) = pair_weak.upgrade() {
+                    if pw.get_phase() == 0 {
+                        if connected_devices > 0 {
+                            pw.set_phase(1);
+                            // 结束态只给一行（细则：每次启动仍要点一次「配对手机…」，
+                            // 或者把 config.ini 的 secure_pairing 改成 1 —— 写文档里）。
+                            pw.set_status_text("配对成功".into());
+                            refresh_trusted(&ui);
+                            // 配完这一台就不再接受"新设备"：粘住的配对模式关掉，
+                            // 否则任何一台陌生手机连上来都会被当成"用户要配它"。
+                            // 总开关保持开着（已配对的设备每次连接都要走加密认证）。
+                            hfx_receiver::pairing::wire::set_pairing_mode(false);
+                            log::info("[PAIR] 配对成功：已退出配对模式（后续连接只做认证）");
+                        } else if let Some(reason) = retrying.as_ref() {
+                            if reason.contains("配对") {
+                                pw.set_phase(3);
+                                pw.set_status_text(reason.as_str().into());
+                            }
+                        }
+                    }
+                }
                 let waiting_devices = count.saturating_sub(connected_devices);
                 let (kind, title, sub) = if !engine_running {
                     // 没在接收就是没在接收，别让残留的设备状态把界面顶回「已连接」
@@ -3008,6 +3910,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         ),
                         EngineState::Waiting(reason) => ("等待连接", reason.clone()),
                         EngineState::Retrying(reason) => ("重试中", reason.clone()),
+                        EngineState::Blocked(reason) => ("未配对", reason.clone()),
                         EngineState::Stopped => ("已停止", String::new()),
                     };
                     let progress = hfx_receiver::receiver::progress_for(serial);
@@ -4375,36 +5278,123 @@ fn main() -> Result<(), slint::PlatformError> {
             #[cfg(not(windows))]
             let _ = layout_dirty;
 
-            // 更新提示 / 设备列表出现时调整窗口高度（否则底部按钮会被裁掉）
-            // 进度卡已经从主界面删掉了（进度只在独立传输窗口里看），所以这里不再为它让高度。
-            // 展开设备列表后内容会变高，窗口高度要跟着加，否则底部按钮被裁掉
-            // 展开后是一行两个的小卡片：每行 46 高 + 行距 6，再留出通道换行与内边距
-            let devices_h = if ui.get_devices_expanded() {
-                let rows = ((s.devices.len() + 1) / 2).max(1) as f32;
-                rows * 52.0 + 44.0
+            // ---- 主窗口高度：标签栏 + 页体 + 常驻底栏 ----
+            //
+            // app.slint 里主窗口是固定的三段，高度 = PAGE_H + 101：
+            //   标签栏 33（32 + 1px 分隔线）+ 页体内边距 24（上下各 12）+ PAGE_H + 底栏 44
+            // PAGE_H 是三页**统一**的页体内容高度（app.slint 的 page-h 属性），
+            // 三页一样高，所以**切标签页窗口高度不变**（不会跳）——
+            // 只有内容真的变多才长高，下面每一项都能在 app.slint 里对着算出来：
+            //
+            //   · 设备页：一行两台 46 高的卡片，行距 6；
+            //     卡片 = 上下内边距 20 + 标题行 22 + 间距 6 + 分隔线 1 + 间距 6 = 55，
+            //     列表 = rows*46 + (rows-1)*6 + 间距 6 + 通道行 15 = rows*46 + (rows-1)*6 + 21。
+            //   · 设置页第二层标签（12-05 起）：卡片内边距 20 + 标签栏 26 + 间距 4
+            //     + 内容 94 = 144，<= PAGE_H 146（余 2px 给取整误差）。94 是「连接」
+            //     那一栏的上限：限速行 32 + 间距 5 + 端口行 32 + 间距 5 + 开机启动 20；
+            //     「常规」只有 82（32 + 5 + 20 + 5 + 20），余下的空白被卡片末尾
+            //     可拉伸的空块吸收 —— 两栏都 <= 94，所以切第二层标签窗口高度不跳。
+            //     「连接」里切到「指定 IP」时另加 37（IP 行 32 + 间距 5）。
+            //   · 状态卡里的两行提示（校验失败 / 取消结果）：下边距 10 + 文字 16 = 26。
+            //   · 顶部「选接收设备」横幅：60。
+            //   · 更新提示：有新版 36（30 行 + 间距 6），其它三态 22（文字 + 间距 6）。
+            //
+            // 这些数不是估的：PAGE_H 是逐像素量出来的（三页各截一张图，量卡片白底的
+            // 上下边框），改 app.slint 里任何一行高度都必须回来同步这里 ——
+            // 少给了右侧会挂滚动条，多给了底下会留一条白边。
+            //
+            // 量法沿用改造前那次的老规矩（那时候是 461 = 400 + THEME_ROW_H），别丢：
+            //   · 判据必须**成对**看：右侧不挂滚动条 **且** 卡片位置没被挤动。
+            //     只验「滚动条没了」会漏 —— 多给的高度会被 Slint 摊给可拉伸的行。
+            //   · 一档一档试：这次是 245/246 都在右侧第 514-515 列出现灰条（(133,133,133)），
+            //     247 干净，所以 247 就是边界，PAGE_H = 247 - 101 = 146。
+            //   · min-height 必须**等于**这个结果：窗口第一帧按最小值开，
+            //     写小了开机先闪一条滚动条，写大了底下留白。
+            const PAGE_H: f32 = 146.0;
+            // 设备页超出 PAGE_H 的部分（零设备时是 0：空状态比一页矮，靠卡片拉伸填满）
+            let dev_rows = ((s.devices.len() + 1) / 2).max(1) as f32;
+            let dev_grow = if s.devices.is_empty() {
+                0.0
+            } else {
+                (55.0 + dev_rows * 46.0 + (dev_rows - 1.0) * 6.0 + 21.0 - PAGE_H).max(0.0)
+            };
+            // ---- 「设备」页的「已信任的设备」卡 ----
+            //
+            // 高度全部对齐 app.slint 里那张卡（改那边必须回来同步这里）：
+            //   卡 = 上内边距 10 + 标题行 22 + 间距 6 + 分隔线 1 + 间距 6 + 列表 68
+            //        + 间距 6 + 清理按钮行 32 + 下内边距 10 = 161
+            //   清理确认块 = 间距 6 + 清单 54 + 间距 6 + 按钮 32 = 98
+            //   一行结果 = 间距 6 + 文字 20 = 26
+            // 宁可多给几像素也不给少：给多了会被设备页里可拉伸的那张卡吃掉，
+            // 给少了的症状是右侧挂滚动条、卡片下半截要滚才看得见。
+            // 卡里除列表之外的部分（161 - 列表基准 68 = 93）是固定的；列表按行数长高，
+            // 增量从 Slint 的 trust-list-h 读回来（口径只有 trust_list_height 一处）。
+            const TRUST_CARD_BASE_H: f32 = 161.0;
+            let trust_card_h = TRUST_CARD_BASE_H + (ui.get_trust_list_h() - 68.0);
+            const TRUST_CLEANUP_H: f32 = 98.0;
+            const TRUST_NOTICE_H: f32 = 26.0;
+            let trust_h = if ui.get_tab() == 1 {
+                trust_card_h
+                    + if ui.get_cleanup_pending() {
+                        TRUST_CLEANUP_H
+                    } else {
+                        0.0
+                    }
+                    + if ui.get_trust_notice().is_empty() {
+                        0.0
+                    } else {
+                        TRUST_NOTICE_H
+                    }
             } else {
                 0.0
             };
-            // 主界面那张进度卡删掉之后，400 的基准高度会剩一大块空白。
-            // 但也不能一味压小：设置卡 + 三个勾选框 + 底部按钮本身就要 ~360，
-            // 压到 300 时真机实测「开始接收」按钮直接被窗口裁掉（UIA 里都找不到）。
-            // 370 还是不够（真机 409 高的窗口里底部按钮被裁掉一半），用回 400。
-            let want_h = 400.0
-                + if ui.get_ask_target() { 60.0 } else { 0.0 }
-                // 状态卡下面那行「已取消…」的提示
-                + if ui.get_notice_text().is_empty() { 0.0 } else { 20.0 }
-                + devices_h
-                + if ui.get_update_state() == 2 || ui.get_update_state() == 5 {
-                    34.0
+            // 页体矩形（app.slint 的 page-h）也要跟着长：它以前恒等于 PAGE_H，
+            // 于是设备页内容一多就只有滚动条 —— 2026-12-01 加已信任卡的第一版正是
+            // 「卡片下半截要滚才看得见」。设备页需要 PAGE_H + 超出部分，其它页仍是 PAGE_H。
+            let page_h = PAGE_H
+                + if ui.get_tab() == 1 {
+                    dev_grow + trust_h
                 } else {
                     0.0
+                };
+            if (ui.get_page_h() - page_h).abs() > 0.5 {
+                ui.set_page_h(page_h);
+            }
+            let want_h = page_h
+                + 101.0
+                // 非设备页没有那张卡，但设备页的连接卡片历来会把窗口撑高 ——
+                // 跨页保持一样高是原有行为，别在这里顺带动它。
+                + if ui.get_tab() == 1 { 0.0 } else { dev_grow }
+                + if ui.get_ask_target() { 60.0 } else { 0.0 }
+                + if ui.get_message().is_empty() { 0.0 } else { 26.0 }
+                + if ui.get_notice_text().is_empty() { 0.0 } else { 26.0 }
+                + dev_grow
+                // 「指定 IP」那一行只长在设置页的「连接」标签里：
+                // 页面是 if 切的、标签也是 if 切的，所以「常规」页和「自动发现」模式下
+                // 它根本不在布局里 —— 高度也只在那一种组合下加 32 + 5 = 37。
+                // （第二层标签之间切换本身不改窗口高度，两栏内容都 <= 94。）
+                + if ui.get_tab() == 2 && ui.get_settings_tab() == 1 && ui.get_mode_index() == 1 {
+                    37.0
+                } else {
+                    0.0
+                }
+                + match ui.get_update_state() {
+                    2 => 36.0,
+                    3 | 4 | 5 => 22.0,
+                    _ => 0.0,
                 };
             if (want_h - last_want_h).abs() > 0.5 {
                 last_want_h = want_h;
 
                 let scale = ui.window().scale_factor();
                 let current = ui.window().size();
-                let width = current.width as f32 / scale;
+                // 宽度照抄当前值（用户拉宽了就保持），但**必须兜底**：
+                // 第一帧的 size() 有时候还停在布局的自然宽（实测 286 = 标签栏
+                // 3×88 + 间距 + 内边距），照抄会把窗口锁成 286 —— 比 min-width
+                // 还窄，右侧全被裁掉，而且此后永远改不回来（每次 set_size 都抄回它自己）。
+                // 这一帧和 winit 应用初始尺寸的顺序是赛跑，实测同一次编译两种结果都出现过，
+                // 所以不能指望「第一帧已经是最小宽」。
+                let width = (current.width as f32 / scale).max(520.0);
                 ui.window()
                     .set_size(slint::LogicalSize::new(width, want_h));
             }
@@ -5140,4 +6130,232 @@ fn pick_folder() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn pick_folder() -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod ui_guard {
+    //! 设置页第二层标签的结构钉子（2026-12-05）。
+    //!
+    //! 这轮把「更多设置」折叠行删了，换成卡片内的第二层标签「常规 / 连接」。
+    //! 最容易被后人改回去的有两处：
+    //!   ① 有人觉得「折叠也行」把按钮 / 状态加回来（窗口高度也会跟着抖动）；
+    //!   ② 重排分类时漏掉某个设置项 —— 控件没了，配置读写就跟着静默失效，
+    //!      编译和跑测试都发现不了（config.ini 里那几项还在，只是没人改它）。
+    //! 所以这里钉住「源码文本里存在 / 不存在哪些东西」，不启动 GUI、不碰 5740、
+    //! 不依赖 DPI / 截图。像素级的视觉验收不在这里 —— 那要真窗口截图。
+    const UI: &str = include_str!("../../ui/app.slint");
+
+    fn idx(needle: &str) -> usize {
+        UI.find(needle)
+            .unwrap_or_else(|| panic!("ui/app.slint 里找不到 {needle:?}"))
+    }
+
+    #[test]
+    fn settings_second_level_tabs_exist() {
+        // 状态属性 + 两颗标签 + 两栏内容
+        assert!(UI.contains("in-out property <int> settings-tab: 0;"));
+        assert!(UI.contains("label: \"常规\""));
+        assert!(UI.contains("label: \"连接\""));
+        assert!(UI.contains("if (root.settings-tab == 0) : VerticalLayout"));
+        assert!(UI.contains("if (root.settings-tab == 1) : VerticalLayout"));
+        // 默认页是「常规」（0），和 Rust 里算高度时的 0 判断同一个值
+        assert!(UI.contains("active: root.settings-tab == 0;"));
+        // 键盘可达：整排一个 FocusScope（0 宽，Tab 落进来），←/→ 换页，空格/回车确认。
+        // 「0 尺寸进不了 Tab 焦点链」是错的（keyboard_guard 里实测第 2 次 Tab 就落到了），
+        // 保留整排一个停靠点是为了读屏语义（tab-list + delegate-focus），不是因为不可达。
+        assert!(UI.contains("tab-focus := FocusScope {"));
+        assert!(UI.contains("property <int> focused-tab: 0;"));
+        assert!(UI.contains("event.text == Key.LeftArrow"));
+        assert!(UI.contains("event.text == Key.RightArrow"));
+        assert!(UI.contains("accessible-role: tab-list;"));
+        assert!(UI.contains("accessible-delegate-focus:"));
+        // 鼠标点标签必须把焦点收进那一排：少了这两行，点完再按 ←/→ 没反应
+        // （2026-12-05 报的就是这个）。两颗标签各一处，所以数一遍出现次数。
+        assert_eq!(UI.matches("tab-focus.focus();").count(), 2, "两颗标签的 clicked 里都要 focus()");
+        assert!(UI.contains("tab-focus.focused-tab = 0;"));
+        assert!(UI.contains("tab-focus.focused-tab = 1;"));
+    }
+
+    #[test]
+    fn more_settings_fold_is_gone() {
+        // 折叠按钮 / 折叠状态 / 展开容器的 id 都不该再出现（Rust 侧也不再有
+        // get_more_open）。注意：源码注释里仍然会提到「更多设置」这个词 ——
+        // 那是解释「这轮删了什么」，不是入口，所以这里钉的是控件本身。
+        assert!(!UI.contains("更多设置（端口、连接方式、开机启动）"), "折叠按钮又被加回来了");
+        assert!(!UI.contains("收起更多设置"));
+        assert!(!UI.contains("root.more-open"), "more-open 状态又回来了");
+        assert!(!UI.contains("more_open"));
+        assert!(!UI.contains("fold-body"));
+    }
+
+    /// 八个设置项 + 它们的绑定，一个都不能少。
+    fn assert_has(needle: &str) {
+        assert!(UI.contains(needle), "设置项丢了：{needle:?}");
+    }
+
+    #[test]
+    fn every_settings_control_is_still_present() {
+        // 常规页：主题 / 系统强调色 / 托盘 / 发送到菜单
+        assert_has("model: [\"跟随系统\", \"浅色\", \"深色\"]");
+        assert_has("current-index: HfxTheme.mode");
+        assert_has("text: \"使用系统强调色\"");
+        assert_has("checked: HfxTheme.use-accent");
+        assert_has("text: \"关闭窗口后最小化到托盘（后台继续等待连接）\"");
+        assert_has("checked <=> root.tray");
+        assert_has("text: \"在右键「发送到」菜单里显示「发送到手机」\"");
+        assert_has("checked <=> root.sendto");
+        // 连接页：限速 / 端口 / 连接方式 / 指定 IP / 开机启动
+        assert_has("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"");
+        assert_has("text <=> root.speed-limit-text");
+        assert_has("text: \"端口\"");
+        assert_has("text <=> root.port-text");
+        assert_has("text: \"连接方式\"");
+        assert_has("current-index <=> root.mode-index");
+        assert_has("text: \"IP 地址\"");
+        assert_has("text <=> root.ip-text");
+        assert_has("text: \"开机自动启动（登录后最小化运行）\"");
+        assert_has("checked <=> root.autostart");
+        // 回调一个都不能少（少了就等于那个开关点了没反应）
+        for cb in [
+            "root.speed-limit-changed(root.speed-limit-text)",
+            "root.tray-toggled(root.tray)",
+            "root.autostart-toggled(root.autostart)",
+            "root.sendto-toggled(root.sendto)",
+            "HfxTheme.appearance-changed(HfxTheme.mode)",
+            "HfxTheme.use-accent-toggled(use-accent-check.checked)",
+        ] {
+            assert_has(cb);
+        }
+    }
+
+    #[test]
+    fn controls_sit_in_the_right_group() {
+        // 分类本身也钉一下：托盘 / 发送到在「常规」，端口 / 开机启动在「连接」。
+        // 顺序变了不要紧（下面用的是位置比较），跨组搬家才是要人看一眼的事。
+        let common_start = idx("// ---- 常规（默认页）----");
+        let conn_start = idx("// ---- 连接 ----");
+        assert!(common_start < conn_start);
+        assert!(idx("text: \"关闭窗口后最小化到托盘（后台继续等待连接）\"") < conn_start);
+        assert!(idx("text: \"在右键「发送到」菜单里显示「发送到手机」\"") < conn_start);
+        assert!(idx("text: \"端口\"") > conn_start);
+        assert!(idx("text: \"开机自动启动（登录后最小化运行）\"") > conn_start);
+        assert!(idx("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"") > conn_start);
+        // 限速框切标签时的那次补提交还在（不然用户打完字切页就丢值）
+        assert!(UI.contains("changed settings-tab => {"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 键盘守卫：设置页第二层标签真的能用键盘切吗（2026-12-05）
+//
+// 真窗口里「点一下标签 → 按 ←/→ 不换页」有四个可能的断点，必须分开验，
+// 不然很容易改错地方：
+//   ① .slint 里的 key-pressed 逻辑本身不成立（条件写反 / Key 名字不对）；
+//   ② 焦点压根进不到那排标签的 FocusScope（Tab 遍历不到 / 0 宽的项被跳过）；
+//   ③ 焦点进了，但事件被别的控件吃了（焦点其实在 ComboBox / LineEdit 上）；
+//   ④ 消息没进 winit（PostMessage 这类注入方式的问题，不是代码问题）。
+//
+// 这个用例负责 ①②③：不启动真窗口、不依赖 DPI / 截图 / 5740 端口，用 Slint 自己的
+// 最小软件窗口（MinimalSoftwareWindow + 自建 Platform）把 KeyPressed 事件直接喂给
+// **同一份 app.slint 编出来的组件**。它绿了，就说明 .slint 侧的逻辑和可达性都没问题。
+//
+// 2026-12-05 实测结论（这条注释就是当时的判决书）：
+//   · ①②③ 全绿 —— 第 2 次 Tab 落到那排标签上，←/→ 换页、边界不回绕、
+//     回车/空格确认，全部通过。所以 .slint 侧没毛病。
+//   · ④ 也不是 —— 在真窗口里对进程 PostMessage(WM_KEYDOWN, VK_TAB) 两次，
+//     焦点照样落到「限速」输入框上（截图对比过），说明注入的键**确实**进了
+//     winit → Slint，PostMessage 这条路能用。
+//   · 真凶是「鼠标点击不挪焦点」：SettingTab 的 clicked 只改 settings-tab，
+//     焦点还停在上一个控件（或已经没焦点），键盘事件到不了那排标签的
+//     key-pressed。所以两颗标签的 clicked 里都补了 focus()。
+//     真正修的就是那个交互缺口，不是 .slint 的键盘逻辑，也不是注入方式。
+#[cfg(test)]
+mod keyboard_guard {
+    use super::AppWindow;
+
+    use std::rc::Rc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+    use slint::ComponentHandle;
+
+    /// 一个只有窗口、没有屏幕的 Platform：create_window_adapter 永远返回同一个
+    /// MinimalSoftwareWindow。Slint 的焦点引擎、键事件派发、布局都在 core 里，
+    /// 与具体后端无关，所以这里跑出来的结论对真窗口同样成立。
+    struct HeadlessPlatform(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for HeadlessPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn new_ui() -> AppWindow {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        // set_platform 每个进程只能成功一次；再调用会返回 Err，
+        // 但窗口适配器还是上面那个，不影响结论，所以忽略返回值。
+        let _ = slint::platform::set_platform(Box::new(HeadlessPlatform(window.clone())));
+        let ui = AppWindow::new().expect("app.slint 组件实例化失败");
+        // 先给窗口尺寸再 show：Tab 遍历要求候选元素「可见」，
+        // 可见性是按绝对几何算的，没有尺寸时所有元素都算不可见。
+        window.set_size(slint::PhysicalSize::new(560, 420));
+        ui.show().expect("最小窗口 show() 失败");
+        ui
+    }
+
+    fn press(ui: &AppWindow, key: Key) {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    }
+
+    /// 一路 Tab，直到某一步按 → 真的把 settings-tab 翻成 1（= 焦点已经落到那排标签上）。
+    /// 返回按了几次 Tab；None = 走遍一整圈焦点链都没落到那排标签上，即「不可达」。
+    fn tab_until_settings_bar_has_focus(ui: &AppWindow) -> Option<usize> {
+        for step in 0..60 {
+            ui.set_settings_tab(0);
+            press(ui, Key::Tab);
+            press(ui, Key::RightArrow);
+            if ui.get_settings_tab() == 1 {
+                return Some(step);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn arrow_keys_switch_settings_tabs_when_the_tab_bar_has_focus() {
+        let ui = new_ui();
+        ui.set_tab(2);
+
+        let step = tab_until_settings_bar_has_focus(&ui);
+        println!(
+            "[keyboard] 焦点在第 {} 次 Tab 之后落到「常规/连接」这排标签上",
+            step.map_or(-1, |s| s as i32) + 1
+        );
+        assert!(
+            step.is_some(),
+            "Tab 走了 60 次都没落到设置页的第二层标签上 —— FocusScope 不可达（真 bug）"
+        );
+
+        // 到这里焦点确实在这排标签上，settings-tab = 1（上面那次 → 翻过来的）。
+        // 用 ←/→ 来回走，顺带验边界不循环、不越界。
+        press(&ui, Key::LeftArrow);
+        assert_eq!(ui.get_settings_tab(), 0, "← 没有换回「常规」");
+        press(&ui, Key::LeftArrow);
+        assert_eq!(ui.get_settings_tab(), 0, "最左边再按 ← 不该越界");
+        press(&ui, Key::RightArrow);
+        assert_eq!(ui.get_settings_tab(), 1, "→ 没有换到「连接」");
+        press(&ui, Key::RightArrow);
+        assert_eq!(ui.get_settings_tab(), 1, "最右边再按 → 不该越界");
+
+        // 回车 / 空格：确认「焦点停在第几颗」=「切到第几页」。
+        // 先把 settings-tab 从外面改回 0（模拟鼠标点了「常规」），焦点仍停在「连接」上，
+        // 回车应该把它切回「连接」。
+        ui.set_settings_tab(0);
+        press(&ui, Key::Return);
+        assert_eq!(ui.get_settings_tab(), 1, "回车没有确认焦点所在的标签");
+
+        ui.set_settings_tab(0);
+        press(&ui, Key::Space);
+        assert_eq!(ui.get_settings_tab(), 1, "空格没有确认焦点所在的标签");
+    }
 }

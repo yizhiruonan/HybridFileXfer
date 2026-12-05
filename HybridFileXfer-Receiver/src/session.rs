@@ -2,14 +2,15 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::log;
+use crate::pairing::stream::{DataChannel, Probe};
 use crate::proto::{self, controller, current_file_system, transfer, BLOCK_SIZE};
 use crate::queue;
 use crate::receiver::Receiver;
@@ -19,6 +20,23 @@ use crate::util;
 /// 同一个局域网里 1.5 秒还连不上的通道，多半本来就不通
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 控制通道在记录层里的 cid（文档 §5.13.9：控制通道固定 0xFF，传输通道用 0..n）。
+const CONTROL_CHANNEL_CID: u8 = 0xFF;
+
+/// 记录层/配对的错误 → io::Error。
+///
+/// 不能一股脑变成 `Other`：调用方（引擎的重试逻辑、界面文案）靠 `InvalidData` 区分
+/// 「对端有问题，别急着重试」和「本机出了问题，可以重试」。
+fn pair_to_io(err: crate::pairing::PairError) -> io::Error {
+    let kind = match err {
+        crate::pairing::PairError::Timeout => io::ErrorKind::TimedOut,
+        crate::pairing::PairError::Io => io::ErrorKind::Other,
+        _ => io::ErrorKind::InvalidData,
+    };
+    io::Error::new(kind, format!("{}", err.msg_zh()))
+}
+
 const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 多久没收到手机的心跳就当它已经走了。
 ///
@@ -84,9 +102,124 @@ const UNREACHABLE_TTL: Duration = Duration::from_secs(8);
 /// 空闲时多久探一次传输通道（见 prune_dead_transfers）。
 const CHANNEL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 
-fn unreachable_channels() -> &'static Mutex<HashMap<IpAddr, Instant>> {
-    static CACHE: OnceLock<Mutex<HashMap<IpAddr, Instant>>> = OnceLock::new();
+/// 判死要**两次确认**：第一次探到 FIN/RST 不当场剪，隔这么久再探一次，两次都说断才剪。
+///
+/// 为什么要这么一道：单次 pecheck 里的 `set_nonblocking` 翻错、对端只发半个 FIN 之类
+/// 都会让一条好通道在日志里「断」一次。一条好通道被剪掉的代价是它上面排队的真数据
+/// 全部作废；而多等 150ms 的代价只是界面晚刷一下 —— 不对称，所以要站到慢的那边。
+const CHANNEL_PROBE_CONFIRM: Duration = Duration::from_millis(150);
+
+/// 每个会话最多「自动补回」几轮。手机如果反复把通道关掉，补回就成了死循环，
+/// 所以给上限，到顶之后只报不补（日志里说明白，不装作还在努力）。
+const MAX_PRUNE_REPAIRS: u8 = 2;
+
+/// 一轮补回最多占用主循环多久。超了就收手并如实报告 —— 补通道这件事
+/// 不能让手机的心跳没人回（那是比少几条通道更重的问题）。
+const PRUNE_REPAIR_WINDOW: Duration = Duration::from_secs(6);
+
+/// 补回额度多久回一次。
+///
+/// 为什么要有它：真机上单张网卡通道掉线会**反复**发生（换 Wi-Fi、休眠、手机自己收拾通道），
+/// 每次 1 秒左右掉一条。额度如果一辈子只给 2 轮，掉到第 3 次就不补了，通道数会一路衰减，
+/// 用户看到「6 条 → 5 条 → 4 条」。所以额度按时回（每 10 秒 1 轮）—— 稳态下最多
+/// 每 10 秒补一次，既不会死循环，也不会眼睁睁看着通道数掉下去。
+const PRUNE_REPAIR_REFILL: Duration = Duration::from_secs(10);
+
+/// 首连「差几条通道」时补齐的上限：最多 3 次、退避 200/400/800 ms、封顶 2 s，
+/// 每次等 REBUILD_ACK 最多 1.5 s。加起来最坏 ≈ 4.6 s，比"整盘重来"（4~14 秒一轮、
+/// 还要重连 8 条通道）短得多，而且**不会打断已经连上的那几条**。
+const COMPLETE_MAX_ATTEMPTS: usize = 3;
+const COMPLETE_BACKOFF_BASE: Duration = Duration::from_millis(200);
+const COMPLETE_BACKOFF_CAP: Duration = Duration::from_secs(2);
+const COMPLETE_ACK_WINDOW: Duration = Duration::from_millis(1500);
+
+/// 「这条通道刚才超时过」的记账，键是 **（地址, 端口）**。
+///
+/// 键里必须带端口：以前只用地址，而 `127.0.0.1` 被**所有设备的 USB_ADB 通道共用** ——
+/// 一条局域网会话把 127.0.0.1:5740 记成超时之后，8 秒之内**别的设备**走 adb 的那条会话
+/// （它的 127.0.0.1:5750 明明是通的）也会以「上次连接超时」被跳过，白掉 2 条通道。
+/// 真机 2026-12-05 09:50–09:54 那几轮里两种会话同时在跑，正好会互相踩。
+fn unreachable_channels() -> &'static Mutex<HashMap<(IpAddr, u16), Instant>> {
+    static CACHE: OnceLock<Mutex<HashMap<(IpAddr, u16), Instant>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 一条传输通道的连线计划：拨哪个地址、要不要直接跳过。
+struct ChannelAttempt {
+    name: String,
+    address: IpAddr,
+    bind: Option<IpAddr>,
+    /// 该拨的目标；`None` = 这条按「跳过」上报给手机（此时 `skip` 必有原因），不会发起连接。
+    ///
+    /// 为什么是 `Option` 而不是给个占位地址：占位地址一旦被后来的人当成真目标，
+    /// 就又是「拿猜来的端口去拨 127.0.0.1」这个原始缺陷。类型上钉死更省心。
+    target: Option<SocketAddr>,
+    /// 直接跳过、不再尝试的原因
+    skip: Option<&'static str>,
+}
+
+/// 回环（USB_ADB）通道「证明不了转发端口归属」时的跳过原因。也进日志，便于对账。
+const USB_FORWARD_UNKNOWN: &str =
+    "本次控制连接不是 adb 转发：不知道这台设备自己的转发端口，不猜 127.0.0.1";
+
+/// 这条网卡通道该拨哪个地址 —— **只有能证明端口归属时才给回环目标**。
+///
+/// 手机报的 `USB_ADB` 只是它**自己**的 USB 状态（Android `NetInterfaces.enumerate` 只看
+/// 供电/UDC 状态），和「电脑这边有没有为它开 adb 转发、开在哪个端口」毫无关系。所以：
+///
+///   * 非回环网卡：拨手机报来的地址 + 手机监听的端口，这条从来不需要猜；
+///   * 回环网卡：只有 `usb_forward`（= 本会话控制连接走的就是这台设备的转发端口）时
+///     才拨它；否则返回 {@link USB_FORWARD_UNKNOWN} 让调用方跳过 ——
+///     **绝不拿手机的远端端口冒充本机转发端口**。
+///
+/// 真机 2026-12-05 09:50:32–34：平板报 6 张网卡（USB_ADB ×2 + wlan0 ×4），局域网控制
+/// 会话把两条 USB_ADB 拨到 127.0.0.1:5740（那是手机的监听端口，不是转发端口）等满
+/// 1.5 秒超时，只连上 4 条；同一台设备走 adb 的那次拨的是 127.0.0.1:5750，6/6。
+fn channel_target(
+    interface: &PeerInterface,
+    port: u16,
+    usb_forward: Option<u16>,
+) -> Result<SocketAddr, &'static str> {
+    if interface.address.is_loopback() {
+        match usb_forward {
+            Some(forward) => Ok(SocketAddr::new(interface.address, forward)),
+            None => Err(USB_FORWARD_UNKNOWN),
+        }
+    } else {
+        Ok(SocketAddr::new(interface.address, port))
+    }
+}
+
+/// 一条通道的完整判据：拨哪里、还是直接跳过。三条都过才算「可以连」。
+///
+/// 纯函数（超时记账由调用方传进来），所以「局域网会话不许拨 127.0.0.1:手机端口」
+/// 和「127.0.0.1 上不同端口互不污染」这两条都能各写一条单测钉住，不用起 socket。
+fn plan_channel(
+    interface: &PeerInterface,
+    port: u16,
+    usb_forward: Option<u16>,
+    local_v4: &[Ipv4Addr],
+    cache: &HashMap<(IpAddr, u16), Instant>,
+) -> Result<SocketAddr, &'static str> {
+    let target = channel_target(interface, port, usb_forward)?;
+    if let IpAddr::V4(v4) = interface.address {
+        if !v4.is_loopback() {
+            let o = v4.octets();
+            // 只比前三段（/24）：手机和电脑在同一个局域网时前缀一定相同
+            let same_subnet = local_v4
+                .iter()
+                .any(|local| !local.is_loopback() && local.octets()[..3] == o[..3]);
+            if !same_subnet {
+                return Err("本机没有同网段网卡");
+            }
+        }
+    }
+    if let Some(at) = cache.get(&(target.ip(), target.port())) {
+        if at.elapsed() < UNREACHABLE_TTL {
+            return Err("上次连接超时");
+        }
+    }
+    Ok(target)
 }
 
 #[derive(Clone, Debug)]
@@ -123,9 +256,19 @@ impl Drop for WebGrant {
 pub struct Session {
     /// 本会话对应的手机串号（多设备时用于对待发送队列分流）
     pub device: String,
-    reader: TcpStream,
-    writer: TcpStream,
-    transfers: Vec<(String, TcpStream)>,
+    /// 控制通道读/写端：开关关着时是透明包装（= 原来的 TcpStream），打开时走记录层。
+    ///
+    /// 换成包装类型而不是在每处调用点分支：`Session` 里有一百多处 proto 读写，
+    /// 分散分支等于在最稳定的代码里撒一百个 if，而且"漏了一处"只会表现为抓包才看得见。
+    reader: crate::pairing::stream::CtlReader,
+    writer: crate::pairing::stream::CtlWriter,
+    transfers: Vec<(String, DataChannel)>,
+    /// 会话级配对密钥，只在开关打开且握手成功时有值。
+    ///
+    /// 建连循环里它能从局部变量借到，可 `rebuild_transfers` 要等到「用户点取消」
+    /// 那一刻才跑 —— 那时 `connect` 的栈早没了，而 `paired_keys` 在控制通道构造时
+    /// 就已经被 move 走。密钥只有存在 Session 里，重建出来的通道才可能还是加密的。
+    pairing_keys: Option<crate::pairing::kdf::DerivedKeys>,
     /// 传输期间"偷看"控制通道时读到的、暂不处理的指令：
     /// 传输结束后由主循环按原顺序继续处理
     pending_opcode: Option<i16>,
@@ -161,8 +304,19 @@ pub struct Session {
     _web_grant: WebGrant,
     /// 手机监听的端口（非回环网卡上的传输通道重连要用）
     port: u16,
-    /// adb 转发给这台手机的本地端口（回环通道重连要用）
-    local_port: u16,
+    /// 这台手机**自己的** adb 转发端口 —— 只有「控制连接本身就是 127.0.0.1:<p>」时才是
+    /// `Some(p)`。回环（USB_ADB）通道只能拨它（见 {@link channel_target}）。
+    ///
+    /// 以前这里是**无条件**的 `local_port`，而 `Session::connect`（局域网发现 / 扫码报到 /
+    /// 直连那几条路）把手机的**远端端口**当成本机转发端口传了进来 —— 于是回环通道被拨到
+    /// `127.0.0.1:<手机端口>`（默认 5740）。真机 2026-12-05 09:50:32–34：那两条 USB_ADB
+    /// 白等 1.5 秒超时，6 张网卡只连上 4 条；同一台设备走 adb 时拨的是 127.0.0.1:5750，6/6。
+    ///
+    /// `None` = 证明不了这个端口属于这台设备，**不猜**：回环通道按「跳过」上报给手机
+    /// （协议本来就支持逐条 false，见第二遍握手），而不是白等一次超时、更不是赌
+    /// 5740 上恰好是它。端口归属以后还能按稳定设备身份（adb `ro.serialno` / 配对指纹）
+    /// 从注册表补上，但那是另一件事，不在这里做。
+    usb_forward: Option<u16>,
     /// 上一次把限速值推给手机时的代次（见 ratelimit::configured_epoch）。
     /// 轮询里发现代次变了就补发一帧 SPEED_LIMIT。
     limit_epoch: i64,
@@ -174,6 +328,20 @@ pub struct Session {
     channels_sink: Option<ChannelSink>,
     /// 上一次探活传输通道的时间（见 prune_dead_transfers）
     last_channel_probe: Instant,
+    /// 「剪掉之后自动补回」还剩几轮（见 repair_pruned）。
+    prune_repairs_left: u8,
+    /// 上一次「剪了就补」发生在什么时候（额度按 PRUNE_REPAIR_REFILL 回血）。
+    last_prune_repair: Option<Instant>,
+    /// 本会话已经历过几次「整批关闭」（见 is_batch_teardown）。
+    batch_teardowns: u8,
+    /// 第一次整批关闭发生在会话开始后多久 —— 日志里要能读出两次的时间点。
+    first_batch_at: Option<Duration>,
+    /// 会话开始的时刻（整批关闭的时间点都按它算）。
+    session_began: Instant,
+    /// 主动重连的原因：主循环看到它就结束会话（None = 照常跑）。
+    give_up_reason: Option<String>,
+    /// 这个会话已经「稳住了」并把重连连击清零过没有。
+    streak_cleared: bool,
     /// 用户点的「停止」标志，run() 时存进来一份。
     ///
     /// 传输循环（等通道 / 重建握手 / 等结论）原来都不读它 —— 只有主循环顶部读，
@@ -194,6 +362,180 @@ pub enum SessionEnd {
     Stopped,
 }
 
+/// 补齐缺失通道的结果。
+pub(crate) struct RepairReport {
+    /// 要打出来的日志行，(是否 debug 级, 文本)。顺序就是该打出来的顺序：
+    /// `通道未齐：7/8，缺 wlan0#4` → `补齐 wlan0#4 … 成功（第 2 次，用时 96 ms）` → `通道已齐：8/8（用时 1.2 s）`。
+    pub lines: Vec<(bool, String)>,
+    /// 补了几条回来
+    pub added: usize,
+    /// 试到最后还缺的
+    pub still_missing: Vec<String>,
+    /// 一共发起了多少次尝试（不含首连）
+    pub attempts: usize,
+}
+
+/// 补齐的调度策略：**只针对缺的那几条**，逐条短退避重试；与 IO 无关，可按注入的
+/// `try_take` 单测（真 socket 在单测里没法稳定造"第一次失败"）。
+///
+/// `connected` 是首连之后已经连上的条数，`total` 是手机报的网卡数（期望条数）。
+/// **已连上的通道一次都不会被碰到** —— 这正是这条策略存在的理由：以前差一条就把整条
+/// 会话重来，正在跑的传输被打断（8 条全部重连，connect 调用 16 次）。
+pub(crate) fn repair_missing<F>(
+    missing: &[String],
+    connected: usize,
+    total: usize,
+    mut try_take: F,
+) -> RepairReport
+where
+    F: FnMut(&str, usize) -> bool,
+{
+    let started = Instant::now();
+    let mut lines: Vec<(bool, String)> = Vec::new();
+    let mut still_missing: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    let mut attempts = 0usize;
+    lines.push((
+        false,
+        format!("通道未齐：{}/{}，缺 {}", connected, total, missing.join("，")),
+    ));
+    for name in missing {
+        let channel_started = Instant::now();
+        let mut ok = false;
+        for attempt in 1..=COMPLETE_MAX_ATTEMPTS {
+            if attempt > 1 {
+                let backoff = COMPLETE_BACKOFF_BASE * (1u32 << (attempt as u32 - 2));
+                thread::sleep(backoff.min(COMPLETE_BACKOFF_CAP));
+            }
+            attempts += 1;
+            if try_take(name, attempt) {
+                ok = true;
+                added += 1;
+                lines.push((
+                    true,
+                    format!(
+                        "补齐 {} … 成功（第 {} 次，用时 {} ms）",
+                        name,
+                        attempt,
+                        channel_started.elapsed().as_millis()
+                    ),
+                ));
+                break;
+            }
+        }
+        if !ok {
+            still_missing.push(name.clone());
+        }
+    }
+    if still_missing.is_empty() {
+        lines.push((
+            false,
+            format!(
+                "通道已齐：{}/{}（用时 {:.1} s）",
+                connected + added,
+                total,
+                started.elapsed().as_secs_f32()
+            ),
+        ));
+    } else {
+        // 明说：已经连上的有几条、剩下哪条连不上、试了几次。别让人以为程序还在忙。
+        lines.push((
+            false,
+            format!(
+                "通道未齐：{}/{} 已连，剩下 {} 连不上（已试 {} 次，用时 {:.1} s）",
+                connected + added,
+                total,
+                still_missing.join("，"),
+                attempts,
+                started.elapsed().as_secs_f32()
+            ),
+        ));
+    }
+    RepairReport {
+        lines,
+        added,
+        still_missing,
+        attempts,
+    }
+}
+
+/// 判「整批关闭」：一次剪枝里死掉的 ≥ 2 条**且不少于一半**。
+///
+/// 为什么不是「掉一条也算」：真机上单个网卡通道掉线是常见的（换 Wi-Fi、休眠），
+/// 那种情况该补、不该断会话。而「一半以上同时死」只有一种解释 —— 手机那边把这一批
+/// 一起关了（2026-11-30 真机：连着 5 条同一毫秒 FIN）。
+pub(crate) fn is_batch_teardown(dead: usize, total_before: usize) -> bool {
+    dead >= 2 && dead * 2 >= total_before
+}
+
+/// 连续多少次「整批关闭 → 主动重连」。见 `bump_batch_reconnect_streak`。
+static BATCH_RECONNECT_STREAK: AtomicU8 = AtomicU8::new(0);
+
+/// 连续几次都这样就不再来回重连了（用户机器上真出问题时不放大成死循环）。
+const MAX_BATCH_RECONNECTS: u8 = 3;
+
+/// 一个会话活过这么久，就认为「通道稳住了」，把连击清零。
+const STABLE_SESSION: Duration = Duration::from_secs(30);
+
+fn bump_batch_reconnect_streak() -> u8 {
+    BATCH_RECONNECT_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+}
+
+fn clear_batch_reconnect_streak() {
+    BATCH_RECONNECT_STREAK.store(0, Ordering::Relaxed);
+}
+
+/// 这一次（本会话第 `seen` 次整批关闭）该主动重连吗。
+///
+/// 第一次整批关闭仍然修补（真机上修补能救回 6 条），第二次起就交给重连：
+/// 「显示 6 条」没有价值，能传才有价值 —— 靠反复重建撑着的会话，用户感受到的是
+/// 抖动，比干脆重连一次更差。连续 `MAX_BATCH_RECONNECTS` 次重连都这样，说明这台设备的
+/// 通道真的不稳，停下来只如实报，不再来回折腾。
+pub(crate) fn should_reconnect_after_batch(seen_in_session: u8, streak: u8) -> bool {
+    seen_in_session >= 2 && streak < MAX_BATCH_RECONNECTS
+}
+
+#[cfg(test)]
+mod batch_teardown_tests {
+    //! 「整批关闭」的判据与重连决策 —— 两条都不能靠读日志反推，必须是可断言的规则。
+
+    use super::{is_batch_teardown, should_reconnect_after_batch, MAX_BATCH_RECONNECTS};
+
+    #[test]
+    fn six_channels_losing_five_is_a_batch() {
+        // 真机形状：6 条里同一毫秒死 5 条
+        assert!(is_batch_teardown(5, 6));
+        assert!(is_batch_teardown(6, 6));
+        // 掉一半也算（4 条里死 2 条：手机把这一批关了）
+        assert!(is_batch_teardown(2, 4));
+    }
+
+    #[test]
+    fn a_single_dead_channel_is_not_a_batch() {
+        // 单张网卡掉线是常见现象：该补，不该断会话
+        assert!(!is_batch_teardown(1, 6));
+        assert!(!is_batch_teardown(1, 1));
+        assert!(!is_batch_teardown(0, 6));
+        // 8 条里死 3 条：不到一半，仍按「逐条剔除」处理
+        assert!(!is_batch_teardown(3, 8));
+    }
+
+    #[test]
+    fn first_batch_is_repaired_second_one_reconnects() {
+        assert!(!should_reconnect_after_batch(1, 0), "第一次整批关闭仍然修补");
+        assert!(should_reconnect_after_batch(2, 0), "第二次整批关闭交给重连");
+        assert!(should_reconnect_after_batch(3, 1), "后面的整批关闭同样重连");
+    }
+
+    #[test]
+    fn reconnect_stops_after_the_limit() {
+        // 连续 MAX 次重连都还是「整批关闭」：不再重连（否则就是死循环）
+        assert!(should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS - 1));
+        assert!(!should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS));
+        assert!(!should_reconnect_after_batch(2, MAX_BATCH_RECONNECTS + 1));
+    }
+}
+
 impl Session {
     /// 用户点了「停止」没有。传输循环里每转一圈都问一次。
     fn stop_requested(&self) -> bool {
@@ -212,8 +554,23 @@ impl Session {
         Session::connect_with_local_port(address, port, port, home_dir, expected_interfaces)
     }
 
-    /// 多设备时每台手机有独立的 adb 转发端口：
-    /// 回环地址（USB_ADB）用 local_port，其它网卡仍用手机监听的 port。
+    /// 多设备时每台手机有独立的 adb 转发端口：`local_port` **只在控制连接本身走回环
+    /// （= 我们刚从 127.0.0.1 拨过去）时**才被当作「这台设备的转发端口」用于回环通道；
+    /// 走局域网 / 直连时它是手机的远端端口，回环通道按「跳过」处理（见 {@link channel_target}）。
+    ///
+    /// 这里多一层「明文重连」：**配对开着、但对端压根不认配对**时（没接配对协议的老设备，
+    /// 或者手机上那个开关关着），wire 会把这条失败认成「能力事实」而不是「两端开关不一致」
+    /// （判据见 `pairing::wire::should_fall_back_to_plaintext`：只有 `PeerClosed` + 自动重连 +
+    /// 没开长期加密才成立）。代价是**这一条连接作废** —— 对端把 `PAIR_HELLO` 的头 4 字节当
+    /// 限速值读了，同一根 socket 上没法退回明文，只能重开一条。用户点的是「开始接收」，
+    /// 不该因为对端没有这个功能就整台设备连不上
+    /// （2026-12-05 真机：配好 Redmi 之后，小米平板只能靠重启电脑端才连得上）。
+    ///
+    /// 只重连**一次**，而且**不留任何跨连接记忆**：第二次连接用
+    /// `wire::intercept_control_handshake_skipping_pairing` 显式跳过配对。
+    /// 不留记忆是刻意的 —— 记忆只能按 socket 地址存，而 ADB 转发的
+    /// `127.0.0.1:{local_port}` 会复用，那会把"这台不认配对"错套到**另一台**（可能是已配对的）
+    /// 设备上，变成静默明文。别的错误一概不重连 —— 它们各有各的话要说。
     pub fn connect_with_local_port(
         address: IpAddr,
         port: u16,
@@ -221,7 +578,38 @@ impl Session {
         home_dir: &str,
         expected_interfaces: usize,
     ) -> io::Result<Session> {
+        match Self::connect_once(address, port, local_port, home_dir, expected_interfaces, false) {
+            Err(err) if crate::pairing::wire::is_plaintext_fallback(&err) => {
+                // 代价说明（B 方案的已知代价，别当成 bug 修）：对端不认配对时，**每个连接周期**
+                // 都会先白撞一次 PAIR_HELLO；能主动切断首条连接的一方也可以把这条连接逼成
+                // 这一次明文重试。它不是"无降级"方案 —— 要长期加密请用 secure_pairing=1。
+                crate::log::info(&format!(
+                    "{} 没有进入配对（它不认 PAIR 帧），这一次改用明文老协议重连（只重连一次，本条连接不加密）",
+                    address
+                ));
+                Self::connect_once(address, port, local_port, home_dir, expected_interfaces, true)
+            }
+            other => other,
+        }
+    }
+
+    /// 一条连接的全部握手。**只有 `connect_with_local_port` 调它**（那里管上面那次明文重连）。
+    ///
+    /// `skip_pairing` 只在那一次明文重连时才为 true：它表示"**这一次**不发 PAIR 帧"，
+    /// 不是"这台设备以后都明文"（没有跨连接记忆，见 `connect_with_local_port` 的文档）。
+    fn connect_once(
+        address: IpAddr,
+        port: u16,
+        local_port: u16,
+        home_dir: &str,
+        expected_interfaces: usize,
+        skip_pairing: bool,
+    ) -> io::Result<Session> {
         let control_port = if address.is_loopback() { local_port } else { port };
+        // 回环（USB_ADB）通道能用的端口只有「我们刚为本设备开的那个转发」，而它的判据
+        // 就是控制连接本身：走 127.0.0.1 才说明 `local_port` 属于这台设备。走局域网 /
+        // 直连时 `local_port` 只是手机的远端端口，拿它去拨 127.0.0.1 就是猜（见字段文档）。
+        let usb_forward = if address.is_loopback() { Some(local_port) } else { None };
         // 控制通道也一样走"绑定物理网卡"的连接：梯子/虚拟网卡抢走默认路由时
         // 连手机的第一步就会失败或绕远路
         let control = crate::netif::connect(
@@ -229,11 +617,41 @@ impl Session {
             CONNECT_TIMEOUT,
             None,
         )?;
+        // 真机排查要的：这条连接到底是从「哪个本机地址、哪个源端口」出去的。
+        // 走本地代理和直连在 PC 侧能看到的差别只有这一个 + 下面那行网卡清单，
+        // 否则「代理能通、直连超时」就只能靠猜。
+        match (control.local_addr(), control.peer_addr()) {
+            (Ok(local), Ok(remote)) => log::info(&format!(
+                "控制通道已连接 {} → {}（本机非回环网卡：{:?}）",
+                local,
+                remote,
+                crate::netif::local_ipv4()
+                    .iter()
+                    .filter(|ip| !ip.is_loopback())
+                    .collect::<Vec<_>>()
+            )),
+            _ => log::debug("控制通道已连接（本端/对端地址取不到）"),
+        }
         control.set_nodelay(true)?;
         control.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
         control.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
         let writer = control.try_clone()?;
         let mut reader = control;
+
+        // ---- 叫停闸门的最前一道：**写第一个字节之前** ----
+        //
+        // 用户点了「取消配对」（或对端刚明确拒过）之后，这台设备的自动重连必须连一个字节
+        // 都不发。原因是对端每收到一次连接，它那边就要走一遍"来了连接"的流程（手机侧限流
+        // 计数会涨），而 HFXC + 版本这两帧正是在下面这两行写出去的 —— 所以判停要抢在它前面。
+        //
+        // 这里只判「这台设备停没停」：不需要握手信息（对端地址连接一建立就有）。
+        // 「开关开没开、能不能发 PAIR、认证还是配对」仍然由 S1 缝隙里的
+        // wire::intercept_control_handshake 判，那里还留着同一道检查做二道锁。
+        let peer_device = reader
+            .peer_addr()
+            .map(|remote| remote.to_string())
+            .unwrap_or_else(|_| format!("{}:{}", address, control_port));
+        crate::pairing::wire::preflight(&peer_device)?;
 
         let mut w = writer.try_clone()?;
         w.write_all(proto::CLIENT_HEADER)?;
@@ -248,6 +666,109 @@ impl Session {
                 ),
             ));
         }
+        // ---- 安全配对（PAIR）：版本判定之后、308 限速帧之前 ----
+        //
+        // 这个位置就是 A-rust.md §5.2 的 S1 缝隙（手机端对应"写版本 ok 之后"）：
+        // 手机还没报网卡、电脑还没连任何通道，所以在这里失败只让"这一次连接"失败，
+        // 不会留下半截会话，也不需要动传输路径的一个字节。
+        //
+        // 三条纪律都在 pairing::wire 里守着：开关关的时候它一个字节都不写
+        // （字节流与同为 319 的对端一致；结构与 3.7.1 相同，只有版本字段 309→319）；
+        // 认证压在 2s 级，只有用户显式发起配对才等 pair_pending（65s = 手机 60s + 5s 宽限）；
+        // 失败时它已经写完 ABORT 并礼让关闭（L21：带着未读数据 close 会发 RST，
+        // 把"我拒绝了你"变成"连接被重置"，手机会按断线 3 秒重连）。
+        // 成功后它把读/写超时还给 HANDSHAKE_TIMEOUT，下面那几帧仍按老预算跑。
+        //
+        // 上面那个 bool 是 true（版本匹配），而版本判定是**严格相等**而不是 >=，
+        // 所以此刻对端版本就是本机版本 —— "能不能发 PAIR"这个能力判定只需要这一个数：
+        // 307/309 的手机在限速帧那个位置读的是 i32，收到 PAIR_HELLO 会把它当限速值。
+        let peer_version = proto::VERSION_CODE;
+        // 叫停闸门按**设备**保存（wire::pairing_stopped_message）。设备标识只能用
+        // **对端地址**：那时还没握手、拿不到对端指纹；同一台手机重连时它稳定不变
+        // （局域网是 手机IP:5740，USB 走 adb 转发时是 127.0.0.1 + 各自不同的转发端口）。
+        // 它在上面 `preflight` 那里就算好了 —— 那道闸门要在版本帧之前生效（见那段注释）。
+        // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
+        // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支；明文分支的字节与
+        // 同为 319 的对端一致（结构与 3.7.1 相同，只有版本字段 309→319）。
+        let paired_keys = if skip_pairing {
+            // 上一次连接已经证明"对端不认配对"：这一次直接明文（一个 PAIR 字节都不发）。
+            crate::pairing::wire::intercept_control_handshake_skipping_pairing(
+                &mut reader,
+                &peer_device,
+                peer_version,
+                HANDSHAKE_TIMEOUT,
+            )?
+        } else {
+            crate::pairing::wire::intercept_control_handshake(
+                &mut reader,
+                &peer_device,
+                peer_version,
+                HANDSHAKE_TIMEOUT,
+            )?
+        };
+
+        // 下面的 match 会把 paired_keys move 进控制通道，而传输通道（建连循环和
+        // 之后的 rebuild_transfers）同样需要它 —— 因此在这里留一份会话级的副本。
+        let session_keys = paired_keys.clone();
+        // 闸门关着 = 这次一个字节都没走配对。下面第一帧就断的话，最可能的解释是
+        // 「对端开了配对开关、正等着 PAIR_HELLO」——那时它会把我们的普通控制帧当成
+        // 配对消息解析然后关连接。把这个判断记在这里，好让断线时能说清原因
+        // （见 pairing::wire::map_first_frame_error 的三条判据）。
+        let pairing_off = paired_keys.is_none();
+
+        // ---- 从这一行起，控制通道的每个字节都要走记录层（IS-4） ----
+        //
+        // 位置在限速帧之前不是随意的：限速、网卡清单、通道确认都是「配对之后」的流量，
+        // 少包一帧就是「加密一半」—— 而那在半加密状态下从日志上看一模一样。
+        let (mut reader, mut writer) = match paired_keys {
+            Some(keys) => {
+                // 读方向是手机→电脑（dir=1），写方向是电脑→手机（dir=0）；
+                // 两个方向的 nonce 前缀由握手派生，绝不许相同（§5.13.7）。
+                let read_key = crate::pairing::record::RecordKey::new(
+                    &keys.s2c,
+                    keys.nprefix_s2c,
+                    CONTROL_CHANNEL_CID,
+                    1,
+                )
+                .map_err(pair_to_io)?;
+                let write_key = crate::pairing::record::RecordKey::new(
+                    &keys.c2s,
+                    keys.nprefix_c2s,
+                    CONTROL_CHANNEL_CID,
+                    0,
+                )
+                .map_err(pair_to_io)?;
+                // 读句柄和写句柄必须是**同一条连接**：今天安卓侧的真凶就是「明明包了记录层，
+                // 写却走了另一条（旧的）连接」——日志上完全正常，对端永远收不到。
+                // 这里把两边的对端地址都记下来，一眼能看出它们是不是同一个。
+                let read_peer = reader.peer_addr().ok();
+                let write_peer = writer.peer_addr().ok();
+                let same = read_peer.is_some() && read_peer == write_peer;
+                let (rp, wp) = (
+                    read_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
+                    write_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
+                );
+                log::info(&format!(
+                    "控制通道已加密（AES-256-GCM 记录层，cid=0xFF；读句柄 {} / 写句柄 {}{}）",
+                    rp,
+                    wp,
+                    if same { "，同一个连接" } else { " —— 读写句柄不是同一条连接！" }
+                ));
+                (
+                    crate::pairing::stream::CtlReader::secure(reader, read_key)
+                        .map_err(pair_to_io)?,
+                    crate::pairing::stream::CtlWriter::secure(writer, write_key)
+                        .map_err(pair_to_io)?,
+                )
+            }
+            // 开关关着：这两个包装是纯转发，线上字节与同为 319 的对端完全一致
+            // （结构与 3.7.1 相同，只有版本字段不同；有整条流的
+            // 基线用例守着，见 control_stream_fixture 模块）。
+            None => (
+                crate::pairing::stream::CtlReader::plain(reader),
+                crate::pairing::stream::CtlWriter::plain(writer),
+            ),
+        };
         // ---- 307：双端限速协商 ----
         //
         // 位置刻意选在「版本匹配」之后：版本不匹配时这一对帧不交换，
@@ -260,10 +781,18 @@ impl Session {
         // 定下来之后两端都存这个数、都按这个数跑，界面上显示的也是它 ——
         // 以前是「电脑写 20、手机写 5，实际跑 5，但两边界面各写各的」。
         let local_limit_mb = crate::ratelimit::configured_mb();
-        proto::write_i32(&mut w, local_limit_mb)?;
-        w.flush()?;
+        // 这三处是"配对之后的第一帧"。用 map_first_frame_error 而不是裸 ?：
+        // 对端要求配对时它会立刻关连接，以前这里折成 failed to fill whole buffer，
+        // 用户看不到"你的手机开了配对"。判据不成立时这个函数原样返回，一个字都不改。
+        proto::write_i32(&mut writer, local_limit_mb).map_err(|e| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        })?;
+        writer
+            .flush()
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         // 手机读完会把它认下来的共用值写回来（可能等于它自己的值）。
-        let shared_mb = proto::read_i32(&mut reader)?;
+        let shared_mb = proto::read_i32(&mut reader)
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         // adopt 内部含 set_limit（会 reset_window），这里不用再调一次。
         crate::ratelimit::adopt_configured_mb(shared_mb as i64);
         // limit_text 自己带单位（"5 MB/s" / "不限速"），所以格式串里不要再写 MB/s ——
@@ -276,26 +805,33 @@ impl Session {
         // 这一帧已经把值对齐了。代次不用在这里记：Session 结构体就是在握手之后
         // 构造的，limit_epoch 的初值取的就是此刻的代次，刚连上不会多发一帧。
 
-        let count = proto::read_i32(&mut reader)?;
+        let count = proto::read_i32(&mut reader)
+            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
         if count <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "the phone is not offering any network interface",
             ));
         }
+        // 这一段同样属于「配对之后的第一段交换」：手机在我们写完限速帧之后就把连接关掉时，
+        // 断点可能落在其中任何一处（实测落在网卡数量那一帧）。所以逐处过同一个翻译器，
+        // 判据不成立时它原样返回，行为与改动前完全一致。
+        let first_exchange = |e: std::io::Error| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        };
         let mut interfaces = Vec::with_capacity(count as usize);
         for _ in 0..count {
-            let name = proto::read_utf(&mut reader)?;
-            let address_length = proto::read_u8(&mut reader)? as usize;
+            let name = proto::read_utf(&mut reader).map_err(first_exchange)?;
+            let address_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let mut address_bytes = vec![0u8; address_length];
-            reader.read_exact(&mut address_bytes)?;
+            reader.read_exact(&mut address_bytes).map_err(first_exchange)?;
             let address = ip_from_bytes(&address_bytes)?;
-            let bind_length = proto::read_u8(&mut reader)? as usize;
+            let bind_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let bind = if bind_length == 0 {
                 None
             } else {
                 let mut bind_bytes = vec![0u8; bind_length];
-                reader.read_exact(&mut bind_bytes)?;
+                reader.read_exact(&mut bind_bytes).map_err(first_exchange)?;
                 Some(ip_from_bytes(&bind_bytes)?)
             };
             interfaces.push(PeerInterface {
@@ -304,6 +840,21 @@ impl Session {
                 bind,
             });
         }
+        // 真机排查要的：手机到底报了几张网卡、每张是什么地址。
+        // 「4 条传输通道全超时」这种故障，第一件要排除的就是「四个名字其实指向同一个地址」
+        // 或者「地址不在本机任何网卡的网段里」—— 这两件事这一行就能看出来。
+        log::info(&format!(
+            "手机报了 {} 张网卡：{}",
+            interfaces.len(),
+            interfaces
+                .iter()
+                .map(|i| match i.bind {
+                    Some(bind) => format!("{}({}，指定源 {})", i.name, i.address, bind),
+                    None => format!("{}({})", i.name, i.address),
+                })
+                .collect::<Vec<_>>()
+                .join("，")
+        ));
         if expected_interfaces > 0 && expected_interfaces != interfaces.len() {
             log::debug(&format!(
                 "interface count changed: expected {} got {}",
@@ -316,52 +867,39 @@ impl Session {
         // 手机那边 4 条 wlan2（192.168.173.x，电脑压根没有这个网段的网卡）就能把「已连接」
         // 拖到几十秒 —— 用户看到的就是「插上一分钟了还连不上」。
         // 现在：本机没有同网段网卡的地址直接跳过（照规矩给手机回 false），其余并行连接、顺序握手。
-        struct ChannelAttempt {
-            name: String,
-            address: IpAddr,
-            bind: Option<IpAddr>,
-            target: SocketAddr,
-            /// 直接跳过、不再尝试的原因
-            skip: Option<&'static str>,
-        }
         let local_v4 = crate::netif::local_ipv4();
         let mut plan: Vec<ChannelAttempt> = Vec::with_capacity(interfaces.len());
+        // 「证明不了转发端口归属」而被跳过的回环通道数：整场会话只报一次（见下面的 info）
+        let mut usb_unproven = 0usize;
         {
             let cache = unreachable_channels().lock().unwrap();
             for interface in &interfaces {
-                let interface_port = if interface.address.is_loopback() {
-                    local_port
-                } else {
-                    port
-                };
-                let mut skip = None;
-                if let IpAddr::V4(v4) = interface.address {
-                    if !v4.is_loopback() {
-                        let o = v4.octets();
-                        // 只比前三段（/24）：手机和电脑在同一个局域网时前缀一定相同
-                        let same_subnet = local_v4
-                            .iter()
-                            .any(|local| !local.is_loopback() && local.octets()[..3] == o[..3]);
-                        if !same_subnet {
-                            skip = Some("本机没有同网段网卡");
+                let (target, skip) =
+                    match plan_channel(interface, port, usb_forward, &local_v4, &cache) {
+                        Ok(target) => (Some(target), None),
+                        Err(reason) => {
+                            if usb_forward.is_none() && interface.address.is_loopback() {
+                                usb_unproven += 1;
+                            }
+                            (None, Some(reason))
                         }
-                    }
-                }
-                if skip.is_none() {
-                    if let Some(at) = cache.get(&interface.address) {
-                        if at.elapsed() < UNREACHABLE_TTL {
-                            skip = Some("上次连接超时");
-                        }
-                    }
-                }
+                    };
                 plan.push(ChannelAttempt {
                     name: interface.name.clone(),
                     address: interface.address,
                     bind: interface.bind,
-                    target: SocketAddr::new(interface.address, interface_port),
+                    target,
                     skip,
                 });
             }
+        }
+        if usb_unproven > 0 {
+            // 一次会话一行、info 级：这条以前只能靠「1.5 秒超时 + 4/6」去反推，太难认。
+            log::info(&format!(
+                "跳过 {} 条 USB_ADB 通道：本次控制连接走的是 {}（不是本机的 adb 转发），\
+没有可证明属于这台设备的转发端口，不猜 127.0.0.1:{}",
+                usb_unproven, address, port
+            ));
         }
 
         // One transfer channel per network interface. 先并行把 TCP 连上（各自带超时，
@@ -371,19 +909,20 @@ impl Session {
             let handles: Vec<_> = plan
                 .iter()
                 .map(|attempt| {
-                    if attempt.skip.is_some() {
+                    // 跳过的条目没有目标可拨（`target` 是 None）—— 这里同时把「为什么没目标」
+                    // 和「为什么跳过」两件事绑在一次判断上，将来改坏了编译期就会红。
+                    let (Some(target), None) = (attempt.target, attempt.skip) else {
                         return None;
-                    }
+                    };
                     log::debug(&format!(
                         "connecting transfer channel {} -> {} (bind: {})",
                         attempt.name,
-                        attempt.target,
+                        target,
                         attempt
                             .bind
                             .map(|b| b.to_string())
                             .unwrap_or_else(|| "system default".to_string())
                     ));
-                    let target = attempt.target;
                     let bind = attempt.bind;
                     Some(scope.spawn(move || crate::netif::connect(target, CONNECT_TIMEOUT, bind)))
                 })
@@ -399,10 +938,28 @@ impl Session {
             slots
         });
 
+        // cid 是「手机报的网卡清单」里的下标，不是 transfers 里的位置：清单中连不上被跳过的
+        // 网卡会让后者的下标整体前移，两端算出来的通道号就对不上了。
+        // 所以这里留一份完整清单，循环里只按名字查下标（interfaces 随后会被移进 Session）。
+        let all_names: Vec<String> = interfaces.iter().map(|i| i.name.clone()).collect();
+
         // A writer/reader dedicated to the control channel: the "channel connected"
         // flags are exchanged there, not on the transfer channels.
-        let mut transfers: Vec<(String, TcpStream)> = Vec::with_capacity(interfaces.len());
+        let mut transfers: Vec<(String, DataChannel)> = Vec::with_capacity(interfaces.len());
         let mut cw = writer.try_clone()?;
+        // ---- 第一遍：能连上的都**先连上、先把报头写出去** ----
+        //
+        // 为什么不能一条一条来（原来是：连 0 → 报头 0 → 控制帧 0 → 等回执 → 才连 1）：
+        // 平板那边是「读到第 i 个 name → 用 1.5s 预算等第 i 条 socket → 超时就判失败 → 下一个 i」。
+        // 两个节奏互相依赖、互相等待 —— 平板等不到第 i 条，恰恰是因为电脑要等第 i 条的
+        // 失败才去连第 i+1 条。真机现场：cid=0 的报头比平板「等 wlan0 超时」晚到 24 毫秒，
+        // 于是它被当成「留给后面」的（平板日志：排队：加密通道 cid=0 → boundSpare），
+        // 而后面再也不会回到 cid=0。
+        //
+        // 平板在握手阶段就 `wantBoundTransfers(N)` 挂好了号，所以只要所有报头在它第一次
+        // 等待之前全部躺在 boundSpare 里就行 —— 它按 cid 取，取哪个都在。
+        let mut prepared: Vec<Option<DataChannel>> = Vec::with_capacity(plan.len());
+        let mut refused: Vec<Option<String>> = Vec::with_capacity(plan.len());
         for (index, attempt) in plan.iter().enumerate() {
             let outcome = results[index].take();
             let refusal = match (&attempt.skip, &outcome) {
@@ -414,45 +971,135 @@ impl Session {
             let stream = match (refusal, outcome) {
                 (None, Some(Ok(stream))) => stream,
                 (reason, _) => {
-                    // 这张网卡连不上（比如电脑和手机的 WIFI 不在同一网段）：告诉手机跳过它，
-                    // 其它通道继续用 —— 自适应多通道。
+                    // 这张网卡连不上（比如电脑和手机的 WIFI 不在同一网段）：这一条留给第二遍
+                    // 去告诉手机「跳过它」，其它通道照常建 —— 自适应多通道。
+                    // 超时的先记两分钟，重连时不再白等。
+                    if attempt.skip.is_none() {
+                        // 按（地址, 端口）记账：只记地址会把 127.0.0.1 上「这台设备不通」
+                        // 误伤到「另一台设备的另一个转发端口」（见 unreachable_channels 的文档）。
+                        if let Some(target) = attempt.target {
+                            unreachable_channels()
+                                .lock()
+                                .unwrap()
+                                .insert((target.ip(), target.port()), Instant::now());
+                        }
+                    }
+                    refused.push(reason);
+                    prepared.push(None);
+                    continue;
+                }
+            };
+            if let Some(target) = attempt.target {
+                unreachable_channels()
+                    .lock()
+                    .unwrap()
+                    .remove(&(target.ip(), target.port()));
+            }
+            match (stream.local_addr(), stream.peer_addr()) {
+                (Ok(local), Ok(remote)) => log::debug(&format!(
+                    "传输通道 {} 已连接 {} → {}（目标 {}）",
+                    attempt.name,
+                    local,
+                    remote,
+                    attempt
+                        .target
+                        .map(|t| t.to_string())
+                        .unwrap_or_else(|| "-".to_string())
+                )),
+                _ => log::debug(&format!("传输通道 {} 已连接", attempt.name)),
+            }
+            stream.set_nodelay(true)?;
+            stream.set_read_timeout(Some(TRANSFER_TIMEOUT))?;
+            stream.set_write_timeout(Some(TRANSFER_TIMEOUT))?;
+            // ★ HFXT 报头必须**连上就发**，不能等控制通道那一次 bool/name 往返。
+            // 平板是在 accept 的那一刻就 classify() 的，绑定期望下只给 ~100ms 首字节窗口。
+            // 等 accepted 回来再发，它看到的就是「一个字节都没有」→ 判成静默的旧式传输
+            // 通道 → 关连接（真机实测：平板 `classify got=0` → 拒，电脑这一侧收到
+            // `the phone refused the transfer channel wlan0`）。
+            // proto.rs 对传输通道的定义本来就是「开头就是 33 字节 HFXT 明文报头」，
+            // 所以这个顺序是协议定义的一部分，不是性能优化。
+            let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &attempt.name) {
+                Some(cid) => cid,
+                None => {
+                    // 名字来自 interfaces，理论上查得到；真查不到也不 panic（一条通道配错
+                    // 不该拖垮整次连接），但必须说出来，否则表现只是「这条通道解不开」。
+                    log::warn(&format!(
+                        "网卡清单里找不到传输通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                        attempt.name
+                    ));
+                    0
+                }
+            };
+            // 唯一决策点：开关关着时原样返回明文通道（基线行为），打开时**在这里**就把
+            // 33 字节报头写出去并接管记录层。改回先握手再发，就是今天真机上那个
+            // 「4 条通道全被判成静默」—— 而它只在真机上出现，单测里两边顺序一致就看不见。
+            prepared.push(Some(
+                crate::pairing::channel_open::open_transfer_channel(
+                    session_keys.as_ref(),
+                    &attempt.name,
+                    cid,
+                    stream,
+                ),
+            ));
+            refused.push(None);
+        }
+
+        // ---- 第二遍：按**清单顺序**逐条告诉手机，并收它的回执 ----
+        //
+        // 顺序必须和手机端的循环一致（它按下标 i 走），但这一步已经不再依赖「哪条先连上」：
+        // 所有报头在上一遍里就已经写进各自 socket 的缓冲了，手机无论先取哪条 cid 都在。
+        // 手机明确拒掉的通道（不是我们连不上）：首连结束后要单独补这几条，
+        // 而不是把整条会话重来 —— 见 Session::complete_channels。
+        let mut refused_by_phone: Vec<String> = Vec::new();
+        for (index, attempt) in plan.iter().enumerate() {
+            match prepared[index].take() {
+                Some(ch) => {
+                    proto::write_bool(&mut cw, true)?;
+                    proto::write_utf(&mut cw, &attempt.name)?;
+                    let accepted = proto::read_bool(&mut reader)?;
+                    if accepted {
+                        transfers.push((attempt.name.clone(), ch));
+                    } else {
+                        // 报头已经发出去了：对端会把这条 socket 关掉，这里丢掉即可（无副作用）。
+                        drop(ch);
+                        log::warn(&format!(
+                            "the phone refused the transfer channel {} ({})",
+                            attempt.name, attempt.address
+                        ));
+                        refused_by_phone.push(attempt.name.clone());
+                    }
+                }
+                None => {
+                    // 这条连不上：照旧告诉手机「跳过它」，并把回执读掉 ——
+                    // 不读的话后面每一帧都会错位一格。
                     let _ = proto::write_bool(&mut cw, false);
                     let _ = proto::write_utf(&mut cw, &attempt.name);
                     let _ = proto::read_bool(&mut reader);
-                    let reason = reason.unwrap_or_else(|| "连接失败".to_string());
+                    let reason = refused[index]
+                        .clone()
+                        .unwrap_or_else(|| "连接失败".to_string());
                     if attempt.skip.is_some() {
                         log::debug(&format!(
                             "skip transfer channel {} ({}) : {}",
                             attempt.name, attempt.address, reason
                         ));
-                    } else {
-                        // 超时的记两分钟，重连时不再白等
-                        unreachable_channels()
-                            .lock()
-                            .unwrap()
-                            .insert(attempt.address, Instant::now());
+                    } else if let Some(target) = attempt.target {
                         log::warn(&format!(
-                            "cannot reach transfer channel {} ({}) : {} — skipped",
+                            "cannot reach transfer channel {} ({}:{}，目标 {}) : {} — skipped",
+                            attempt.name,
+                            attempt.address,
+                            target.port(),
+                            target,
+                            reason
+                        ));
+                    } else {
+                        // 没有目标（规划阶段就跳过了）——这里理论上到不了，留一条兜底日志
+                        log::debug(&format!(
+                            "skip transfer channel {} ({}) : {}",
                             attempt.name, attempt.address, reason
                         ));
                     }
-                    continue;
                 }
-            };
-            unreachable_channels().lock().unwrap().remove(&attempt.address);
-            stream.set_nodelay(true)?;
-            stream.set_read_timeout(Some(TRANSFER_TIMEOUT))?;
-            stream.set_write_timeout(Some(TRANSFER_TIMEOUT))?;
-            proto::write_bool(&mut cw, true)?;
-            proto::write_utf(&mut cw, &attempt.name)?;
-            let accepted = proto::read_bool(&mut reader)?;
-            if accepted {
-                transfers.push((attempt.name.clone(), stream));
-            } else {
-                log::warn(&format!(
-                    "the phone refused the transfer channel {} ({})",
-                    attempt.name, attempt.address
-                ));
             }
         }
 
@@ -484,6 +1131,23 @@ impl Session {
             ));
         }
 
+        // 数据通道的加密与否到这时才定下来，所以这句话只能放在这里。条数按 is_secure()
+        // 实算而不是 transfers.len()：某条通道绑定失败会退回明文，报「N 条已绑定」时必须
+        // 把退回的那几条单独说出来，否则这一行本身就是假话。
+        if session_keys.is_some() {
+            let bound = transfers.iter().filter(|(_, ch)| ch.is_secure()).count();
+            log::info(&format!(
+                "数据通道已绑定记录层（{} 条通道，cid/conn_seq 见各通道『已发 HFXT 报头』日志）",
+                bound
+            ));
+            if bound < transfers.len() {
+                log::warn(&format!(
+                    "有 {} 条传输通道退回明文（见上面『绑定通道 … 失败，退回明文』）",
+                    transfers.len() - bound
+                ));
+            }
+        }
+
         reader.set_read_timeout(Some(IDLE_TIMEOUT))?;
         reader.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
 
@@ -494,11 +1158,14 @@ impl Session {
             web_ips.push(peer.ip());
         }
 
-        Ok(Session {
+        let expected_channels = interfaces.len();
+        let mut session = Session {
             device: String::new(),
             reader,
             writer,
             transfers,
+            // 手里这一份就是 rebuild_transfers 唯一的密钥来源（它拿不到 connect 的局部变量）
+            pairing_keys: session_keys.clone(),
             pending_opcode: None,
             pending_receive: false,
             pending_resume: None,
@@ -506,11 +1173,27 @@ impl Session {
             interfaces,
             _web_grant: WebGrant::new(web_ips),
             port,
-            local_port,
+            usb_forward,
             channels_sink: None,
             last_channel_probe: Instant::now(),
+            prune_repairs_left: MAX_PRUNE_REPAIRS,
+            last_prune_repair: None,
+            batch_teardowns: 0,
+            first_batch_at: None,
+            session_began: Instant::now(),
+            give_up_reason: None,
+            streak_cleared: false,
             stop: None,
-        })
+        };
+        // ---- 首连之后：只补手机拒掉的那几条，绝不拆已经连上的 ----
+        //
+        // 以前这里直接返回 7 条的会话，手机紧接着自己把会话掐掉重来，用户看到
+        // 「连上、断开、还是 7 条」循环。补齐是**尽力而为**的：补不上就带着 7 条
+        // 继续（日志里写明「7/8 已连，剩下 wlan0#4 连不上」），不在这里报错。
+        if !refused_by_phone.is_empty() {
+            session.complete_channels(refused_by_phone, expected_channels);
+        }
+        Ok(session)
     }
 
     /// 真连上的传输通道名（界面上的「N 条通道」只认这个）。
@@ -520,6 +1203,15 @@ impl Session {
     /// 这个现象在用户眼里根本没有线索可查。
     pub fn channel_names(&self) -> Vec<String> {
         self.transfers.iter().map(|(name, _)| name.clone()).collect()
+    }
+
+    /// 会话级的「这条网卡通道该拨哪里」—— **建连、重建、补齐三处共用这一个入口**。
+    ///
+    /// 三处原先各自写了一遍「回环就用 local_port」，规则重复三份，改一处漏两处就会
+    /// 出现「首连不猜、取消重建时又拨 127.0.0.1:手机端口」这种半修状态。现在统一走
+    /// {@link channel_target}，本方法只负责把会话里那份「本设备的转发端口」递进去。
+    fn channel_target_for(&self, interface: &PeerInterface) -> Result<SocketAddr, &'static str> {
+        channel_target(interface, self.port, self.usb_forward)
     }
 
     /// 挂上通道变化的回调（引擎用来刷新界面上的通道列表）
@@ -546,7 +1238,8 @@ impl Session {
     /// 会原样留在流里，不会吃掉块头（传输中本来也不调用这个方法）。
     fn prune_dead_transfers(&mut self) {
         // 传输期间**一律不探**。理由不是"偷字节"（peek 不消费数据），而是
-        // peer_closed 会临时把 socket 切成非阻塞：非阻塞标志是**整条连接**的属性，
+        // 探活（DataChannel::peer_closed → stream::probe_closed）会临时把 socket 切成非阻塞：
+        // 非阻塞标志是**整条连接**的属性，
         // 而传输线程拿的是 try_clone 出来的同一个 socket —— 探活那一瞬如果传输线程
         // 正在读写同一 fd，它会拿到 WouldBlock，被当成传输错误（真机表现是偶发
         // "通道异常"、甚至整单失败，且只在空闲探活的节拍上出现，极难复现）。
@@ -559,32 +1252,217 @@ impl Session {
             return;
         }
         self.last_channel_probe = Instant::now();
-        let mut alive: Vec<(String, TcpStream)> = Vec::with_capacity(self.transfers.len());
-        let mut dead: Vec<String> = Vec::new();
+        let mut alive: Vec<(String, DataChannel)> = Vec::with_capacity(self.transfers.len());
+        let mut suspects: Vec<(String, DataChannel, Probe)> = Vec::new();
         for (name, stream) in std::mem::take(&mut self.transfers) {
-            if peer_closed(&stream) {
-                dead.push(name);
-                // 关掉它：手机端那边下一次写会立刻失败，就不用等我们自己发现
-                crate::netif::abort(&stream);
+            // 判据只有 stream::probe 一份（控制循环和传输线程共用），
+            // 两处一旦分叉就会出现「控制循环认为断了、传输线程认为还活着」。
+            // 这里连结论带原因一起收下来：日志里写清是 FIN 还是 RST，
+            // 才分得出「手机真的关了」和「我们自己看错了」。
+            let state = stream.peer_state();
+            if state.is_closed() {
+                suspects.push((name, stream, state));
             } else {
                 alive.push((name, stream));
+            }
+        }
+        // 第二遍：可疑的先别剪，隔一会儿再探一次 —— 两次都说断才算真死。
+        // 真机证据（2026-11-30 22:03 那次 `剔除 … USB_ADB(FIN), USB_ADB#2(FIN), …`）
+        // 说明手机确实会成片发 FIN，所以这道确认不是为了「掩盖」掉线，而是为了把
+        // 「单次探测抖动」和「对端真的关了」分开 —— 前者不该让一条好通道陪葬。
+        let mut dead: Vec<(String, Probe)> = Vec::new();
+        if !suspects.is_empty() {
+            thread::sleep(CHANNEL_PROBE_CONFIRM);
+            for (name, stream, first) in suspects {
+                let second = stream.peer_state();
+                if second.is_closed() {
+                    // 关掉它：手机端那边下一次写会立刻失败，就不用等我们自己发现
+                    stream.abort();
+                    // 两次结论可能不同（第一次 FIN、第二次 RST）：日志留第二次的 —— 那才是终判
+                    dead.push((name, second));
+                } else {
+                    log::debug(&format!(
+                        "探活复核：{} 第一次判「{}」，{}ms 后是「{}」——留用",
+                        name,
+                        first.short(),
+                        CHANNEL_PROBE_CONFIRM.as_millis(),
+                        second.short()
+                    ));
+                    alive.push((name, stream));
+                }
             }
         }
         self.transfers = alive;
         if dead.is_empty() {
             return;
         }
+        let total_before = dead.len() + self.transfers.len();
         log::warn(&format!(
             "{} {}",
             crate::i18n::tr("剔除已断开的传输通道：", "removed dead transfer channels:"),
-            dead.join(", ")
+            dead.iter()
+                .map(|(name, state)| format!("{}({})", name, state.short()))
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
         self.notify_channels();
+        // 「整批关闭」= 一次剪枝里死掉一半以上（见 is_batch_teardown）。
+        // 第一次整批关闭仍然修补；**第二次**就不再纠缠，直接交给引擎重连。
+        //
+        // 为什么不接着补：真机三跑（2026-11-30 14:14）每一跑都是
+        // 「补回 6/6 → 1.16 秒后手机又关掉 5 条」，靠反复重建撑着的会话里，
+        // 用户看到的是「刚显示 6 条就掉、传到一半通道异常」，比干脆重连一次更差；
+        // 而同一台设备新开会话一次就 6/6 的概率是 2/3。
+        if is_batch_teardown(dead.len(), total_before) {
+            self.batch_teardowns = self.batch_teardowns.saturating_add(1);
+            let at = self.session_began.elapsed();
+            if self.batch_teardowns == 1 {
+                self.first_batch_at = Some(at);
+            }
+            let streak = BATCH_RECONNECT_STREAK.load(Ordering::Relaxed);
+            if should_reconnect_after_batch(self.batch_teardowns, streak) {
+                let streak = bump_batch_reconnect_streak();
+                let first = self.first_batch_at.unwrap_or(at);
+                log::warn(&format!(
+                    "本会话第二次被整批关闭，不再修补，主动重连（第 {} 次）：第一次在第 {:.1} 秒，这一次在第 {:.1} 秒，掉了 {} 条，剩下 {} 条",
+                    streak,
+                    first.as_secs_f32(),
+                    at.as_secs_f32(),
+                    dead.len(),
+                    self.transfers.len()
+                ));
+                self.give_up_reason = Some(format!(
+                    "本会话第二次被整批关闭（第 {:.1} 秒），主动重连（第 {} 次）",
+                    at.as_secs_f32(),
+                    streak
+                ));
+                return;
+            }
+            // 连续几次重连都是这个形状：这台设备的通道真的不稳，不再来回折腾，
+            // 只如实报出来（下一圈还会照常修补、照常显示真实条数）。
+            log::warn(&format!(
+                "这台设备的通道不稳定：连续 {} 次重连之后仍然是「整批关闭」（本会话第 {} 次，第 {:.1} 秒，掉了 {} 条），不再主动重连",
+                MAX_BATCH_RECONNECTS,
+                self.batch_teardowns,
+                at.as_secs_f32(),
+                dead.len()
+            ));
+            clear_batch_reconnect_streak();
+        }
+        // 剪了就补：真机上「手机回绝一条 → 顺手把已绑好的几条一起关掉」会让用户从
+        // 6 条掉成 1 条。手机对 `REBUILD_REQ` 是幂等的，补回比少一条好得多。
+        let dropped: Vec<String> = dead.into_iter().map(|(name, _)| name).collect();
+        self.repair_pruned(&dropped);
         if self.transfers.is_empty() {
-            // 一条都不剩：留着会话只会显示「已连接」却一传就失败，交给上层断线重连
+            // 一条都不剩（补也补不回来）：留着会话只会显示「已连接」却一传就失败，
+            // 交给上层断线重连
             log::warn(crate::i18n::tr(
                 "所有传输通道都已断开，交给上层重连",
                 "all transfer channels are gone; reconnecting",
+            ));
+        }
+    }
+
+    /// 把刚剪掉的通道补回来（`REBUILD_REQ`，手机侧幂等）。
+    ///
+    /// 只用一次机会、不逐条退避：这是**空闲时的自愈**，不是首连补齐。
+    /// 首连补齐（`complete_channels` / `repair_missing`）那套「每条约 3 次、
+    /// 200/400/800ms 退避、每次等 1.5s 回执」是给「刚连上、还差一条」用的；
+    /// 在这里重复它会把主循环按住十几秒（这段手机的心跳没人回），比少几条通道更糟。
+    fn repair_pruned(&mut self, dropped: &[String]) {
+        if dropped.is_empty() {
+            return;
+        }
+        if self.prune_repairs_left == 0 {
+            // 额度用完就先不补 —— 但按时间回血（见 PRUNE_REPAIR_REFILL），
+            // 否则「每隔一秒掉一条」会把通道数一路啃到 4 条。
+            let refilled = match self.last_prune_repair {
+                Some(at) => at.elapsed() >= PRUNE_REPAIR_REFILL,
+                None => true,
+            };
+            if refilled {
+                self.prune_repairs_left = 1;
+            } else {
+                log::warn(&format!(
+                    "自动补回的额度用完了（每 {} 秒回 1 轮，本会话共 {} 轮底额）：这次只报不补，仍缺 {} 条（{}）",
+                    PRUNE_REPAIR_REFILL.as_secs(),
+                    MAX_PRUNE_REPAIRS,
+                    dropped.len(),
+                    dropped.join("，")
+                ));
+                return;
+            }
+        }
+        self.prune_repairs_left -= 1;
+        self.last_prune_repair = Some(Instant::now());
+        let started = Instant::now();
+        let budget = started + PRUNE_REPAIR_WINDOW;
+        let mut added = 0usize;
+        // 两遍：真机上「刚被手机掐过」的那一小会儿，第一条常常白发一次请求
+        // （手机那边的通道队列还没收拾干净），隔 150ms 再来一遍就收下了。
+        // 两遍共用同一个 6 秒窗口，超了就不补了 —— 见 PRUNE_REPAIR_WINDOW。
+        let mut failed: Vec<&str> = dropped.iter().map(|n| n.as_str()).collect();
+        let mut interrupted = false;
+        for pass in 1..=2u8 {
+            if failed.is_empty() {
+                break;
+            }
+            // 「等 6 秒」和「卡死」在用户眼里是同一件事：这里必须能被「停止接收」打断。
+            // 一次 try_take 里还要 connect + 等 1.5s 回执，所以两个粒度都要查。
+            if self.stop_requested() {
+                interrupted = true;
+                break;
+            }
+            if pass > 1 {
+                thread::sleep(Duration::from_millis(150));
+            }
+            let mut still: Vec<&str> = Vec::new();
+            for name in failed.drain(..) {
+                if Instant::now() > budget || self.stop_requested() {
+                    still.push(name);
+                    continue;
+                }
+                if self.try_take_channel_once(name) {
+                    added += 1;
+                } else {
+                    still.push(name);
+                }
+            }
+            failed = still;
+        }
+        if self.stop_requested() {
+            interrupted = true;
+        }
+        let total = self.interfaces.len();
+        if added > 0 {
+            self.notify_channels();
+        }
+        if interrupted && !failed.is_empty() {
+            log::info(&format!(
+                "用户点了停止：补回中断（已补 {} 条，仍缺 {} 条：{}）",
+                added,
+                failed.len(),
+                failed.join("，")
+            ));
+            return;
+        }
+        if failed.is_empty() {
+            log::info(&format!(
+                "已补回剪掉的 {} 条传输通道：{} / {}（用时 {:.1} s）",
+                added,
+                self.transfers.len(),
+                total,
+                started.elapsed().as_secs_f32()
+            ));
+        } else {
+            log::warn(&format!(
+                "补回剪掉的 {} 条里成功 {} 条，仍缺 {}（{} / {}，用时 {:.1} s）",
+                dropped.len(),
+                added,
+                failed.join("，"),
+                self.transfers.len(),
+                total,
+                started.elapsed().as_secs_f32()
             ));
         }
     }
@@ -600,15 +1478,41 @@ impl Session {
     /// Serve the control channel until the phone hangs up, asks to stop, or the
     /// local stop flag is raised.
     pub fn run(&mut self, receiver: &Arc<Receiver>, stop: &Arc<AtomicBool>) -> SessionEnd {
+        // 看门狗跑在**另一个线程**里：安静 10 秒就把「本端停在哪一行」记下来。
+        //
+        // 为什么不能再靠主循环自己：真机上出现过「两边同时静默 16 秒，日志里连空闲心跳
+        // 都没有」——主循环连 12 秒心跳断线都没判出来，说明它根本不在读超时分支里。
+        // 主循环卡住时它自己也打不出日志，所以「心跳行没出现」这件事本身说明不了什么；
+        // 只有另一个线程才问得出「你到底卡在哪一行」。
+        let _watchdog = crate::progress::spawn(
+            Duration::from_millis(250),
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+        self.serve(receiver, stop)
+    }
+
+    fn serve(&mut self, receiver: &Arc<Receiver>, stop: &Arc<AtomicBool>) -> SessionEnd {
         // 存一份给传输循环看：那几个循环跑起来之后主循环是不转的，
         // 不存的话「停止」要等传完才生效（手机上会因此凑出两台电脑）。
         self.stop = Some(Arc::clone(stop));
         let mut last_activity = Instant::now();
+        // 空闲时每 30 秒留一行「本端还活着、收发到第几条」：真机上出现过
+        // 「电脑日志停在 `控制帧: 20`、进程还活着、平板也静默」，那时分不出电脑是在
+        // 正常轮询、还是卡在某个写/读里 —— 有这个心跳，最后一条日志就能回答它。
+        let mut idle_note: Option<Instant> = None;
         // 用较短的读超时轮询 stop 标志；手机端每隔几秒会发心跳
         let _ = self
             .reader
             .set_read_timeout(Some(Duration::from_millis(500)));
         loop {
+            // 每一圈都把读超时钉回 500ms：上面那些分支里临时放宽到 120 秒（等大文件
+            // 结论、等重建），只要有一条路径忘了还原，主循环就会安静地卡在长超时里 ——
+            // 日志上看着和「卡死在某个写里」一模一样。钉在这里就不依赖分支自觉了。
+            let _ = self
+                .reader
+                .set_read_timeout(Some(Duration::from_millis(500)));
+            crate::progress::mark("主循环顶部");
             if stop.load(Ordering::Relaxed) {
                 return SessionEnd::Stopped;
             }
@@ -620,6 +1524,16 @@ impl Session {
             // 传输入口（handle_receive / handle_send）内部不经过这里，所以不会在
             // 传输中把块头偷走。
             self.prune_dead_transfers();
+            // 整批关闭第二次之后不再修补：交给引擎重连（见 prune_dead_transfers）
+            if let Some(reason) = self.give_up_reason.take() {
+                return SessionEnd::Disconnected(reason);
+            }
+            // 这个会话活够久了：之前那些「整批关闭 → 重连」的连击可以清零，
+            // 否则一台偶尔抖一次的设备会把计数器攒到上限，之后就再也不主动重连了。
+            if !self.streak_cleared && self.session_began.elapsed() >= STABLE_SESSION {
+                clear_batch_reconnect_streak();
+                self.streak_cleared = true;
+            }
             if self.transfers.is_empty() {
                 // 一条可用通道都不剩：报断开，让引擎重连（重连会重新握手、重新报通道，
                 // 界面的通道数也跟着变成新的）
@@ -657,17 +1571,40 @@ impl Session {
             let id = match self.pending_opcode.take() {
                 Some(id) => {
                     last_activity = Instant::now();
+                    idle_note = None;
                     id
                 }
-                None => match proto::read_i16(&mut self.reader) {
+                None => match {
+                    crate::progress::mark("等下一个控制帧（500ms 轮询）");
+                    proto::read_i16(&mut self.reader)
+                } {
                     Ok(id) => {
+                        crate::progress::frame();
                         last_activity = Instant::now();
+                        idle_note = None;
                         id
                     }
                     Err(e) if is_timeout(&e) => {
                         // 手机每 3 秒一次心跳：连着 12 秒一个字都没收到就是断了
                         if last_activity.elapsed() > HEARTBEAT_TIMEOUT {
                             return SessionEnd::Disconnected(describe_read_error(&e));
+                        }
+                        // 空闲心跳：只有「安静超过 5 秒」才记，之后每 30 秒一行。
+                        // 它证明的是「主循环还在转」——和「卡在某个写里」正好相反，
+                        // 而这两种情况在日志上原本一模一样（都只剩最后一条帧）。
+                        let quiet = last_activity.elapsed();
+                        let due = match idle_note {
+                            None => quiet >= Duration::from_secs(5),
+                            Some(at) => at.elapsed() >= Duration::from_secs(30),
+                        };
+                        if due {
+                            idle_note = Some(Instant::now());
+                            log::info(&format!(
+                                "控制通道空闲：{} 秒没有新帧（已收 {} 条记录，已回 {} 条），本端仍在轮询",
+                                quiet.as_secs(),
+                                self.reader.records_read(),
+                                self.writer.records_sent()
+                            ));
                         }
                         continue;
                     }
@@ -683,8 +1620,14 @@ impl Session {
             let _ = self
                 .reader
                 .set_read_timeout(Some(Duration::from_secs(120)));
+            crate::progress::opcode(id);
+            crate::progress::mark("处理控制帧");
             let result = match id {
                 controller::SHUTDOWN => return SessionEnd::Shutdown,
+                // 20 = PING：手机的心跳（它靠「写不出去」发现断线，不需要回帧）。
+                // 这里刻意什么都不做 —— 每 3 秒回一帧只会让两端的帧流更难对账。
+                // 真机排查提示：日志里 `控制帧: 20` 之后若两边都静默，说明心跳已经发出、
+                // 而对面在等一个协议里从来不存在的"回声"。
                 controller::PING => Ok(()),
                 controller::CHECK_PENDING => self.handle_check_pending(),
                 controller::PAUSE_STATE => self.handle_pause_state(),
@@ -728,6 +1671,8 @@ impl Session {
             // 时间戳去比 12 秒的心跳上限 —— 明明刚重建成功 9 条通道，
             // 下一秒却报「连接超时」把会话拆掉（真机 2026-11-21 撞见）。
             // 指令正常返回就说明对端一直活着，直接把计时器归零。
+            crate::progress::opcode(-1);
+            crate::progress::mark("控制帧处理完毕");
             if result.is_ok() {
                 last_activity = Instant::now();
             }
@@ -787,7 +1732,7 @@ impl Session {
         //   这里再关一次是幂等的，覆盖"线程已经正常 EOF 退出"的情形。）
         let old_transfers = std::mem::take(&mut self.transfers);
         for (_, stream) in old_transfers.iter() {
-            crate::netif::abort(stream);
+            stream.abort();
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         drop(old_transfers);
@@ -836,6 +1781,10 @@ impl Session {
         let _ = self
             .reader
             .set_read_timeout(Some(Duration::from_millis(200)));
+        // 重建时的 cid 同样必须是「手机报的网卡清单」下标 —— 这里不能用上面那份 names：
+        // 它是上一轮**连上的**通道名，中间被跳过的网卡不在里面，下标会比清单里小。
+        // 那正是「取消重连后某条通道莫名其妙解不开」的来源，所以从 interfaces 重新取。
+        let all_names: Vec<String> = self.interfaces.iter().map(|i| i.name.clone()).collect();
         // 先把「名字 → 目标地址」整批算出来：下面要预连接，握手循环里还要用同一份。
         let plan: Vec<(String, SocketAddr, Option<IpAddr>)> = names
             .into_iter()
@@ -847,13 +1796,21 @@ impl Session {
                         return None;
                     }
                 };
-                // 回环通道走 adb 转发的本地端口，其它网卡走手机监听的端口
-                let port = if interface.address.is_loopback() {
-                    self.local_port
-                } else {
-                    self.port
+                // 和建连时**同一个纯函数**：回环通道只有证明得了转发端口归属才拨，
+                // 否则跳过（否则「取消后重建」会绕回「拨 127.0.0.1:手机端口」那个缺陷）。
+                // 这条通道本来就连上过才会进 names，所以实际到不了 Err —— 但规则必须一致，
+                // 不能留一条“另一条路”能让猜出来的端口溜进去。
+                let target = match self.channel_target_for(&interface) {
+                    Ok(target) => target,
+                    Err(reason) => {
+                        log::warn(&format!(
+                            "rebuild: 跳过通道 {}（{}）：{}",
+                            name, interface.address, reason
+                        ));
+                        return None;
+                    }
                 };
-                Some((name, SocketAddr::new(interface.address, port), interface.bind))
+                Some((name, target, interface.bind))
             })
             .collect();
         // 预连接：把这一批通道一次全连上，再逐条做握手。
@@ -880,7 +1837,7 @@ impl Session {
             }
             pre.push(stream);
         }
-        let mut rebuilt: Vec<(String, TcpStream)> = Vec::with_capacity(plan.len());
+        let mut rebuilt: Vec<(String, DataChannel)> = Vec::with_capacity(plan.len());
         for (index, (name, target, bind)) in plan.into_iter().enumerate() {
             let mut prepared = pre[index].take();
             // 为什么这里要允许「重连一次」：手机端从收到 CANCEL 到真正进入重建握手，
@@ -889,7 +1846,7 @@ impl Session {
             // 安静连接当成上一轮的残留关掉，于是这一条通道永远等不到，手机端白等一个
             // 读超时（以前 12 秒）才回 REBUILD_ACK false，整条队列就卡在那里不开工。
             // 重连一次能把这条通道捡回来，代价只有一次 connect。
-            let mut restored: Option<TcpStream> = None;
+            let mut restored: Option<DataChannel> = None;
             let channel_started = Instant::now();
             for attempt in 0..2 {
                 // 第一次用预连接好的那条；它没连上或者被手机端拒了，这里再连一条。
@@ -914,6 +1871,27 @@ impl Session {
                         }
                     },
                 };
+                // ★ 和建连循环**同一个顺序**：连上就先发 33 字节 HFXT 报头，然后才在控制通道
+                // 上发 REBUILD_REQ。等 REBUILD_ACK 回来再发，平板那边早已把这条安静连接
+                // 当成「上一轮的残留 / 静默的旧式通道」关掉（它的 classify 窗口约 100ms）——
+                // 症状是「取消后重连，通道全丢」，而单测里两边顺序一致，根本看不见。
+                let cid =
+                    match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
+                        Some(cid) => cid,
+                        None => {
+                            log::warn(&format!(
+                                "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                                name
+                            ));
+                            0
+                        }
+                    };
+                let mut channel = Some(crate::pairing::channel_open::open_transfer_channel(
+                    self.pairing_keys.as_ref(),
+                    &name,
+                    cid,
+                    stream,
+                ));
                 proto::write_i16(&mut self.writer, controller::REBUILD_REQ)?;
                 proto::write_utf(&mut self.writer, &name)?;
                 self.writer.flush()?;
@@ -956,7 +1934,8 @@ impl Session {
                         controller::REBUILD_ACK => {
                             if proto::read_bool(&mut self.reader)? {
                                 log::debug(&format!("rebuild: channel {} is back", name));
-                                restored = Some(stream);
+                                // 通道在连上那一刻就已经绑好了（报头也发出去了），这里只是收下它。
+                                restored = channel.take();
                             } else {
                                 log::warn(&format!(
                                     "{} {}",
@@ -1015,7 +1994,7 @@ impl Session {
                         }
                     }
                 }
-                if let Some(stream) = restored {
+                if let Some(channel) = restored {
                     // 每条通道恢复要多久，是「取消之后下一单多久才开跑」里最大的一块。
                     // 打这一行（debug 级）是为了以后不用再靠猜：真机实测 300~400ms/条，
                     // 大头是手机端 accept 线程里那 100ms 分类窗口（一次只处理一条连接）。
@@ -1024,7 +2003,10 @@ impl Session {
                         name,
                         channel_started.elapsed().as_millis()
                     ));
-                    rebuilt.push((name.clone(), stream));
+                    // 加密与否在连上那一刻就按建连循环同一个决策点定下了（密钥取自
+                    // self.pairing_keys —— 这个 &mut self 方法原来根本拿不到它）。这里
+                    // **不能**再绑一次：那会写出第二个 33 字节报头，平板必然判错。
+                    rebuilt.push((name.clone(), channel));
                     break;
                 }
                 if attempt == 0 {
@@ -1055,6 +2037,180 @@ impl Session {
             .reader
             .set_read_timeout(Some(Duration::from_millis(500)));
         Ok(count)
+    }
+
+
+    /// 首连结束后「差几条通道」的补齐：**只补缺的那几条，绝不拆已连上的**。
+    ///
+    /// 为什么需要：真机首连经常是 7/8 —— 手机对最后一条回 false（它那边等超时了），
+    /// 紧接着整条会话被它自己掐掉重来，用户看到「连上、断开、还是 7 条」循环，
+    /// 直到某一轮碰巧凑齐 8 条（日志 2026-11-28 14:56 / 15:00 两段：
+    /// `the phone refused the transfer channel wlan0#4` → `只连上 7 条通道` → 4 秒后重连）。
+    ///
+    /// 这里复用「取消后重建」那套单通道协议（`REBUILD_REQ{名字}` / `REBUILD_ACK{bool}`）：
+    /// 手机端读帧线程随时能领一条通道（HFXService：读到 CANCEL / REBUILD_REQ 时补一次，幂等），
+    /// 所以它不要求先 CANCEL、也不要求把已有的通道拆掉。
+    ///
+    /// 三条纪律：
+    ///   1. **不动已连上的通道**：只把补齐成功的追加进 self.transfers；
+    ///   2. **有上限**：最多 3 次、退避 200/400/800 ms、每次等 ACK 最多 1.5 s；
+    ///      失败就明说「N/M 已连，剩下这条连不上」，**不返回错误**（少一条比断线好）；
+    ///   3. **不抢主循环**：补齐跑在会话启动之前，控制通道此时还没人读；期间的暂停/目录帧
+    ///      就地处理，轮到主循环时不会留下"没人读的帧"。
+    pub fn complete_channels(&mut self, missing: Vec<String>, expected: usize) -> usize {
+        if missing.is_empty() {
+            return 0;
+        }
+        let connected = self.transfers.len();
+        let report = repair_missing(&missing, connected, expected, |name, _attempt| {
+            self.try_take_channel_once(name)
+        });
+        for (debug, line) in &report.lines {
+            if *debug {
+                log::debug(line);
+            } else {
+                log::info(line);
+            }
+        }
+        if report.added > 0 {
+            // 通道集合变了：界面上的条数要跟着涨（和重建成功时同一条路径）
+            self.notify_channels();
+        }
+        report.added
+    }
+
+    /// 补一条通道：connect → 发 HFXT 报头 → REBUILD_REQ → 等 REBUILD_ACK。
+    ///
+    /// 返回 true 表示手机收下了（此时通道已经追加进 self.transfers）。
+    fn try_take_channel_once(&mut self, name: &str) -> bool {
+        let interface = match self.interfaces.iter().find(|i| i.name == name) {
+            Some(interface) => interface.clone(),
+            None => return false,
+        };
+        // 和建连 / 重建**同一个纯函数**：回环通道证明不了转发端口归属就跳过，
+        // 不拿手机的远端端口去拨 127.0.0.1（否则补齐会把猜出来的端口再拨一次）。
+        let target = match self.channel_target_for(&interface) {
+            Ok(target) => target,
+            Err(reason) => {
+                log::debug(&format!(
+                    "补齐 {} 跳过（{}）：{}",
+                    name, interface.address, reason
+                ));
+                return false;
+            }
+        };
+        let stream = match crate::netif::connect(target, CONNECT_TIMEOUT, interface.bind) {
+            Ok(stream) => stream,
+            Err(e) => {
+                log::debug(&format!("补齐 {}：connect 失败 {}", name, e));
+                return false;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(TRANSFER_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(TRANSFER_TIMEOUT));
+        // ★ 和建连 / 重建**同一个顺序**：连上就先发 33 字节 HFXT 报头，再发 REBUILD_REQ。
+        // 反过来的话平板那边（100ms 首字节窗口）会把它当成静默的旧式连接关掉。
+        let all_names: Vec<String> = self.interfaces.iter().map(|i| i.name.clone()).collect();
+        let cid = crate::pairing::channel_open::transfer_cid(&all_names, name).unwrap_or(0);
+        let channel = crate::pairing::channel_open::open_transfer_channel(
+            self.pairing_keys.as_ref(),
+            name,
+            cid,
+            stream,
+        );
+        if proto::write_i16(&mut self.writer, controller::REBUILD_REQ).is_err()
+            || proto::write_utf(&mut self.writer, name).is_err()
+            || self.writer.flush().is_err()
+        {
+            return false;
+        }
+        let deadline = Instant::now() + COMPLETE_ACK_WINDOW;
+        match self.await_rebuild_ack_short(name, deadline) {
+            Ok(Some(true)) => {
+                self.transfers.push((name.to_string(), channel));
+                true
+            }
+            Ok(Some(false)) => {
+                log::debug(&format!("补齐 {}：手机没有收下这条通道", name));
+                false
+            }
+            Ok(None) => {
+                log::debug(&format!("补齐 {}：{}ms 内没等到回执", name, COMPLETE_ACK_WINDOW.as_millis()));
+                false
+            }
+            Err(e) => {
+                log::debug(&format!("补齐 {}：控制通道出错 {}", name, e));
+                false
+            }
+        }
+    }
+
+    /// 等一帧 REBUILD_ACK（补齐用，窗口短、不杀会话）。
+    ///
+    /// 和 rebuild_transfers 里那段循环守同一套规矩：**每条退出路径都不许留下没读走的载荷**。
+    /// 没有直接复用那一段，是因为它和「取消 / 45 秒窗口 / 每条重连两次」绑在一起 ——
+    /// 动它就得连带验证取消路径，而补齐只需要「短窗口 + 失败不杀会话」这一种语义。
+    fn await_rebuild_ack_short(
+        &mut self,
+        name: &str,
+        deadline: Instant,
+    ) -> io::Result<Option<bool>> {
+        let _ = self.reader.set_read_timeout(Some(Duration::from_millis(200)));
+        loop {
+            if self.stop_requested() {
+                return Ok(None);
+            }
+            if Instant::now() > deadline {
+                return Ok(None);
+            }
+            let id = match self.pending_opcode.take() {
+                Some(id) => id,
+                None => {
+                    let mut window = [0u8; 2];
+                    match self.reader.peek(&mut window) {
+                        Ok(0) => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "control channel closed by peer",
+                            ))
+                        }
+                        Ok(n) if n < 2 => continue,
+                        Ok(_) => {
+                            let _ = self
+                                .reader
+                                .set_read_timeout(Some(Duration::from_secs(1)));
+                            proto::read_i16(&mut self.reader)?
+                        }
+                        Err(e) if is_timeout(&e) => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+            };
+            match id {
+                controller::REBUILD_ACK => return Ok(Some(proto::read_bool(&mut self.reader)?)),
+                controller::RESULT => self.discard_result()?,
+                controller::PING
+                | controller::CANCEL
+                | controller::CANCEL_DISCARD
+                | controller::PAUSE_STATE
+                | controller::SPEED_LIMIT
+                | controller::QUEUE_STATE
+                | controller::LIST_FILES
+                | controller::DELETE_FILE
+                | controller::MKDIR
+                | controller::CHECK_PENDING
+                | controller::SHUTDOWN => self.handle_control_frame(id)?,
+                controller::REQUEST_RECEIVE => self.note_pending_receive(),
+                controller::RESUME_QUERY => self.stash_resume_query()?,
+                controller::RESUME_STATE => self.discard_resume_state()?,
+                controller::REQUEST_SEND => self.discard_send_request()?,
+                other => log::warn(&format!(
+                    "补齐 {} 时收到不认识的控制帧 {}（已忽略，补齐继续）",
+                    name, other
+                )),
+            }
+        }
     }
 
     /// 304：传输线程都退出了，但手机的 CANCEL 可能还在路上
@@ -1159,8 +2315,31 @@ impl Session {
         }
         // 302：回报带 opcode。手机端传输期间只有一个读循环（发送线程），
         // 裸 bool 会被它当成别的帧读串。
+        // 写之前先标记：真机上最后一条日志往往就是下一行那句「已回」，之后再无动静 ——
+        // 有了这个标记，看门狗能把「卡在写 PAUSE_REPLY 里」和「写完了卡在读」分开。
+        crate::progress::mark("写 PAUSE_REPLY");
+        let wire_before = self.writer.bytes_sent();
         proto::write_i16(&mut self.writer, controller::PAUSE_REPLY)?;
-        proto::write_bool(&mut self.writer, crate::control::paused())
+        proto::write_bool(&mut self.writer, crate::control::paused())?;
+        let wire_frame = self.writer.bytes_sent().saturating_sub(wire_before);
+        crate::progress::mark("PAUSE_REPLY 已写出，回到主循环");
+        // 「回没回」的唯一凭据。手机每 ~250ms 一帧 PAUSE_STATE，电脑必须每帧都回；
+        // 真机上出现过「前 11 次都回了、第 12 次之后平板再也不动」，而电脑这边只剩
+        // 一行 `控制帧: 22`（收到）—— 有这行才能立刻分开「没写」和「写了但对面没收到」。
+        // 这一行报的数字是**可对账的**：`这一帧线上 N 字节` 和平板「累计读到 N 字节」
+        // 是同一个口径（线上字节，含每条记录 5 字节头 + 16 字节标签）；两边一比就知道
+        // 是「字节没出去」还是「出去了但对端没吃完」。
+        log::debug(&format!(
+            "已回 PAUSE_REPLY（opcode={}，电脑暂停={}，这一帧线上 {} 字节 = 载荷 3 + 开销 21×2；\
+             这条通道累计已写 {} 条记录 / 线上 {} 字节；{}）",
+            controller::PAUSE_REPLY,
+            crate::control::paused(),
+            wire_frame,
+            self.writer.records_sent(),
+            self.writer.bytes_sent(),
+            self.writer.socket_note()
+        ));
+        Ok(())
     }
 
     /// 303：写一帧结论 `[i16 RESULT][bool ok][i32 n][(i64 size, 32B sha256)*n][utf 错误信息?]`.
@@ -3056,14 +4235,44 @@ enum ChannelEnd {
 ///
 /// 这里把「等 120 秒」换成了「每 50 毫秒看一眼取消标志」，顺带把「多久没有任何
 /// 进展就当连接死了」也管起来（语义和原来的读超时一致）。
-struct TransferReader<'a> {
-    stream: &'a mut TcpStream,
+/// 传输线程只用到「读」外加两件套：探活（peek）和中止（shutdown）。
+///
+/// 抽成 trait 是为了让 `TransferReader` 同时能包 `TcpStream`（明文通道）和 `DataChannel`
+/// （绑了记录层的通道）：泛型参数只写 `Read` 不够 —— peek/shutdown 不在 `Read` 里；
+/// 而写死 `TcpStream` 就等于加密通道永远接不进来。
+trait ChannelIo: Read {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize>;
+    fn shutdown_channel(&mut self) -> io::Result<()>;
+}
+
+impl ChannelIo for TcpStream {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.peek(buf)
+    }
+
+    fn shutdown_channel(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+impl ChannelIo for DataChannel {
+    fn peek_channel(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.peek(buf)
+    }
+
+    fn shutdown_channel(&mut self) -> io::Result<()> {
+        self.shutdown(std::net::Shutdown::Both)
+    }
+}
+
+struct TransferReader<'a, R: ChannelIo + ?Sized> {
+    stream: &'a mut R,
     stall: Duration,
     last_progress: Instant,
 }
 
-impl<'a> TransferReader<'a> {
-    fn new(stream: &'a mut TcpStream, stall: Duration) -> Self {
+impl<'a, R: ChannelIo + ?Sized> TransferReader<'a, R> {
+    fn new(stream: &'a mut R, stall: Duration) -> Self {
         TransferReader {
             stream,
             stall,
@@ -3073,11 +4282,11 @@ impl<'a> TransferReader<'a> {
 
     /// peek 不消费数据，只是把还没处理的那几个字节打出来（日志用）
     fn peek(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.stream.peek(buf)
+        self.stream.peek_channel(buf)
     }
 }
 
-impl Read for TransferReader<'_> {
+impl<R: ChannelIo + ?Sized> Read for TransferReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             if crate::control::cancelled() {
@@ -3087,13 +4296,17 @@ impl Read for TransferReader<'_> {
                 // 这里**不能**用 ErrorKind::Interrupted：Read::read_exact 的默认实现
                 // 会把它当成「系统调用被打断」重新再读一遍，取消就又被吞掉了
                 // （第一版就是这么写的，线程照样卡在帧体里到 120 秒超时）。
-                let _ = self.stream.shutdown(std::net::Shutdown::Both);
+                let _ = self.stream.shutdown_channel();
                 return Err(io::Error::new(io::ErrorKind::Other, "cancelled by user"));
             }
             match self.stream.read(buf) {
                 Ok(n) => {
                     if n > 0 {
                         self.last_progress = Instant::now();
+                        // 数据通道上收到字节也算「会话还活着」：看门狗盯的是 LAST_FRAME，
+                        // 而大文件传输期间控制通道本来就安静（1 GiB 要 10 秒，一个控制帧都没有），
+                        // 不在这里喂它，每传一个大文件都会误报一行「会话疑似卡住」（实测 85 次）。
+                        crate::progress::frame();
                     }
                     return Ok(n);
                 }
@@ -3113,7 +4326,7 @@ impl Read for TransferReader<'_> {
 }
 
 fn read_transfer_channel(
-    mut stream: TcpStream,
+    mut stream: DataChannel,
     receiver: Arc<Receiver>,
     channel: u8,
 ) -> io::Result<ChannelEnd> {
@@ -3148,6 +4361,9 @@ fn read_transfer_channel(
                 }
                 Err(e) => return Err(e),
             }
+            // 暂停是用户主动按的，不是卡住：这条线程还活着（peek 在探活），
+            // 每圈喂一次看门狗，免得「暂停 30 秒」被误报成会话卡死。
+            crate::progress::frame();
             thread::sleep(TRANSFER_POLL);
         }
         if crate::control::cancelled() {
@@ -3351,43 +4567,9 @@ fn ip_from_bytes(bytes: &[u8]) -> io::Result<IpAddr> {
     }
 }
 
-/// 这条 TCP 连接的对端还在不在（空闲探活用）。
-///
-/// 只做「非阻塞地看一眼」，绝不吃掉数据：先看有没有字节在队（有 = 活着，而且此刻
-/// 去读就会把块头偷走 1 字节，传输整条错位），没有才用非阻塞读判 EOF。
-/// 读完把 socket 恢复成阻塞 + 原来的读超时，调用方接着用。
-///
-/// 判定口径和手机端 hasDeadChannel() 一致：读返回 -1（对端 FIN）或任何异常都当已断。
-/// 注意 TCP 的半开状态（对端掉电、RST 还没到）这里看不出来 —— 那要靠控制通道的
-/// 12 秒心跳来兜，两者合起来才覆盖完整。
-fn peer_closed(stream: &TcpStream) -> bool {
-    // 用「非阻塞 + peek」而不是「1ms 读超时 + peek」。
-    //
-    // 为什么：Windows 上 SO_RCVTIMEO 对某些连接不生效 —— 真机实测
-    // set_read_timeout(1ms) 返回 Ok，紧接着的 peek 却阻塞了 **30299ms**
-    //（一直卡到手机端 30 秒控制通道超时、主动关掉连接才返回 Ok(0)）。
-    // 这一卡把整个控制循环按住了，手机那边的暂停同步跟着超时，于是每 30 秒
-    // 断一次、重连一次。非阻塞模式没有这个坑：peek 立刻返回 WouldBlock。
-    if stream.set_nonblocking(true).is_err() {
-        // 连模式都改不了，这条连接不能信了
-        return true;
-    }
-    let mut probe = [0u8; 1];
-    let closed = match stream.peek(&mut probe) {
-        // 有数据在队：通道活着（数据没被消费，留给传输线程）
-        Ok(n) if n > 0 => false,
-        // peek 返回 0 = 对端已经关了（FIN 到了）
-        Ok(_) => true,
-        // WouldBlock = 连接还在、只是没数据
-        Err(ref e) if is_timeout(e) => false,
-        // 其它错误（reset / 管道断 / 已关闭）一律当成断了
-        Err(_) => true,
-    };
-    // 恢复阻塞模式：后续传输线程按阻塞语义（+ TRANSFER_TIMEOUT）读写
-    let _ = stream.set_nonblocking(false);
-    closed
-}
-
+// 探活只有一个实现：`pairing::stream::probe_closed`（`DataChannel::peer_closed` 也转发到它）。
+// 原来这里自己抄了一份，和记录层那份重复 —— 两份一旦分叉，就会出现「控制循环认为断了、
+// 传输线程认为还活着」这种最难查的状态，所以旧的这份删掉，别再抄回来。
 fn is_timeout(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -3910,6 +5092,244 @@ mod tests {
         assert_eq!(std::fs::read(&big_path).unwrap(), big);
         assert_eq!(std::fs::read(&small_path).unwrap(), small);
         assert!(std::path::Path::new(&folder_path).is_dir());
+    }
+
+    /// 电脑推文件时**手机端是接收方**。这块按 HFXServer 的收端时序写：
+    /// 握手 → REQUEST_SEND + RESUME_STATE → 从两条传输通道收块 → 回自己的 RESULT → 读电脑的 RESULT。
+    struct SentBlock {
+        dest: String,
+        index: i32,
+        length: i32,
+        data: Vec<u8>,
+    }
+
+    /// 收一条传输通道上的所有块，直到 EOF。返回（块表，最后一个帧的 opcode）。
+    fn read_sent_blocks(mut r: &TcpStream) -> (Vec<SentBlock>, i16) {
+        let mut blocks = Vec::new();
+        loop {
+            let kind = proto::read_i16(&mut r).unwrap();
+            match kind {
+                transfer::FILE => {
+                    let _file_index = proto::read_i32(&mut r).unwrap();
+                    let dest = proto::read_utf(&mut r).unwrap();
+                    let _mtime = proto::read_i64(&mut r).unwrap();
+                    let _total = proto::read_i64(&mut r).unwrap();
+                    let index = proto::read_i32(&mut r).unwrap();
+                    let length = proto::read_i32(&mut r).unwrap();
+                    let crc = proto::read_i32(&mut r).unwrap() as u32;
+                    let mut data = vec![0u8; length as usize];
+                    if length > 0 {
+                        r.read_exact(&mut data).unwrap();
+                    }
+                    // CRC 在数据前面（见 send_task）：收端先校验再落盘
+                    assert_eq!(
+                        crc32fast::hash(&data),
+                        crc,
+                        "块 #{} 的 CRC32 与帧头里的不一致",
+                        index
+                    );
+                    blocks.push(SentBlock {
+                        dest,
+                        index,
+                        length,
+                        data,
+                    });
+                }
+                // EOF = 这条通道没活了；其它收尾帧（读文件出错等）也是一条通道的终点
+                other => return (blocks, other),
+            }
+        }
+    }
+
+    /// 假的"收文件的手机"：电脑推给它的块全收下，回一帧自己的 RESULT，再读电脑的结论。
+    fn spawn_mock_phone_receiving(
+        listener: TcpListener,
+        sources: Vec<String>,
+        phone_dir: String,
+        pc_dir: String,
+        home_dir: String,
+    ) -> thread::JoinHandle<(Vec<SentBlock>, bool)> {
+        thread::spawn(move || {
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let mut cr: &TcpStream = &control;
+            let mut cw: &TcpStream = &control;
+            let mut header = [0u8; 4];
+            cr.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut cr).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut cw, true).unwrap();
+            let pc_limit = proto::read_i32(&mut cr).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            // 两条通道（相当于手机报了两张网卡）
+            proto::write_i32(&mut cw, 2).unwrap();
+            for name in ["USB_ADB", "wlan0"] {
+                proto::write_utf(&mut cw, name).unwrap();
+                proto::write_u8(&mut cw, 4).unwrap();
+                cw.write_all(&[127, 0, 0, 1]).unwrap();
+                proto::write_u8(&mut cw, 0).unwrap();
+            }
+            let mut transfers = Vec::new();
+            for _ in 0..2 {
+                let (transfer, _) = listener.accept().unwrap();
+                transfer
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                assert!(!proto::read_utf(&mut cr).unwrap().is_empty());
+                proto::write_bool(&mut cw, true).unwrap();
+                transfers.push(transfer);
+            }
+            // 缓冲握手 + 文件系统 / 家目录
+            proto::write_i32(&mut cw, 512).unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            assert_eq!(
+                proto::read_i32(&mut cr).unwrap(),
+                proto::current_file_system()
+            );
+            assert_eq!(proto::read_utf(&mut cr).unwrap(), home_dir);
+
+            // 手机来取文件：REQUEST_SEND {count, sources...} {phone_dir} {phone_fs} {pc_dir}
+            proto::write_i16(&mut cw, controller::REQUEST_SEND).unwrap();
+            proto::write_i32(&mut cw, sources.len() as i32).unwrap();
+            for source in &sources {
+                proto::write_utf(&mut cw, source).unwrap();
+            }
+            proto::write_utf(&mut cw, &phone_dir).unwrap();
+            proto::write_i32(&mut cw, proto::current_file_system()).unwrap();
+            proto::write_utf(&mut cw, &pc_dir).unwrap();
+            // 紧接着一帧"我已经有哪些块"（这里一个都没有 → 从头传）
+            proto::write_i16(&mut cw, controller::RESUME_STATE).unwrap();
+            proto::write_i32(&mut cw, 0).unwrap();
+            cw.flush().unwrap();
+
+            // 两条通道各起一个读线程，把自己那条收干净
+            let mut handles = Vec::new();
+            for transfer in transfers {
+                handles.push(thread::spawn(move || read_sent_blocks(&transfer)));
+            }
+            let mut blocks: Vec<SentBlock> = Vec::new();
+            let mut last = Vec::new();
+            for handle in handles {
+                let (mut part, end) = handle.join().unwrap();
+                blocks.append(&mut part);
+                last.push(end);
+            }
+            assert_eq!(
+                last,
+                vec![transfer::EOF, transfer::EOF],
+                "两条通道都该以 EOF（数据发完）收尾，而不是中途出错"
+            );
+
+            // 按块还原出手机"落盘"的那个文件，算指纹回给电脑。
+            // 走临时文件是为了复用 sha256_file（和生产代码同一套算法，不另写一份）。
+            let mut by_index = std::collections::BTreeMap::new();
+            for block in &blocks {
+                by_index.insert(block.index, block.data.clone());
+            }
+            let mut whole = Vec::new();
+            for data in by_index.values() {
+                whole.extend_from_slice(data);
+            }
+            let digest = {
+                let path = std::env::temp_dir()
+                    .join(format!("hfx-mock-received-{}.bin", std::process::id()));
+                std::fs::write(&path, &whole).unwrap();
+                let digest = sha256_file(&path).unwrap();
+                let _ = std::fs::remove_file(&path);
+                digest
+            };
+            proto::write_i16(&mut cw, controller::RESULT).unwrap();
+            proto::write_bool(&mut cw, true).unwrap();
+            proto::write_i32(&mut cw, 1).unwrap();
+            proto::write_i64(&mut cw, digest.size as i64).unwrap();
+            cw.write_all(&digest.sha256).unwrap();
+            cw.flush().unwrap();
+
+            // 电脑的结论帧必须在通道收完 EOF 之后才来（先关通道再写结论，手机会判失败）
+            assert_eq!(
+                next_opcode(&mut cr),
+                controller::RESULT,
+                "电脑发完之后应当回一帧 RESULT"
+            );
+            let pc_ok = proto::read_bool(&mut cr).unwrap();
+            let pc_digests = proto::read_i32(&mut cr).unwrap();
+            (blocks, pc_ok && pc_digests == 0)
+        })
+    }
+
+    /// 电脑 → 手机推送的端到端用例（task-8）：REQUEST_SEND 之后切块、过传输通道、收尾对指纹。
+    /// 重点盯三件事：
+    ///   1. 切好的块不重不漏（每块恰好一次，索引连续）；
+    ///   2. 数据逐字节与源文件一致（CRC 与内容都验）；
+    ///   3. 全程走**不加密**通道（mock 从不谈加密，正是真机默认路径），
+    ///      且电脑的 RESULT 在两条通道 EOF 之后才到。
+    #[test]
+    fn sends_files_to_a_mock_phone() {
+        let _serial = rate_serial();
+        let dir = temp_dir("send");
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // 源文件故意做成「两块半」：能同时验整块和尾块
+        let payload: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 100))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let source = dir.join("push me.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let source_path = source.to_string_lossy().to_string();
+
+        let phone_dir = "/sdcard/Download/HybridFileXfer".to_string();
+        let server = spawn_mock_phone_receiving(
+            listener,
+            vec![source_path],
+            phone_dir,
+            home.clone(),
+            home.clone(),
+        );
+        let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        session.device = "MOCK-PUSH-PHONE".to_string();
+        let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+        let stop = Arc::new(AtomicBool::new(false));
+        // 手机回完结论就把控制通道关掉 → 电脑这边按 Disconnected 收场
+        let _ = session.run(&receiver, &stop);
+        let (blocks, pc_ok) = server.join().unwrap();
+
+        assert!(pc_ok, "电脑端的结论帧应当是 ok，且发送方向不带指纹表");
+        let expected_blocks = (payload.len() as u64).div_ceil(BLOCK_SIZE) as i32;
+        assert_eq!(
+            blocks.len() as i32,
+            expected_blocks,
+            "块数应当等于 ceil(大小 / BLOCK_SIZE)"
+        );
+        let mut seen: Vec<i32> = blocks.iter().map(|b| b.index).collect();
+        seen.sort_unstable();
+        assert_eq!(
+            seen,
+            (0..expected_blocks).collect::<Vec<_>>(),
+            "切块索引必须连续且不重复"
+        );
+        // 两条通道并发抢任务，按索引拼回来才等于原文件
+        let mut rebuilt = vec![0u8; payload.len()];
+        for block in &blocks {
+            assert!(
+                block.dest.ends_with("push me.bin"),
+                "目标路径应当落在手机目录下，实际 {}",
+                block.dest
+            );
+            assert_eq!(block.length as usize, block.data.len());
+            let start = block.index as usize * BLOCK_SIZE as usize;
+            rebuilt[start..start + block.data.len()].copy_from_slice(&block.data);
+        }
+        assert_eq!(rebuilt, payload, "按块拼回来的内容要和源文件逐字节一致");
     }
 
     /// 2026-11-17：手机端把同一块发了两遍、漏了另一块 ——
@@ -4525,7 +5945,7 @@ fn collect_send_tasks(
 
 /// 一个通道的发送循环：按分段计划不断领任务，全部发完就写 EOF
 fn send_channel(
-    mut stream: std::net::TcpStream,
+    mut stream: DataChannel,
     me: usize,
     tasks: Arc<Vec<SendTask>>,
     plan: Arc<Mutex<SendPlan>>,
@@ -4572,8 +5992,8 @@ fn resume_has_block(bits: &[u8], index: u32) -> bool {
 }
 
 /// 发一条任务（文件夹 / 一个文件块），返回这一块写了多少字节
-fn send_task(
-    stream: &mut std::net::TcpStream,
+fn send_task<W: Write>(
+    stream: &mut W,
     task: &SendTask,
     sent: &AtomicU64,
     channel: u8,
@@ -4608,7 +6028,9 @@ fn send_task(
                     return Err(e);
                 }
             };
-            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+            // 写端从 `TcpStream` 换成了泛型 `W: Write`：`write_all`/`flush` 由 trait bound
+            // 提供，所以这里不再需要 `Write as _`（留着就是一条 unused import 警告）。
+            use std::io::{Read as _, Seek as _, SeekFrom};
             if let Err(e) = file.seek(SeekFrom::Start(*index as u64 * BLOCK_SIZE)) {
                 let _ = proto::write_i16(stream, transfer::END_OF_READ_ERROR);
                 return Err(e);
@@ -4629,6 +6051,12 @@ fn send_task(
             proto::write_i32(stream, crc32fast::hash(&buffer) as i32)?;
             stream.write_all(&buffer)?;
             stream.flush()?;
+            // 发送方向同样要喂看门狗：LAST_FRAME 只在控制通道有帧时才刷新，而
+            // 限速 10MB/s 推 100MB 要整整 10 秒，控制通道一个帧都没有，
+            // 于是每推一个大文件就误报一行「会话疑似卡住：已经 10.x 秒没有任何新帧」
+            // （2026-12-04 真机：10.0s 推完 100.0 MB，紧接着就是这条误报）。
+            // 接收方向在 TransferReader::read 里喂的是同一处，两边对称。
+            crate::progress::frame();
 
             sent.fetch_add(*length as u64, Ordering::Relaxed);
             crate::receiver::PROGRESS.mark_sent(
@@ -4906,5 +6334,2112 @@ mod bugfix_tests {
         assert!(file.exists());
         discard_received(&[file.clone()]);
         assert!(!file.exists());
+    }
+}
+
+#[cfg(test)]
+mod control_stream_fixture {
+    //! 控制通道字节流的整条基线（不只是握手那几帧）。
+    //!
+    //! 为什么要有它：记录层包装（CtlReader/CtlWriter）会改动控制通道的**每一条**读写路径。
+    //! 开关关着时它们必须是纯转发 —— 这一条不能靠读代码时觉得「应该没变」，只能靠
+    //! 「录一次、之后逐字节比」。`testdata/control-stream-baseline.hex` 是**本版**
+    //! （319）行为下录下来的那一份，改任何一处字节它都会红。
+    //!
+    //! 与 3.7.1 的关系（3.7.1 那份基线已经随版本号升级作废）：版本号 309 → 319 是
+    //! 一次**必然改字节**的改动，所以新保证不是「与 3.7.1 逐字节一致」，而是
+    //! **「配对关闭时，与同为 319 的对端字节一致；结构与 3.7.1 完全相同，
+    //! 只有版本字段从 309 变成 319」**。这份基线逐字节钉住了后半句：新旧两串只差
+    //! 版本那 4 个字节（`00 00 01 35` → `00 00 01 3f`），其余 31 个字节一字不差。
+    //!
+    //! 录制范围：首帧 → 版本 → 限速 → 网卡清单 → 通道握手 → 块大小 → 文件系统 id，
+    //! 即 Session::connect 里电脑在控制通道上写出去的全部字节。
+
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    /// 限速是**全局**量，这些用例会读它，所以要跟别的用例串行。
+    fn rate_serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 边读边抄：mock 手机能拿到的只有它读到的，抄下来的才是电脑真写出去的字节。
+    ///
+    /// 不能「用 proto::read_* 读完再按格式拼回去」—— 那样拼的是我以为它写了什么。
+    struct Recorder<'a, R: Read> {
+        inner: R,
+        log: &'a mut Vec<u8>,
+    }
+
+    impl<R: Read> Read for Recorder<'_, R> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.log.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// 跑一次完整的明文会话，返回电脑在控制通道上写出的全部字节。
+    fn record_plain_session() -> Vec<u8> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut log: Vec<u8> = Vec::new();
+            {
+                let mut cr = Recorder { inner: &control, log: &mut log };
+                let mut cw: &TcpStream = &control;
+                let mut header = [0u8; 4];
+                cr.read_exact(&mut header).unwrap();
+                let _version = proto::read_i32(&mut cr).unwrap();
+                proto::write_bool(&mut cw, true).unwrap();
+                let pc_limit = proto::read_i32(&mut cr).unwrap();
+                let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+                proto::write_i32(&mut cw, shared).unwrap();
+                // 一条网卡，指向本机 —— 电脑随后会在同一个端口上开传输通道。
+                proto::write_i32(&mut cw, 1).unwrap();
+                proto::write_utf(&mut cw, "USB_ADB").unwrap();
+                proto::write_u8(&mut cw, 4).unwrap();
+                cw.write_all(&[127, 0, 0, 1]).unwrap();
+                proto::write_u8(&mut cw, 0).unwrap();
+
+                // 通道握手走的是**控制通道**（电脑写「连上了 + 通道名」，我们回 true），
+                // 传输通道自己上面这一轮一个字节都没有。写错地方的话，电脑会一直等
+                // 控制通道上那个 bool，最后以连接超时收场。
+                let _transfer = listener.accept().unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                assert!(!proto::read_utf(&mut cr).unwrap().is_empty());
+                proto::write_bool(&mut cw, true).unwrap();
+
+                // 回到控制通道：块大小 / 文件系统 id / 接收目录。
+                proto::write_i32(&mut cw, 512).unwrap();
+                assert!(proto::read_bool(&mut cr).unwrap());
+                proto::write_bool(&mut cw, true).unwrap();
+                let _fs = proto::read_i32(&mut cr).unwrap();
+                let _home = proto::read_utf(&mut cr).unwrap();
+            }
+            log
+        });
+
+        // 固定目录名（不带 pid）：接收目录会出现在控制通道的最后一帧里，
+        // 带 pid 的话每次运行的基线都不一样，这份基线就没法比了。
+        let dir = std::env::temp_dir().join("hfx-control-stream-fixture");
+        let _ = std::fs::create_dir_all(&dir);
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        // 「8 秒内别重试这个地址」的缓存是**全局**的：别的用例刚连失败过，就会留下
+        // 127.0.0.1 的记号，这条通道会被直接跳过，然后本用例以「没有传输通道」的形式
+        // 偶发变红 —— 那跟基线一个字节都没关系。基线用例只要结果确定，所以先清掉。
+        unreachable_channels().lock().unwrap().clear();
+        let session = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port,
+            &home,
+            1,
+        );
+        assert!(
+            session.is_ok(),
+            "明文会话没跑通，录制无意义：{:?}",
+            session.err()
+        );
+        let bytes = phone.join().unwrap();
+
+        // 最后一帧是「接收目录」，里面带着本机的临时路径（机器不同、用户名不同）。
+        // 把它换成固定记号，基线才能跨机器比 —— 前面的字节一个都不许变。
+        let mut home_frame = Vec::new();
+        proto::write_utf(&mut home_frame, &home).unwrap();
+        let mut out = bytes;
+        if out.ends_with(&home_frame) {
+            out.truncate(out.len() - home_frame.len());
+            out.extend_from_slice(b"<HOME>");
+        }
+        out
+    }
+
+    fn to_hex(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 3);
+        for (i, b) in bytes.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            out.push_str(&format!("{:02x}", b));
+        }
+        out
+    }
+
+    fn baseline_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join("control-stream-baseline.hex")
+    }
+
+    #[test]
+    fn control_stream_matches_recorded_baseline() {
+        let _serial = rate_serial();
+        // 记录层包装与 PAIR 接线都挂在这个开关后面；关着时必须是纯转发。
+        // 这里显式写成 false（而不是"指望默认值"）：这条用例守的就是「关着 = 只多了版本字段」。
+        crate::pairing::set_enabled(false);
+        crate::ratelimit::set_configured_mb(0);
+        let actual = to_hex(&record_plain_session());
+
+        // 录制模式：改动前后各生成一份、人工 diff（正常跑测试时不设这个变量）。
+        if let Ok(path) = std::env::var("HFX_FIXTURE_OUT") {
+            std::fs::write(&path, &actual).unwrap();
+            eprintln!("已写出 {} 个十六进制字符到 {}", actual.len(), path);
+            return;
+        }
+
+        let path = baseline_path();
+        let expected = match std::fs::read_to_string(&path) {
+            Ok(text) => text.trim().to_string(),
+            Err(_) => panic!("缺基线文件 {}：先设 HFX_FIXTURE_OUT 录一份", path.display()),
+        };
+        assert_eq!(actual, expected, "控制通道的字节流变了（左=实际，右=基线）");
+    }
+}
+
+#[cfg(test)]
+mod secure_session_e2e {
+    //! 端到端：**配对开启 → `Session::connect` 全程加密**。
+    //!
+    //! 记录层自己的单测只能证明「记录层是对的」，证明不了「`Session` 真的用了它」。
+    //! 这里拿一个真的 TCP 假手机走完整 PAIR 握手，然后交替验证两个方向：
+    //!   1. 手机侧**按记录层解密**电脑写出的每一个字节 —— 少包一帧、或某处仍写明文，
+    //!      这一侧当场解不开；
+    //!   2. 手机按记录层加密回去的帧，电脑必须解对（否则连接根本走不完，`connect` 会报错）；
+    //!   3. 传输通道上冒出来的第一个东西必须是 33 字节 HFXT 报头，且 `kcommit` 由**这一轮**
+    //!      握手的 prk 派生 —— 这条把「通道密钥」和「会话密钥」钉死在一起；
+    //!   4. 原始字节流里不许出现明文通道名/接收目录（只做第 1 条的实现里，
+    //!      「先写一遍明文再写一遍密文」也能过，所以必须有这一条）。
+    //!
+    //! 打开方式走的是**生产路径**：`pairing::enabled()` 开关 + `wire::pairing_dir()` 里的
+    //! 身份/信任表。测试不另开一条数据目录（那是 `pc_pair` 的做法，本分支不采用）。
+
+    use super::*;
+    use ring::rand::SystemRandom;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use crate::pairing::bind::{BindHeader, BIND_LEN};
+    use crate::pairing::channel::channel_record_keys;
+    use crate::pairing::identity::Identity;
+    use crate::pairing::kdf;
+    use crate::pairing::record::{RecordKey, RecordReader, RecordWriter};
+    use crate::pairing::trust::TrustStore;
+    use crate::pairing::wire::{self, TRUST_FILE};
+    use crate::pairing::{ecdh, message};
+
+    /// 控制通道的记录层 cid（和 `session` 里那个常量必须一致，这里独立写一遍当作对照）。
+    const CONTROL_CID: u8 = 0xFF;
+
+    /// 限速是**全局**量，这些用例会读它，所以要跟别的用例串行。
+    fn rate_serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 边读边抄：只有抄下来的才是电脑**真写出去**的字节（不是「我以为它写了什么」）。
+    struct Tee<R: Read> {
+        inner: R,
+        log: Vec<u8>,
+    }
+
+    impl<R: Read> Read for Tee<R> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            self.log.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// 把配对开关打开，**作用域结束（含 panic）就还原**。
+    ///
+    /// 为什么必须 RAII：写成「用例末尾再 set false」的话，中途 panic 那行永远执行不到，
+    /// 而开关是线程局部的、会跟着线程活到下一个用例（libtest 复用线程）——
+    /// 下一个用例就带着「配对开着」跑，红得跟它测的东西毫无关系。
+    struct PairingOn;
+
+    impl PairingOn {
+        fn new() -> PairingOn {
+            // 前提断言：进来的时候必须是关的。既防上一轮的残留，也防有人把
+            // `set_enabled_for_test` 当成「模拟配置」在别处乱调。
+            assert!(
+                !crate::pairing::enabled(),
+                "进用例时配对开关就是开着的：有别的用例没还原"
+            );
+            // 只打开协议层是不够的：`gate()` 现在只认**用户显式要求过**的配对
+            //（`--pair` / 界面「配对手机…」/ `secure_pairing=1`），免得配完一台就把
+            // 没接配对协议的老设备一起拉黑。用例要模拟的是「用户点了配对手机」，
+            // 所以两个开关都得开，少一个就走回 3.7.x 的明文老路。
+            crate::pairing::wire::request_user_pairing();
+            crate::pairing::set_enabled_for_test(true);
+            PairingOn
+        }
+    }
+
+    impl Drop for PairingOn {
+        fn drop(&mut self) {
+            crate::pairing::set_enabled_for_test(false);
+            // `PAIRING_REQUESTED` 是**进程级**的（不像 `enabled()` 是线程局部），
+            // 漏还原就会让后面并行跑的用例凭空进入配对模式。这些用例都持有
+            // `TEST_SERIAL`，所以「还原」和「下一家用例进来」之间没有缝隙。
+            crate::pairing::wire::reset_user_pairing_for_test();
+        }
+    }
+
+    /// 所有通道的报头必须在**任何一条控制回执之前**全部发出。
+    ///
+    /// 真机现场（本轮最后一个卡点）：电脑串行拨号 —— 连 0 → 报头 0 → 控制帧 0 → 等回执 →
+    /// 才连 1；平板按 cid 顺序等，读到第 i 个 name 就用 1.5 秒预算等第 i 条 socket。
+    /// 两个节奏互相依赖：平板等不到第 i 条，恰恰因为电脑要等第 i 条的失败才去连第 i+1 条。
+    /// 结果 cid=0 的报头比平板超时晚到 24 毫秒，被它当成「留给后面」的，而后面再也不会回到 cid=0。
+    ///
+    /// 这条用例把「串行」钉成红色：假手机先 accept 两条传输连接、**把两条 33 字节报头都读掉**，
+    /// 之后才去应答第一帧控制回执。串行实现下电脑在等回执、假手机在 accept 第二条 ——
+    /// 谁都不动，电脑那边超时报错，用例红。
+    #[test]
+    fn every_channel_header_goes_out_before_the_first_reply() {
+        let _serial = rate_serial();
+        crate::ratelimit::set_configured_mb(0);
+
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        {
+            let mut store = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+            store.add(*phone_identity.fingerprint(), "Pixel-319", 1_700_000_000);
+            store.save().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+            proto::write_bool(&mut sock, true).unwrap();
+
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let keys = kdf::derive(&z, &transcript).unwrap();
+            let sig = phone_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(&message::Confirm { sig, err: message::ERR_NONE }.encode().unwrap())
+                .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+
+            let read_key = RecordKey::new(&keys.c2s, keys.nprefix_c2s, CONTROL_CID, 0).unwrap();
+            let write_key = RecordKey::new(&keys.s2c, keys.nprefix_s2c, CONTROL_CID, 1).unwrap();
+            let mut cr = RecordReader::new(sock.try_clone().unwrap(), read_key);
+            let mut cw = RecordWriter::new(sock.try_clone().unwrap(), write_key);
+
+            let pc_limit = proto::read_i32(&mut cr).expect("限速那一帧必须是记录");
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            cw.flush().unwrap();
+
+            // 两张网卡，都是回环：目标端口 = local_port，两条都会连到这一个 listener。
+            proto::write_i32(&mut cw, 2).unwrap();
+            let names = ["lo0", "lo0#2"];
+            for name in names {
+                proto::write_utf(&mut cw, name).unwrap();
+                proto::write_u8(&mut cw, 4).unwrap();
+                cw.write_all(&[127, 0, 0, 1]).unwrap();
+                proto::write_u8(&mut cw, 0).unwrap();
+            }
+            cw.flush().unwrap();
+
+            // ★ 判据：两条传输连接的报头必须**都在**这里读得到，而且顺序上早于任何控制回执。
+            let mut cids = Vec::new();
+            for _ in 0..2 {
+                let (transfer, _) = listener.accept().unwrap();
+                transfer
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut raw = [0u8; BIND_LEN];
+                (&transfer).read_exact(&mut raw).expect(
+                    "两条通道的报头必须在任何控制回执之前全部发出：读不到说明电脑还是一条一条来",
+                );
+                cids.push(BindHeader::decode(&raw).unwrap().cid);
+            }
+            cids.sort_unstable();
+            assert_eq!(cids, vec![0u8, 1u8], "两条通道的 cid 必须是清单里的下标 0 和 1");
+
+            // 报头都到齐了，现在才轮到控制通道那两帧往返（顺序仍按清单）。
+            for name in names {
+                assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
+                assert_eq!(proto::read_utf(&mut cr).unwrap(), name);
+                proto::write_bool(&mut cw, true).unwrap();
+                cw.flush().unwrap();
+            }
+
+            proto::write_i32(&mut cw, 512).unwrap();
+            cw.flush().unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+            let _fs = proto::read_i32(&mut cr).unwrap();
+            let seen_home = proto::read_utf(&mut cr).unwrap();
+            (cids.len(), seen_home)
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-parallel-header-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let session = {
+            let _pairing_on = PairingOn::new();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 2)
+        };
+        let (header_count, seen_home) = phone.join().unwrap();
+        assert_eq!(header_count, 2, "两条通道的报头都得出去");
+        assert_eq!(seen_home, home, "握手后面的帧没乱");
+        assert!(
+            session.is_ok(),
+            "两条通道都该建起来：{:?}",
+            session.err()
+        );
+    }
+
+    #[test]
+    fn pairing_on_makes_the_whole_session_encrypted() {
+
+        let _serial = rate_serial();
+        crate::ratelimit::set_configured_mb(0);
+
+        // ---- 电脑侧：身份密钥与信任表就放在生产路径用的目录里 ----
+        //
+        // 已配对的设备走 `ConnectOnly`（2s 级、不弹 6 位码），所以要把手机的公钥指纹
+        // 先写进信任表 —— 这也正好把「信任表读得到」这件事一起验了。
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        {
+            let mut store = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+            store.add(*phone_identity.fingerprint(), "Pixel-319", 1_700_000_000);
+            store.save().unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut sock = control;
+
+            // ---- 明文段：HFXC + 版本，回一个 bool ----
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(
+                proto::read_i32(&mut sock).unwrap(),
+                319,
+                "电脑必须报 319，配对门禁才可能打开（这是本用例的前提）"
+            );
+            proto::write_bool(&mut sock, true).unwrap();
+
+            // ---- PAIR：手机侧握手（附录 B 的流程）----
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let keys = kdf::derive(&z, &transcript).unwrap();
+            let sig = phone_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+
+            // ---- 从这一行起，控制通道上的每个字节都必须是记录 ----
+            let read_key =
+                RecordKey::new(&keys.c2s, keys.nprefix_c2s, CONTROL_CID, 0).unwrap();
+            let write_key =
+                RecordKey::new(&keys.s2c, keys.nprefix_s2c, CONTROL_CID, 1).unwrap();
+            let mut cr = RecordReader::new(
+                Tee {
+                    inner: sock.try_clone().unwrap(),
+                    log: Vec::new(),
+                },
+                read_key,
+            );
+            let mut cw = RecordWriter::new(sock.try_clone().unwrap(), write_key);
+
+            // 限速协商
+            let pc_limit = proto::read_i32(&mut cr).expect("限速那一帧必须是记录");
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            cw.flush().unwrap();
+
+            // 网卡清单
+            proto::write_i32(&mut cw, 1).unwrap();
+            proto::write_utf(&mut cw, "USB_ADB").unwrap();
+            proto::write_u8(&mut cw, 4).unwrap();
+            cw.write_all(&[127, 0, 0, 1]).unwrap();
+            proto::write_u8(&mut cw, 0).unwrap();
+            cw.flush().unwrap();
+
+            // 传输通道：电脑**一连上**就必须把 33 字节 HFXT 报头写出来。
+            //
+            // ★ 这里的顺序是**考出来的**：平板在 accept 的那一刻就 classify()，绑定期望下
+            //   只给 ~100ms 的首字节窗口。所以先在传输 socket 上等报头，**之后**才去应答
+            //   控制通道那次 bool/name 往返。要是电脑改回「先握手、再发报头」，它就在等
+            //   accepted、这边在等报头 —— 5 秒超时，用例红（真机上是「4 条通道全被拒」）。
+            let (transfer, _) = listener.accept().unwrap();
+            transfer
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut bind_raw = [0u8; BIND_LEN];
+            let header_t0 = Instant::now();
+            {
+                let mut t: &TcpStream = &transfer;
+                t.read_exact(&mut bind_raw).expect(
+                    "传输通道的第一个东西必须是 HFXT 报头（明文）；读不到说明报头在等控制通道往返",
+                );
+            }
+            let header_delay = header_t0.elapsed();
+            assert!(
+                header_delay < Duration::from_millis(500),
+                "HFXT 报头来得太晚（{:?}）：平板的首字节窗口只有 ~100ms，晚了就被判成静默通道",
+                header_delay
+            );
+            let bind = BindHeader::decode(&bind_raw).unwrap();
+
+            // 报头已经在路上，现在才轮到控制通道那次「通道连上了吗」的往返。
+            assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
+            assert_eq!(proto::read_utf(&mut cr).unwrap(), "USB_ADB");
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+
+            proto::write_i32(&mut cw, 512).unwrap();
+            cw.flush().unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+            let _fs = proto::read_i32(&mut cr).unwrap();
+            let seen_home = proto::read_utf(&mut cr).unwrap();
+
+            // 加密控制通道上的**暂停同步往返**：手机发 PAUSE_STATE，电脑必须回 PAUSE_REPLY。
+            //
+            // 真机上「前 11 次都回了、第 12 次之后两边全静默」正是这条不变式被破坏的样子
+            // （平板 `exchangePause` 是同步读回帧的，少一帧它就永远等下去）。
+            // 所以这里把它钉死：读了载荷就必须回帧，一条分支都不许漏。
+            proto::write_i16(&mut cw, crate::proto::controller::PAUSE_STATE).unwrap();
+            proto::write_bool(&mut cw, true).unwrap();
+            cw.flush().unwrap();
+            assert_eq!(
+                proto::read_i16(&mut cr).expect("电脑必须回 PAUSE_REPLY：少一帧平板就永远等下去"),
+                crate::proto::controller::PAUSE_REPLY,
+                "PAUSE_STATE 的回帧 opcode 必须是 PAUSE_REPLY"
+            );
+            let pc_paused = proto::read_bool(&mut cr).expect("PAUSE_REPLY 后面跟着电脑的暂停状态");
+            (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared, pc_paused)
+        });
+
+        // ---- 电脑侧：走生产路径（`enabled()` + `pairing_dir()`）----
+        //
+        // 线程局部打开，只影响本测试线程：`cargo test` 是并行的，全局打开会让
+        // 同时跑的其它会话用例看到「配对开着」而随机变红（见 `set_enabled_for_test`）。
+        let home_dir = std::env::temp_dir().join("hfx-secure-session-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        // 「8 秒内别重试这个地址」的缓存是全局的，先清掉，否则这条通道可能被跳过。
+        unreachable_channels().lock().unwrap().clear();
+        // 开关只在这个块里开着：`connect` 走完，所有「要不要加密」的判断都已经落定。
+        let session = {
+            let _pairing_on = PairingOn::new();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 1)
+        };
+        // 还原之后再读一次：这个线程回到「关」，而且**全局量一点没动**
+        //（`set_enabled_for_test` 只写线程局部；写了全局就会污染并行用例）。
+        assert!(
+            !crate::pairing::enabled(),
+            "配对开关没还原：同一线程上后续用例会带着「开着」跑"
+        );
+        assert!(
+            !crate::pairing::global_enabled_for_test(),
+            "单测开关改到了全局量 —— 并行用例会被污染"
+        );
+
+        // 手机发了一帧 PAUSE_STATE，电脑必须当场回 PAUSE_REPLY（走的就是生产路径）。
+        let mut session = session.expect("加密会话没跑通（配对开着时 connect 必须成功）");
+        session
+            .handle_pause_state()
+            .expect("PAUSE_STATE 必须得到应答（读了载荷却不回帧，平板就永远等下去）");
+        // 这一帧把本机暂停态也改了（手机说它暂停了），跑完复位，别污染并行用例。
+        crate::control::set_phone_paused(false);
+        crate::control::pause(false);
+
+        let (raw, bind, keys, seen_home, pc_limit, shared, pc_paused) = phone.join().unwrap();
+        // 回帧里那个 bool 是「电脑自己的暂停态」，它的值取决于全局暂停标志（别的用例也会动），
+        // 这里只要求那一帧**确实到了**（手机侧已经把 opcode 验过），值随它去。
+        let _ = pc_paused;
+
+        // ① 手机解出来的明文就是电脑写的东西（说明整条流是同一条记录流，没漏帧）
+        assert_eq!(seen_home, home, "接收目录这一帧解出来不对");
+        assert_eq!(shared, pc_limit, "限速共用值解出来不对");
+
+        // ② 原始字节流里不许出现明文：只做 ① 的话，「先写一遍明文再写一遍密文」也能过
+        assert!(
+            !raw.windows(b"USB_ADB".len()).any(|w| w == b"USB_ADB"),
+            "控制通道上出现了明文通道名 —— 记录层漏了这一帧"
+        );
+        assert!(
+            !raw.windows(home.len()).any(|w| w == home.as_bytes()),
+            "控制通道上出现了明文接收目录 —— 记录层漏了这一帧"
+        );
+
+        // ③ 传输通道：HFXT 报头 + 由**这一轮**握手的 prk 派生的 kcommit
+        assert_eq!(bind.cid, 0, "cid 必须是网卡清单下标（0），不是 transfers 里的位置");
+        assert_eq!(
+            bind.kcommit,
+            kdf::kcommit(&keys.prk, 0, b"USB_ADB").unwrap(),
+            "kcommit 与握手 prk 对不上：传输通道用的不是这一轮会话的密钥"
+        );
+        assert!(bind.conn_seq >= 1, "conn_seq 从 1 起严格递增，0 是非法值");
+        assert_ne!(bind.csalt, [0u8; 16], "csalt 不能全 0（每条连接一个新盐）");
+        // 通道密钥真能派生出来（手机侧解得了这条通道的记录）；这条通道本轮没有数据，
+        // 所以只断言派生成功，不造流量。
+        let _ = channel_record_keys(
+            &keys.prk,
+            0,
+            b"USB_ADB",
+            &bind.csalt,
+            keys.nprefix_c2s,
+            keys.nprefix_s2c,
+            bind.conn_seq,
+        )
+        .unwrap();
+    }
+
+    /// 首次配对：电脑必须在「等用户比对」的那段时间里把 6 位数交出来。
+    ///
+    /// 这条用例专门盯一个真实缺口：以前电脑侧从头到尾没有那 6 个数字
+    /// （`Established::summary()` 只有「已配对（指纹 …）」，而且是握手**成功之后**才打），
+    /// 于是手机上显示了、电脑上什么都没有 ——「两边对着看」退化成「只看一边」，
+    /// SAS 防中间人的意义直接归零。
+    ///
+    /// 「在等待期间」怎么验：假手机在**收到电脑交出的配对码之后**才发自己的 CONFIRM。
+    /// 顺序反了、或者压根没交出来，`recv_timeout` 直接超时，用例红。
+    #[test]
+    fn first_pairing_reports_the_six_digit_code_before_confirm() {
+        let _serial = rate_serial();
+
+        // 空信任表 = 首次配对（65s 那一档，Mode 必须是 RequestPairing）。
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path.clone())
+            .save()
+            .unwrap();
+
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        let phone_fingerprint = *phone_identity.fingerprint();
+
+        // 电脑交出来的码：>0 条就说明回调真的走了，值是几由下面的断言管。
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let go_tx = Arc::new(Mutex::new(go_tx));
+
+        /// 用例结束（含 panic）就注销出口，别把回调留给同一线程上的后续用例。
+        struct SasHook;
+        impl Drop for SasHook {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+            }
+        }
+        let hook = {
+            let reported = reported.clone();
+            let go_tx = go_tx.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+                let _ = go_tx.lock().unwrap().send(());
+            })));
+            SasHook
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+            proto::write_bool(&mut sock, true).unwrap();
+
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let keys = kdf::derive(&z, &transcript).unwrap();
+
+            // ★ 这里就是「用户比对」那 65 秒：手机已经显示了码，电脑也必须在同一时刻显示。
+            go_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("电脑没有把配对码交出来（密码只显示在手机上 = SAS 失效）");
+
+            let sig = phone_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+            // 握手两侧都完成了。关掉连接让 connect 立刻收场：这条用例只关心
+            // 配对码与信任表，不关心后面的传输通道。
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+            keys.sas_code
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-first-pairing-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        let session = {
+            let _pairing_on = PairingOn::new();
+            // 一次性开关（用完即清）：必须紧挨着 connect 之前设置。
+            wire::request_pairing();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+        };
+        let phone_sas = phone.join().unwrap();
+        drop(hook);
+
+        let codes = reported.lock().unwrap().clone();
+        assert_eq!(
+            codes.len(),
+            1,
+            "首次配对必须正好交出来一次配对码，实际 {:?}",
+            codes
+        );
+        assert_eq!(codes[0].len(), 6, "配对码必须是 6 位：{:?}", codes[0]);
+        assert_eq!(
+            codes[0], phone_sas,
+            "电脑显示的码与手机算出来的不一致 —— 那 SAS 就白做了"
+        );
+
+        // 首次配对的副作用：信任表里必须留下这台手机。
+        let store = TrustStore::load(&trust_path);
+        assert!(
+            store.is_trusted(&phone_fingerprint),
+            "首次配对成功之后信任表里没有这台手机"
+        );
+
+        // 手机在握手之后立刻关了连接，所以 connect 必然报错；但**不能是配对错误**。
+        if let Err(err) = session {
+            assert_ne!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied,
+                "配对本身被拒了（{:?}），不是握手之后的断开",
+                err
+            );
+        }
+    }
+
+    /// 叫停的这台设备，**对端一个字节都收不到** —— 连版本帧都不许发。
+    ///
+    /// 为什么要在会话层再考一条（wire 里已经有一条"不再算码"的）：真机 2026-11-29 09:01
+    /// 的原始记录是「取消后 10 秒里 `配对码` 0 条」，但每次重连仍然先把 HFXC + 版本两帧
+    /// 写出去，对端每次都要走一遍"来了连接"的流程（手机侧限流计数在涨）。所以判停必须抢在
+    /// 写第一个字节之前 —— 这条用例的判据就是**手机侧读到了几个字节**：只能是 0。
+    #[test]
+    fn stopped_device_gets_zero_bytes_before_the_version_exchange() {
+        let _serial = rate_serial();
+        let _pairing_on = PairingOn::new();
+
+        // 手机侧先监听并拿到端口：叫停表按**对端地址**记，测试得先知道这个地址。
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let device = format!("127.0.0.1:{}", port);
+        let phone = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1500)));
+            let mut buf = [0u8; 64];
+            sock.read(&mut buf).unwrap_or(0)
+        });
+
+        crate::pairing::wire::note_pairing_stopped_for_test(
+            &device,
+            "已取消配对：这台设备等用户点「配对手机…」",
+        );
+        let home_dir = std::env::temp_dir().join("hfx-stopped-zero-bytes");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        // Session 没有 Debug，不能 unwrap_err()；这里只关心它是不是被拒了。
+        let err = match Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0) {
+            Ok(_) => panic!("这台设备已经被叫停，不该连上"),
+            Err(e) => e,
+        };
+        let received = phone.join().unwrap();
+        crate::pairing::wire::clear_pairing_stopped();
+
+        assert_eq!(
+            received, 0,
+            "叫停之后对端必须一个字节都收不到（版本帧也不行），实际收到 {} 字节",
+            received
+        );
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "叫停要按「不会自动重试」那一类报错：{:?}",
+            err
+        );
+        assert!(
+            err.to_string().contains("已取消配对"),
+            "必须原样返回用户当时看到的那句话：{:?}",
+            err
+        );
+    }
+
+    /// `--pair` 必须跨「重试」粘住：连续两次连接、两台**都不在信任表里**的手机，
+    /// 两次都必须进配对模式并各交出一个码。
+    ///
+    /// 为什么第二次要换一台手机：第一次配对成功会把 A 写进信任表，拿 A 再连一次走的是
+    /// 「已配对重连」，本来就没有码可比 —— 那样即使开关是一次性的也照样绿。用新手机 B 才能
+    /// 把「第二次还是不是 RequestPairing」考出来：一次性开关下 B 会被 UnknownDevice 拒掉。
+    #[test]
+    fn pairing_mode_stays_on_across_retries() {
+        let _serial = rate_serial();
+
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path)
+            .save()
+            .unwrap();
+
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct Hooks;
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+                wire::set_pairing_mode(false);
+            }
+        }
+        let hooks = {
+            let reported = reported.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+            })));
+            wire::set_pairing_mode(true);
+            Hooks
+        };
+
+        let home_dir = std::env::temp_dir().join("hfx-pair-retry-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+
+        let mut phone_codes: Vec<String> = Vec::new();
+        for attempt in 0..2 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let rng = SystemRandom::new();
+            let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+            let phone = thread::spawn(move || {
+                let rng = SystemRandom::new();
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+
+                let mut header = [0u8; 4];
+                sock.read_exact(&mut header).unwrap();
+                assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+                proto::write_bool(&mut sock, true).unwrap();
+
+                let hello = match message::read_message(&mut sock).unwrap() {
+                    message::Incoming::Hello(raw) => raw,
+                    other => panic!("第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+                };
+                let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+                let reply = message::Reply {
+                    flags: 0,
+                    eph_pub: eph_public,
+                    stat_pub: *phone_identity.public(),
+                    nonce: [0x5a; message::NONCE_LEN],
+                    name: "Pixel-319".to_string(),
+                    err: message::ERR_NONE,
+                };
+                sock.write_all(&reply.encode().unwrap()).unwrap();
+                let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+                let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+                let keys = kdf::derive(&z, &transcript).unwrap();
+                let sig = phone_identity.sign(&transcript, &rng).unwrap();
+                sock.write_all(
+                    &message::Confirm {
+                        sig,
+                        err: message::ERR_NONE,
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap();
+                match message::read_message(&mut sock).unwrap() {
+                    message::Incoming::Confirm(_) => {}
+                    other => panic!("应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+                }
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+                keys.sas_code
+            });
+
+            // 注意：这里**不**再调 `wire::request_pairing()` —— 考的就是粘住的模式本身。
+            let session = {
+                let _pairing_on = PairingOn::new();
+                Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+            };
+            let code = phone.join().unwrap();
+            assert!(
+                session.is_err(),
+                "手机握手完就断开，connect 不该成功（第 {} 次）",
+                attempt + 1
+            );
+            phone_codes.push(code);
+        }
+        drop(hooks);
+
+        let codes = reported.lock().unwrap().clone();
+        assert_eq!(
+            codes.len(),
+            2,
+            "两次重试都必须进配对模式并各交出一个码；只交出 {} 个说明 `--pair` 没粘住",
+            codes.len()
+        );
+        assert_eq!(codes, phone_codes, "每次交出的码必须与那一次的手机一致");
+    }
+
+    /// 安全边界：**不带** `--pair` 时，陌生设备必须当场拒绝，而且一个码都不许交。
+    ///
+    /// `--pair` 放宽的只是「用户主动发起的那一次」。如果它顺手把自动重连也变成
+    /// 「谁都能配进来」，那门禁就等于没有了：同网段的任何人都能把自己的指纹塞进信任表。
+    #[test]
+    fn without_pairing_mode_an_unknown_phone_is_aborted() {
+        use crate::pairing::PairError;
+
+        let _serial = rate_serial();
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path)
+            .save()
+            .unwrap();
+        // 显式确认「没有 --pair」；顺手清掉可能残留的一次性请求。
+        wire::set_pairing_mode(false);
+
+        let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        struct Hooks;
+        impl Drop for Hooks {
+            fn drop(&mut self) {
+                wire::set_sas_reporter(None);
+            }
+        }
+        let hooks = {
+            let reported = reported.clone();
+            wire::set_sas_reporter(Some(Arc::new(move |_device: &str, code: &str| {
+                reported.lock().unwrap().push(code.to_string());
+            })));
+            Hooks
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rng = SystemRandom::new();
+        let (phone_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+
+        let phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), 319);
+            proto::write_bool(&mut sock, true).unwrap();
+
+            // 陌生设备连 HELLO 都收得到（认证本来就要先握手），差别在下一步。
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            let (_, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *phone_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Stranger".to_string(),
+                err: message::ERR_NONE,
+            };
+            let _ = hello;
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+
+            // 期望：PAIR_ABORT(UnknownDevice)，而不是继续走 CONFIRM。
+            message::read_message(&mut sock).unwrap().abort_err()
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-stranger-e2e");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        let session = {
+            let _pairing_on = PairingOn::new();
+            Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+        };
+        let abort = phone.join().unwrap();
+        drop(hooks);
+
+        assert_eq!(
+            abort,
+            Some(PairError::UnknownDevice),
+            "陌生设备应当收到 PAIR_ABORT(UnknownDevice)，实际 {:?}",
+            abort
+        );
+        let session = session.err().expect("陌生设备不许连上");
+        assert_eq!(
+            session.kind(),
+            io::ErrorKind::PermissionDenied,
+            "拒绝的类型应当是「被拒」而不是随便什么错误：{:?}",
+            session
+        );
+        assert!(
+            reported.lock().unwrap().is_empty(),
+            "拒绝陌生设备时不该交出任何配对码"
+        );
+    }
+
+    /// 真机 2026-12-05 现场（用户报的那一条）：**配好 Redmi K70 Ultra 之后，没接配对协议的
+    /// 老设备（小米平板 7 Pro，App 里根本没有「配对与加密」开关）被一起拒掉，只能重启电脑端。**
+    ///
+    /// 按生产顺序把现场重演一遍（顺序就是 gui_slint 里那几行的顺序）：
+    ///
+    ///   ① 用户点「配对手机…」：`set_enabled(true)` + `request_user_pairing()`
+    ///      + `set_pairing_mode(true)` + `request_pairing()`；
+    ///   ② 一台手机配对成功（信任表落盘）；
+    ///   ③ 收尾：`set_pairing_mode(false)` —— **协议总开关仍然开着**，因为已配对的手机
+    ///      下次回来还要走 PAIR 认证 + 加密（真机 2026-12-05「再连接只认证」那一条）；
+    ///   ④ 老设备连上来 → **必须连得上，而且必须是明文老协议**。
+    ///
+    /// 老设备的样子照真机复刻：版本交换之后，它把 PAIR_HELLO 的头 4 字节当限速值读，
+    /// 值不合法就抛异常、直接关连接（与 PAIRING-PLAN §3.1.1 记录的是同一种形态）。
+    /// 所以对它的第一条连接注定失败 —— 那一次失败**不对外报错**（也不把这台设备记进
+    /// `PAIRING_STOPPED` / engine 的 `BlockedDevices`），而是让 session 立刻改明文重连一次。
+    /// 断言以第二次连接为准：`Session::connect` 必须 Ok，而且只多出这一次明文连接。
+    ///
+    /// 改之前的行为（红色证据）：第二条连接根本不会发生，`connect` 直接 PermissionDenied
+    /// （"手机没有进入配对…"），这台设备还会被 engine 记进 `BlockedDevices` —— 只能重启。
+    #[test]
+    fn old_phone_connects_plaintext_after_a_pairing_success() {
+        let _serial = rate_serial();
+
+        // ---- 空信任表：这一次是真·首次配对（所以会写信任表） ----
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path.clone())
+            .save()
+            .unwrap();
+
+        let rng = SystemRandom::new();
+        let (pair_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        let paired_fingerprint = *pair_identity.fingerprint();
+
+        // === ② 一台手机配对成功（假手机：出 REPLY、收到电脑 CONFIRM 后自己发 CONFIRM） ===
+        let pair_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair_port = pair_listener.local_addr().unwrap().port();
+        let pair_phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = pair_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut sock, true).unwrap();
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            assert_eq!(
+                hello.value.flags,
+                message::FLAG_REQUEST_PAIRING,
+                "「配对手机…」发出去的 HELLO 必须带 FLAG_REQUEST_PAIRING"
+            );
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *pair_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let _keys = kdf::derive(&z, &transcript).unwrap();
+            // 用户在两块屏上看到的是同一个 6 位数 → 手机上点「确认」，握手收尾。
+            let sig = pair_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+            // 握手完成就关连接：这条用例只关心门禁，不关心后面的传输通道。
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        });
+
+        // === ① 用户点「配对手机…」（四行与 gui_slint 里的一致） ===
+        let pairing_on = PairingOn::new(); // set_enabled(true) + request_user_pairing()
+        wire::set_pairing_mode(true);
+        wire::request_pairing();
+        let pair_home = std::env::temp_dir().join("hfx-old-phone-after-pairing-pair");
+        let _ = std::fs::create_dir_all(&pair_home);
+        let pair_home = util::normalize_dir(&pair_home).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let _paired = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            pair_port,
+            &pair_home,
+            0,
+        );
+        pair_phone.join().unwrap();
+        // 配对成功的判据取**副作用**（信任表），不取 connect 的返回值：假手机在握手之后
+        // 立刻关连接，connect 后面那几帧必然失败，而那与"配对成没成"无关。
+        assert!(
+            TrustStore::load(&trust_path).is_trusted(&paired_fingerprint),
+            "首次配对没有把手机写进信任表"
+        );
+
+        // === ③ 收尾：gui_slint 的「配对成功」分支只做这一件事 ===
+        wire::set_pairing_mode(false);
+
+        // === ④ 老设备（没有配对开关的那种）连上来 ===
+        let old_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let old_port = old_listener.local_addr().unwrap().port();
+        let old_phone = thread::spawn(move || {
+            // 第 1 条连接：版本交换之后把 PAIR_HELLO 当垃圾 → 直接关（真机现象）。
+            let (mut first, _) = old_listener.accept().unwrap();
+            first.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut header = [0u8; 4];
+            first.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut first).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut first, true).unwrap();
+            // 老设备这里读的是「限速值」的 4 个字节 = PAIR_HELLO 的开头。它不认识 → 关连接。
+            let mut garbage = [0u8; 4];
+            let got = first.read(&mut garbage).unwrap();
+            assert!(got > 0, "第一条连接上电脑什么都没写");
+            drop(first);
+
+            // 第 2 条连接：这一次必须是一条**明文**会话（等 5 秒，等不到就算"没发生"）。
+            old_listener.set_nonblocking(true).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let accepted = loop {
+                match old_listener.accept() {
+                    Ok((s, _)) => break Some(s),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            break None;
+                        }
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break None,
+                }
+            };
+            let Some(sock) = accepted else {
+                return (false, false);
+            };
+            old_listener.set_nonblocking(false).unwrap();
+            sock.set_nonblocking(false).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = sock.try_clone().unwrap();
+            let mut writer = sock;
+
+            let mut header = [0u8; 4];
+            reader.read_exact(&mut header).unwrap();
+            assert_eq!(
+                &header,
+                proto::CLIENT_HEADER,
+                "第二条连接的第一步必须是明文 HFXC 头（加密会话的开头是 33 字节 HFXT 报头）"
+            );
+            assert_eq!(proto::read_i32(&mut reader).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut writer, true).unwrap();
+            let pc_limit = proto::read_i32(&mut reader).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut writer, shared).unwrap();
+            // 一条网卡，指向本机 —— 电脑随后会在同一个端口上开传输通道。
+            proto::write_i32(&mut writer, 1).unwrap();
+            proto::write_utf(&mut writer, "USB_ADB").unwrap();
+            proto::write_u8(&mut writer, 4).unwrap();
+            writer.write_all(&[127, 0, 0, 1]).unwrap();
+            proto::write_u8(&mut writer, 0).unwrap();
+            // 通道握手走的是控制通道（电脑写「连上了 + 通道名」，我们回 true）。
+            let _transfer = old_listener.accept().unwrap();
+            assert!(proto::read_bool(&mut reader).unwrap());
+            assert!(!proto::read_utf(&mut reader).unwrap().is_empty());
+            proto::write_bool(&mut writer, true).unwrap();
+            proto::write_i32(&mut writer, 512).unwrap();
+            assert!(proto::read_bool(&mut reader).unwrap());
+            proto::write_bool(&mut writer, true).unwrap();
+            let _fs = proto::read_i32(&mut reader).unwrap();
+            let _home = proto::read_utf(&mut reader).unwrap();
+
+            // 事后 400ms：**重连只许一次**（撞一次 + 明文重连一次）。要是实现退化成
+            // "失败-重连"的循环，这里会看到第三条连接。
+            old_listener.set_nonblocking(true).unwrap();
+            let quiet_until = std::time::Instant::now() + Duration::from_millis(400);
+            let mut extra = false;
+            while std::time::Instant::now() < quiet_until {
+                match old_listener.accept() {
+                    Ok((s, _)) => {
+                        drop(s);
+                        extra = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            (true, extra)
+        });
+
+        let home_dir = std::env::temp_dir().join("hfx-old-phone-after-pairing");
+        let _ = std::fs::create_dir_all(&home_dir);
+        let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let session = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            old_port,
+            &home,
+            1,
+        );
+        let (plain_second_connection, extra_connection) = old_phone.join().unwrap();
+        drop(pairing_on);
+
+        assert!(
+            session.is_ok(),
+            "配好一台手机之后，没接配对协议的老设备被一起拒了（只能重启电脑端）：{:?}",
+            session.err()
+        );
+        assert!(
+            plain_second_connection,
+            "老设备的第二条连接没有发生：本机没有改明文重连（第一条失败之后把它当成「开关不一致」拉黑了）"
+        );
+        assert!(!extra_connection, "重连超过了两次：说明重试不是「最多一次」");
+        // 这一次失败**不许**被记成"用户叫停/对端拒绝"：
+        //   * 记进 PAIRING_STOPPED → 下次重连连试都不试（也是"只能重启"的一种）；
+        //   * 变成 PermissionDenied → engine 把它记进 BlockedDevices，同样只能重启。
+        let old_device = format!("127.0.0.1:{}", old_port);
+        assert!(
+            wire::pairing_stopped_message(&old_device).is_none(),
+            "改明文重连的这台设备被记进「已叫停」了：{:?}",
+            wire::pairing_stopped_message(&old_device)
+        );
+    }
+
+    /// 真机 2026-12-05 现场 B1（run2 09:06:19 → 09:10:20）：**配对窗口开着的时候**，
+    /// 平板（小米平板 7 Pro，App 里没有配对开关）回 `REPLY{err:4,"未开启配对"}` 再关连接。
+    /// 旧行为把这一次当成"对端的决定"：写进 `PAIRING_STOPPED`、折成 `PermissionDenied`，于是
+    ///   * 后来那次**真实配对成功**（只做 `set_pairing_mode(false)`）解不开这两张表；
+    ///   * 平板的每一条后续连接都在 `preflight` 就被零字节拦死（日志里连「配对：手机回…」
+    ///     都没有，直接一句「手机没有进入配对…」），用户只能重启电脑端。
+    ///
+    /// 本次修复要守住的顺序（本用例按它排）：
+    ///   ① 窗口开着，平板连上来 → 这次连不上（可以），但**不许**被记成叫停；
+    ///   ② 另一台手机真配对成功（信任表落盘）→ 窗口关掉；
+    ///   ③ 平板重连 → PAIR 被拒一次 → 自动改明文重连 → **连上**（不用再点按钮、不用重启）。
+    #[test]
+    fn old_phone_answering_pairing_off_in_the_window_does_not_block_it_later() {
+        let _serial = rate_serial();
+
+        // ---- 空信任表：这一次是真·首次配对 ----
+        let dir = wire::pairing_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let trust_path = dir.join(TRUST_FILE);
+        let _ = std::fs::remove_file(&trust_path);
+        TrustStore::empty()
+            .with_path(trust_path.clone())
+            .save()
+            .unwrap();
+
+        let rng = SystemRandom::new();
+        let (pair_identity, _pkcs8) = Identity::generate(&rng).unwrap();
+        let paired_fingerprint = *pair_identity.fingerprint();
+
+        // === 平板：三条连接，顺序与真机一致 ===
+        let tablet_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tablet_port = tablet_listener.local_addr().unwrap().port();
+        let tablet = thread::spawn(move || {
+            // 前两条：版本交换之后读到 PAIR_HELLO，回 err=4「未开启配对」然后关连接。
+            // 第一条在配对窗口里（HELLO 带 FLAG_REQUEST_PAIRING），第二条是窗口关掉后的自动重连。
+            for round in 0..2 {
+                let (mut sock, _) = tablet_listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                sock.set_write_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut header = [0u8; 4];
+                sock.read_exact(&mut header).unwrap();
+                assert_eq!(&header, proto::CLIENT_HEADER);
+                assert_eq!(proto::read_i32(&mut sock).unwrap(), proto::VERSION_CODE);
+                proto::write_bool(&mut sock, true).unwrap();
+                let hello = match message::read_message(&mut sock).unwrap() {
+                    message::Incoming::Hello(raw) => raw,
+                    other => panic!("第 {} 条：应当收到 PAIR_HELLO，实际 {}", round + 1, other.kind()),
+                };
+                if round == 0 {
+                    assert_eq!(
+                        hello.value.flags,
+                        message::FLAG_REQUEST_PAIRING,
+                        "配对窗口里的 HELLO 必须带 FLAG_REQUEST_PAIRING"
+                    );
+                } else {
+                    assert_eq!(
+                        hello.value.flags, 0,
+                        "窗口关掉之后的自动重连应当是「只认证」，不带 FLAG_REQUEST_PAIRING"
+                    );
+                }
+                let phone_rng = SystemRandom::new();
+                let (_, eph_pub) = ecdh::generate(&phone_rng).unwrap();
+                let (tablet_identity, _) = Identity::generate(&phone_rng).unwrap();
+                let reply = message::Reply {
+                    flags: 0,
+                    eph_pub,
+                    stat_pub: *tablet_identity.public(),
+                    nonce: [0x5a; message::NONCE_LEN],
+                    // 两端约定的那句：err=4 + 「未开启配对」= 手机没开这个开关（真机平板就是这样）
+                    name: "未开启配对".to_string(),
+                    // err=4 = 手机协议里的「未开启配对」（配 name 一起认，见 handshake::run）
+                    err: 4,
+                };
+                sock.write_all(&reply.encode().unwrap()).unwrap();
+                let _ = sock.shutdown(std::net::Shutdown::Both);
+            }
+
+            // 第三条：窗口关掉之后的那一次明文重连，必须是一条完整的明文会话。
+            let (sock, _) = tablet_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut reader = sock.try_clone().unwrap();
+            let mut writer = sock;
+            let mut header = [0u8; 4];
+            reader.read_exact(&mut header).unwrap();
+            assert_eq!(
+                &header,
+                proto::CLIENT_HEADER,
+                "第三条连接必须是明文老协议（加密会话的开头是 33 字节 HFXT 报头）"
+            );
+            assert_eq!(proto::read_i32(&mut reader).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut writer, true).unwrap();
+            let pc_limit = proto::read_i32(&mut reader).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut writer, shared).unwrap();
+            proto::write_i32(&mut writer, 1).unwrap();
+            proto::write_utf(&mut writer, "USB_ADB").unwrap();
+            proto::write_u8(&mut writer, 4).unwrap();
+            writer.write_all(&[127, 0, 0, 1]).unwrap();
+            proto::write_u8(&mut writer, 0).unwrap();
+            let _transfer = tablet_listener.accept().unwrap();
+            assert!(proto::read_bool(&mut reader).unwrap());
+            assert!(!proto::read_utf(&mut reader).unwrap().is_empty());
+            proto::write_bool(&mut writer, true).unwrap();
+            proto::write_i32(&mut writer, 512).unwrap();
+            assert!(proto::read_bool(&mut reader).unwrap());
+            proto::write_bool(&mut writer, true).unwrap();
+            let _fs = proto::read_i32(&mut reader).unwrap();
+            let _home = proto::read_utf(&mut reader).unwrap();
+
+            // 事后再看 400ms：只许多出这一次明文重连。
+            tablet_listener.set_nonblocking(true).unwrap();
+            let quiet_until = std::time::Instant::now() + Duration::from_millis(400);
+            let mut extra = false;
+            while std::time::Instant::now() < quiet_until {
+                match tablet_listener.accept() {
+                    Ok((s, _)) => {
+                        drop(s);
+                        extra = true;
+                        break;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => break,
+                }
+            }
+            extra
+        });
+
+        // === ① 窗口开着（GUI 那四行）：平板连上来 ===
+        let pairing_on = PairingOn::new();
+        wire::set_pairing_mode(true);
+        wire::request_pairing();
+        let tablet_device = format!("127.0.0.1:{}", tablet_port);
+        let window_home = std::env::temp_dir().join("hfx-tablet-in-window");
+        let _ = std::fs::create_dir_all(&window_home);
+        let window_home = util::normalize_dir(&window_home).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let in_window = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tablet_port,
+            &window_home,
+            0,
+        );
+        assert!(
+            in_window.is_err(),
+            "配对窗口里配不上它，这一次本来就该失败（不该静默成功）"
+        );
+        assert!(
+            wire::pairing_stopped_message(&tablet_device).is_none(),
+            "「对端没开配对」被记成了叫停：之后每条连接都会被 preflight 零字节拦死，只能重启（真机 B1）：{:?}",
+            wire::pairing_stopped_message(&tablet_device)
+        );
+
+        // === ② 另一台手机真配对成功（红色手机），窗口关掉 ===
+        let pair_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pair_port = pair_listener.local_addr().unwrap().port();
+        let pair_phone = thread::spawn(move || {
+            let rng = SystemRandom::new();
+            let (mut sock, _) = pair_listener.accept().unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            let mut header = [0u8; 4];
+            sock.read_exact(&mut header).unwrap();
+            assert_eq!(proto::read_i32(&mut sock).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut sock, true).unwrap();
+            let hello = match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Hello(raw) => raw,
+                other => panic!("配对手机收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+            };
+            assert_eq!(hello.value.flags, message::FLAG_REQUEST_PAIRING);
+            let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
+            let reply = message::Reply {
+                flags: 0,
+                eph_pub: eph_public,
+                stat_pub: *pair_identity.public(),
+                nonce: [0x5a; message::NONCE_LEN],
+                name: "Pixel-319".to_string(),
+                err: message::ERR_NONE,
+            };
+            sock.write_all(&reply.encode().unwrap()).unwrap();
+            let z = ecdh::agree(eph_private, &hello.value.eph_pub).unwrap();
+            let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+            let _keys = kdf::derive(&z, &transcript).unwrap();
+            let sig = pair_identity.sign(&transcript, &rng).unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+            match message::read_message(&mut sock).unwrap() {
+                message::Incoming::Confirm(_) => {}
+                other => panic!("配对手机应当收到电脑的 CONFIRM，实际 {}", other.kind()),
+            }
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        });
+        let pair_home = std::env::temp_dir().join("hfx-tablet-pair-second");
+        let _ = std::fs::create_dir_all(&pair_home);
+        let pair_home = util::normalize_dir(&pair_home).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let _paired = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            pair_port,
+            &pair_home,
+            0,
+        );
+        pair_phone.join().unwrap();
+        assert!(
+            TrustStore::load(&trust_path).is_trusted(&paired_fingerprint),
+            "首次配对没有把手机写进信任表"
+        );
+        // GUI 的「配对成功」分支只做这一件事（不解任何表 —— 也不该需要解）
+        wire::set_pairing_mode(false);
+
+        // === ③ 平板重连：必须连上（PAIR 被拒一次 → 明文重连一次） ===
+        let retry_home = std::env::temp_dir().join("hfx-tablet-after-window");
+        let _ = std::fs::create_dir_all(&retry_home);
+        let retry_home = util::normalize_dir(&retry_home).to_string_lossy().to_string();
+        unreachable_channels().lock().unwrap().clear();
+        let after = Session::connect(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            tablet_port,
+            &retry_home,
+            1,
+        );
+        let extra_connection = tablet.join().unwrap();
+        drop(pairing_on);
+        assert!(
+            after.is_ok(),
+            "窗口关掉之后，这台设备仍然连不上（真机 B1 的「只能重启」）：{:?}",
+            after.err()
+        );
+        assert!(!extra_connection, "重连超过了两次：重试不是「最多一次」");
+        assert!(
+            wire::pairing_stopped_message(&tablet_device).is_none(),
+            "整轮跑完，这台设备被记进「已叫停」了：{:?}",
+            wire::pairing_stopped_message(&tablet_device)
+        );
+    }
+}
+
+
+#[cfg(test)]
+mod complete_channel_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::Instant;
+
+    /// 造一套「8 条网卡、7 条连上、第 8 条被手机拒」的局面：
+    /// 第 8 条第一次尝试必失败、第二次成功。
+    ///
+    /// 断言三件事（就是这次改动的验收口径）：
+    ///   1. **总用时 < 500 ms**（退避 200ms + 一次成功，不该拖到秒级）；
+    ///   2. 日志先出现「通道未齐：7/8」再出现「通道已齐：8/8」；
+    ///   3. **已连的 7 条一次都没被重连** —— 每条通道的 connect 调用次数都是 1，
+    ///      总调用 = 8（首连）+ 2（只针对缺的那条）= 10，绝不是 16。
+    #[test]
+    fn eighth_channel_is_repaired_without_touching_the_other_seven() {
+        let names: Vec<String> = vec![
+            "wlan1", "wlan1#2", "wlan1#3", "wlan1#4", "wlan0", "wlan0#2", "wlan0#3", "wlan0#4",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut calls: HashMap<String, usize> = HashMap::new();
+
+        // 首连：8 条各连一次（第 8 条连上了 TCP，但手机在握手时拒了它）
+        for name in &names {
+            *calls.entry(name.clone()).or_insert(0) += 1;
+        }
+        let connected = names.len() - 1;
+        let missing = vec!["wlan0#4".to_string()];
+
+        let started = Instant::now();
+        let mut try_count = 0usize;
+        let report = repair_missing(&missing, connected, names.len(), |name, attempt| {
+            *calls.entry(name.to_string()).or_insert(0) += 1;
+            try_count += 1;
+            // 第 1 次失败、第 2 次成功
+            attempt >= 2
+        });
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "补齐必须在 500ms 内完成，实际 {:?}",
+            elapsed
+        );
+        assert_eq!(report.attempts, 2, "第 8 条应只尝试 2 次");
+        assert_eq!(try_count, 2, "只对缺的那条发起尝试");
+        assert_eq!(report.added, 1);
+        assert!(report.still_missing.is_empty());
+
+        // 3) 已连的 7 条没被重连
+        for name in &names[..connected] {
+            assert_eq!(
+                calls.get(name).copied().unwrap_or(0),
+                1,
+                "已连上的通道 {} 不该被重连",
+                name
+            );
+        }
+        assert_eq!(calls.get("wlan0#4").copied().unwrap_or(0), 3, "首连 1 + 补齐 2");
+        let total_calls: usize = calls.values().sum();
+        assert_eq!(total_calls, 10, "8 首连 + 2 次补齐");
+        assert_ne!(total_calls, 16, "整盘重来会是 16 次");
+
+        // 2) 日志顺序与文案
+        let texts: Vec<&str> = report.lines.iter().map(|(_, t)| t.as_str()).collect();
+        assert!(
+            texts[0].starts_with("通道未齐：7/8，缺 wlan0#4"),
+            "第一行应当说明缺哪条：{:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|t| t.starts_with("补齐 wlan0#4 … 成功（第 2 次")),
+            "要有逐条的补齐结果：{:?}",
+            texts
+        );
+        let last = texts.last().unwrap();
+        assert!(
+            last.starts_with("通道已齐：8/8"),
+            "最后一行应当是「通道已齐」：{:?}",
+            texts
+        );
+        // 成功那行是 debug 级、首尾两行是 info 级
+        assert_eq!(report.lines[0].0, false);
+        assert_eq!(report.lines.last().unwrap().0, false);
+        assert_eq!(report.lines[1].0, true);
+    }
+
+    /// 补不上时必须**明说**：条数、哪条、试了几次 —— 而不是无限循环或只说「重试中」。
+    #[test]
+    fn unrecoverable_channel_is_reported_not_retried_forever() {
+        let missing = vec!["wlan0#4".to_string()];
+        let mut calls = 0usize;
+        let report = repair_missing(&missing, 7, 8, |_name, _attempt| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, COMPLETE_MAX_ATTEMPTS, "上限就是 3 次");
+        assert_eq!(report.attempts, COMPLETE_MAX_ATTEMPTS);
+        assert_eq!(report.added, 0);
+        assert_eq!(report.still_missing, missing);
+        let last = &report.lines.last().unwrap().1;
+        assert!(
+            last.starts_with("通道未齐：7/8 已连，剩下 wlan0#4 连不上（已试 3 次"),
+            "最后一行要明说卡在哪：{}",
+            last
+        );
+        // 退避不该超过 2 秒一次：3 次尝试最多两次等待（200 + 400）
+        assert!(
+            report.lines.len() == 2,
+            "没有任何补齐记录：{:?}",
+            report.lines
+        );
+    }
+}
+
+#[cfg(test)]
+mod usb_forward_tests {
+    //! 「USB_ADB 通道拨哪个端口」这条规则的单测与真握手回归。
+    //!
+    //! 缺陷现场（真机 2026-12-05 09:50:32–34）：局域网控制会话里手机报 6 张网卡
+    //! （USB_ADB ×2 + wlan0 ×4），电脑把两条 USB_ADB 拨到 **127.0.0.1:5740**
+    //! （= 手机的远端端口，不是本机转发端口），各白等 1.5 秒超时 → 4/6；同一台设备
+    //! 同一分钟走 adb 的那次拨的是 127.0.0.1:5750 → 6/6。
+    //!
+    //! 这里钉住三件事：
+    //!   1. 回环通道**只有**证明得了转发端口归属才连（channel_target 的真值表）；
+    //!   2. 局域网会话规划出来的回环通道是「跳过」，**不是**去拨手机端口；
+    //!   3. adb 会话仍按 local_port 连（不许把 6/6 修回 4/6）。
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    fn iface(name: &str, address: IpAddr) -> PeerInterface {
+        PeerInterface {
+            name: name.to_string(),
+            address,
+            bind: None,
+        }
+    }
+
+    fn loopback() -> IpAddr {
+        "127.0.0.1".parse().unwrap()
+    }
+
+    fn lan() -> IpAddr {
+        "192.168.3.117".parse().unwrap()
+    }
+
+    fn a_local_lan_ip() -> Option<Ipv4Addr> {
+        crate::netif::local_ipv4().into_iter().find(|ip| {
+            let o = ip.octets();
+            // 不要回环（127/8）、不要未指定、不要链路本地（169.254/16，那是网线没通）
+            !ip.is_loopback() && o != [0, 0, 0, 0] && !(o[0] == 169 && o[1] == 254)
+        })
+    }
+    // ---------------- 1. 纯函数真值表 ----------------
+
+    #[test]
+    fn loopback_target_requires_a_proven_forward() {
+        let usb = iface("USB_ADB", loopback());
+
+        // 证明了归属（本会话控制连接就走这个转发端口）→ 拨它
+        assert_eq!(
+            channel_target(&usb, 5740, Some(5750)).unwrap(),
+            "127.0.0.1:5750".parse().unwrap()
+        );
+        // 证明不了 → 报「不猜」，而不是拿远端 port 顶上
+        assert_eq!(
+            channel_target(&usb, 5740, None),
+            Err(USB_FORWARD_UNKNOWN),
+            "没有可证明的转发端口时必须拒绝，不许退回 127.0.0.1:5740"
+        );
+
+        let wlan = iface("wlan0", lan());
+        // 非回环：永远用手机监听的端口，且**不受** usb_forward 影响
+        assert_eq!(
+            channel_target(&wlan, 5740, None).unwrap(),
+            "192.168.3.117:5740".parse().unwrap()
+        );
+        assert_eq!(
+            channel_target(&wlan, 5740, Some(5750)).unwrap(),
+            "192.168.3.117:5740".parse().unwrap(),
+            "别把 adb 转发端口串到局域网通道上"
+        );
+    }
+
+    #[test]
+    fn lan_session_skips_usb_instead_of_guessing_the_phone_port() {
+        let cache: HashMap<(IpAddr, u16), Instant> = HashMap::new();
+        let local_v4 = vec!["192.168.3.54".parse::<Ipv4Addr>().unwrap()];
+        let usb = iface("USB_ADB", loopback());
+
+        // 局域网会话：usb_forward = None
+        assert_eq!(
+            plan_channel(&usb, 5740, None, &local_v4, &cache),
+            Err(USB_FORWARD_UNKNOWN)
+        );
+        // adb 会话：同一个网卡、同一个 port，但这次有归属证明
+        assert_eq!(
+            plan_channel(&usb, 5740, Some(5750), &local_v4, &cache).unwrap(),
+            "127.0.0.1:5750".parse().unwrap()
+        );
+    }
+
+    #[test]
+    fn unreachable_cache_is_keyed_by_address_and_port() {
+        // 局域网会话把 127.0.0.1:5740 记成超时 —— 不许牵连 5751 上的 adb 会话
+        let mut cache: HashMap<(IpAddr, u16), Instant> = HashMap::new();
+        cache.insert((loopback(), 5740), Instant::now());
+        let local_v4 = vec!["192.168.3.54".parse::<Ipv4Addr>().unwrap()];
+        let usb = iface("USB_ADB", loopback());
+
+        assert_eq!(
+            plan_channel(&usb, 5740, Some(5740), &local_v4, &cache),
+            Err("上次连接超时"),
+            "同一条 (地址,端口) 上的超时记录仍然要生效"
+        );
+        assert_eq!(
+            plan_channel(&usb, 5740, Some(5751), &local_v4, &cache).unwrap(),
+            "127.0.0.1:5751".parse().unwrap(),
+            "另一个转发端口必须不受影响：以前按地址记账，会把好通道一起跳过"
+        );
+
+        // 非回环网卡同样按（地址,端口）记账，行为与改动前一致
+        let wlan = iface("wlan0", lan());
+        assert_eq!(
+            plan_channel(&wlan, 5740, None, &local_v4, &cache).unwrap(),
+            "192.168.3.117:5740".parse().unwrap()
+        );
+        cache.insert((lan(), 5740), Instant::now());
+        assert_eq!(
+            plan_channel(&wlan, 5740, None, &local_v4, &cache),
+            Err("上次连接超时")
+        );
+    }
+
+    #[test]
+    fn non_loopback_channel_still_needs_a_local_subnet() {
+        // 「本机没有同网段网卡就跳过」这条老规则不许被顺手改掉
+        let cache: HashMap<(IpAddr, u16), Instant> = HashMap::new();
+        let local_v4 = vec!["192.168.3.54".parse::<Ipv4Addr>().unwrap()];
+        assert_eq!(
+            plan_channel(
+                &iface("wlan2", "192.168.173.5".parse().unwrap()),
+                5740,
+                None,
+                &local_v4,
+                &cache
+            ),
+            Err("本机没有同网段网卡")
+        );
+        // 回环地址不受网段判据影响（它本来就不走网卡）
+        let empty: Vec<Ipv4Addr> = Vec::new();
+        assert_eq!(
+            plan_channel(&iface("USB_ADB", loopback()), 5740, Some(5750), &empty, &cache).unwrap(),
+            "127.0.0.1:5750".parse().unwrap()
+        );
+    }
+    // ---------------- 2. 真握手：局域网会话不许拨手机端口 ----------------
+
+    /// 在 budget 内等一条进来的连接；等不到返回 None（**不许无限等** ——
+    /// 电脑要是把通道拨到别的端口去，mock 卡死在 accept 上会把用例拖成「跑不完」，
+    /// 而不是一个能读懂的红色断言）。
+    fn accept_within(listener: &TcpListener, budget: Duration) -> Option<TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = Instant::now() + budget;
+        let mut got = None;
+        while Instant::now() < deadline {
+            match listener.accept() {
+                Ok((sock, _)) => {
+                    let _ = sock.set_nonblocking(false);
+                    got = Some(sock);
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+        let _ = listener.set_nonblocking(false);
+        got
+    }
+
+    /// 一台「手机」：先按老规矩握手，然后按网卡清单逐条读电脑的应答。
+    ///
+    /// 只会对 accept_names 里的通道接受传输连接；其余一律回 false —— 和真机平板
+    /// （HFXServer 逐条 writeBoolean）一样。回环通道的传输 socket 从 forward 收，
+    /// 其它网卡的从控制 listener 收（真机上两者也是同一个监听端口）。
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_phone(
+        control: TcpListener,
+        forward: Option<TcpListener>,
+        interfaces: Vec<(String, IpAddr)>,
+        accept_names: Vec<String>,
+        seen: mpsc::Sender<(String, bool)>,
+        home_dir: String,
+        accepted: mpsc::Sender<usize>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (control_sock, _) = control.accept().unwrap();
+            control_sock
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            control_sock
+                .set_write_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut cr: &TcpStream = &control_sock;
+            let mut cw: &TcpStream = &control_sock;
+
+            let mut header = [0u8; 4];
+            cr.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut cr).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut cw, true).unwrap();
+            // 限速交换（308 之后成为握手的一部分，漏掉电脑会一直等这个 i32）
+            let pc_limit = proto::read_i32(&mut cr).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+
+            proto::write_i32(&mut cw, interfaces.len() as i32).unwrap();
+            for (name, address) in &interfaces {
+                proto::write_utf(&mut cw, name).unwrap();
+                match address {
+                    IpAddr::V4(v4) => {
+                        proto::write_u8(&mut cw, 4).unwrap();
+                        cw.write_all(&v4.octets()).unwrap();
+                    }
+                    IpAddr::V6(v6) => {
+                        proto::write_u8(&mut cw, 16).unwrap();
+                        cw.write_all(&v6.octets()).unwrap();
+                    }
+                }
+                proto::write_u8(&mut cw, 0).unwrap(); // 不指定源地址
+            }
+
+            let mut accepted_count = 0usize;
+            for (name, _) in &interfaces {
+                let connected = proto::read_bool(&mut cr).unwrap();
+                let called = proto::read_utf(&mut cr).unwrap();
+                assert_eq!(&called, name, "电脑报上来的通道名要和清单同序同名");
+                let mut take = false;
+                if connected {
+                    let listener = match forward.as_ref() {
+                        Some(f) if name.starts_with("USB_ADB") => Some(f),
+                        _ => Some(&control),
+                    };
+                    match listener.and_then(|l| accept_within(l, Duration::from_secs(5))) {
+                        Some(sock) => {
+                            drop(sock);
+                            accepted_count += 1;
+                            take = accept_names.contains(name);
+                        }
+                        None => panic!(
+                            "电脑说 {} 已连上，但这条通道的传输连接没等到（多半被拨到别的端口去了）",
+                            name
+                        ),
+                    }
+                }
+                let _ = seen.send((name.clone(), connected));
+                proto::write_bool(&mut cw, take).unwrap();
+            }
+            let _ = accepted.send(accepted_count);
+
+            // 块数握手 + 目录：电脑到这一步才算建连完成
+            proto::write_i32(&mut cw, 512).unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            assert_eq!(
+                proto::read_i32(&mut cr).unwrap(),
+                proto::current_file_system()
+            );
+            assert_eq!(proto::read_utf(&mut cr).unwrap(), home_dir);
+            // 握手到此为止：电脑那边已经拿到 Session，剩下的由测试收尾
+            thread::sleep(Duration::from_millis(200));
+        })
+    }
+
+    #[test]
+    fn lan_session_never_dials_the_phone_port_for_usb_channels() {
+        unreachable_channels().lock().unwrap().clear();
+        let Some(lan_ip) = a_local_lan_ip() else {
+            eprintln!("跳过：本机没有局域网 IPv4（这条用例要一台真连在网络上的电脑）");
+            return;
+        };
+        let home_dir = std::env::temp_dir().to_string_lossy().to_string();
+
+        // 控制通道挂在局域网地址上（= 真机里的 192.168.3.117:5740）
+        let control = TcpListener::bind((lan_ip, 0)).unwrap();
+        let port = control.local_addr().unwrap().port();
+        // 「手机的 5740」在本机回环上的诱饵：老代码会把 USB_ADB 拨到这里
+        let decoy = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), port)).unwrap();
+        decoy.set_nonblocking(true).unwrap();
+
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (ok_tx, ok_rx) = mpsc::channel();
+        let phone = spawn_phone(
+            control,
+            None,
+            vec![
+                ("USB_ADB".to_string(), loopback()),
+                ("USB_ADB#2".to_string(), loopback()),
+                ("wlan0".to_string(), IpAddr::V4(lan_ip)),
+            ],
+            vec!["wlan0".to_string()],
+            seen_tx,
+            home_dir.clone(),
+            ok_tx,
+        );
+
+        let started = Instant::now();
+        let session = Session::connect(IpAddr::V4(lan_ip), port, &home_dir, 0).unwrap();
+        let elapsed = started.elapsed();
+
+        // 决定性证据：手机端口那个「诱饵」一个连接都不许收到
+        assert!(
+            decoy.accept().is_err(),
+            "有连接拨到了 127.0.0.1:{}（那就是缺陷本身：拿手机端口冒充 adb 转发端口）",
+            port
+        );
+        assert_eq!(
+            session.channel_names(),
+            vec!["wlan0".to_string()],
+            "回环通道被跳过，只有 wlan0 算通道"
+        );
+        assert_eq!(
+            session.interfaces.len(),
+            3,
+            "手机报的网卡照旧全记下来，只是没连的那几条不算通道"
+        );
+
+        // 补齐走的是同一个入口：回环通道证明不了归属就必须直接 false，且不发起连接
+        let usb = session
+            .interfaces
+            .iter()
+            .find(|i| i.name == "USB_ADB")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            session.channel_target_for(&usb),
+            Err(USB_FORWARD_UNKNOWN),
+            "重建/补齐必须和首连同一条规则"
+        );
+        let mut session = session;
+        assert!(!session.try_take_channel_once("USB_ADB"));
+        assert!(decoy.accept().is_err(), "补齐也不许去拨手机端口");
+        drop(session);
+
+        // 手机端的断言要在这里冒出来，不能被「收集事件」挡住
+        phone.join().unwrap();
+        let seen: Vec<(String, bool)> = seen_rx.try_iter().collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("USB_ADB".to_string(), false),
+                ("USB_ADB#2".to_string(), false),
+                ("wlan0".to_string(), true),
+            ],
+            "局域网会话里两条 USB_ADB 必须是「跳过」，不能报连上（真机 4/6 就是这么来的）"
+        );
+        assert_eq!(ok_rx.try_recv().unwrap(), 1, "只有 wlan0 一条通道该连上");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "跳过的通道不该再白等 1.5 秒超时，实际用了 {:?}",
+            elapsed
+        );
+    }
+
+    // ---------------- 3. adb 会话仍是 6/6（不许修回 4/6）----------------
+
+    #[test]
+    fn adb_session_dials_the_forward_port_for_both_usb_channels() {
+        unreachable_channels().lock().unwrap().clear();
+        let home_dir = std::env::temp_dir().to_string_lossy().to_string();
+
+        // adb 这条路的真实形态（真机 09:54:47）：控制连接拨的是本机转发端口
+        // 127.0.0.1:5750，两条 USB_ADB 传输通道也拨同一个转发端口 —— 全落在同一个
+        // 监听器上（转发那头才是手机的 5740）。
+        let listener = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0)).unwrap();
+        let forward_port = listener.local_addr().unwrap().port();
+        // 「手机的监听端口」：adb 会话里**一次都不该被拨**（它是转发目标的另一端）
+        let decoy = TcpListener::bind((IpAddr::from([127, 0, 0, 1]), 0)).unwrap();
+        let phone_port = decoy.local_addr().unwrap().port();
+        decoy.set_nonblocking(true).unwrap();
+
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let (ok_tx, ok_rx) = mpsc::channel();
+        let phone = spawn_phone(
+            listener,
+            None,
+            vec![
+                ("USB_ADB".to_string(), loopback()),
+                ("USB_ADB#2".to_string(), loopback()),
+            ],
+            vec!["USB_ADB".to_string(), "USB_ADB#2".to_string()],
+            seen_tx,
+            home_dir.clone(),
+            ok_tx,
+        );
+
+        // (address, port, local_port, …)：port = 手机的监听端口，local_port = 本机转发端口
+        let session = Session::connect_with_local_port(
+            IpAddr::from([127, 0, 0, 1]),
+            phone_port,
+            forward_port,
+            &home_dir,
+            0,
+        )
+        .unwrap();
+
+        assert_eq!(
+            session.channel_names(),
+            vec!["USB_ADB".to_string(), "USB_ADB#2".to_string()]
+        );
+        // 会话级入口在 adb 场景下给出的还是转发端口，不是手机端口
+        let usb = session
+            .interfaces
+            .iter()
+            .find(|i| i.name == "USB_ADB")
+            .unwrap()
+            .clone();
+        assert_eq!(
+            session.channel_target_for(&usb).unwrap(),
+            SocketAddr::new(IpAddr::from([127, 0, 0, 1]), forward_port),
+            "adb 会话的 USB_ADB 通道必须拨本机转发端口"
+        );
+        // 「手机监听端口」那个诱饵一个连接都不该收到：adb 会话也从不拿它当传输目标
+        assert!(
+            decoy.accept().is_err(),
+            "有连接拨到了手机的监听端口 127.0.0.1:{}",
+            phone_port
+        );
+        drop(session);
+
+        phone.join().unwrap();
+        let seen: Vec<(String, bool)> = seen_rx.try_iter().collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("USB_ADB".to_string(), true),
+                ("USB_ADB#2".to_string(), true),
+            ],
+            "adb 会话两条 USB_ADB 都必须连上（真机 6/6 那条路径）"
+        );
+        assert_eq!(ok_rx.try_recv().unwrap(), 2, "两条通道都要真的连上转发端口");
     }
 }

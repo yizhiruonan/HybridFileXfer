@@ -310,3 +310,50 @@ mod win {
         Ok(Some(stream))
     }
 }
+
+/// 从本机地址表里挑一个「最像局域网」的放进二维码。
+///
+/// 私网（10./172.16-31./192.168.）优先；回环、169.254 链路本地、0.0.0.0 一律不要 ——
+/// 二维码里写个 127.0.0.1，手机扫完只会连到自己。
+pub fn pick_lan(candidates: &[std::net::Ipv4Addr]) -> Option<std::net::Ipv4Addr> {
+    let mut fallback = None;
+    for ip in candidates {
+        if ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
+            continue;
+        }
+        if ip.is_private() {
+            return Some(*ip);
+        }
+        fallback = fallback.or(Some(*ip));
+    }
+    fallback
+}
+
+#[cfg(test)]
+mod pick_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn prefers_private_addresses_and_skips_loopback() {
+        let ips = [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 3, 9),
+            Ipv4Addr::new(203, 0, 113, 7),
+            Ipv4Addr::new(192, 168, 3, 54),
+        ];
+        assert_eq!(pick_lan(&ips), Some(Ipv4Addr::new(192, 168, 3, 54)));
+    }
+
+    #[test]
+    fn falls_back_to_any_routable_address() {
+        let ips = [Ipv4Addr::LOCALHOST, Ipv4Addr::new(203, 0, 113, 7)];
+        assert_eq!(pick_lan(&ips), Some(Ipv4Addr::new(203, 0, 113, 7)));
+    }
+
+    #[test]
+    fn has_nothing_to_offer_when_only_loopback_is_up() {
+        assert_eq!(pick_lan(&[Ipv4Addr::LOCALHOST]), None);
+        assert_eq!(pick_lan(&[]), None);
+    }
+}

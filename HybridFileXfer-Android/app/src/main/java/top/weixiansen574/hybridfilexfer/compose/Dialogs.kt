@@ -52,11 +52,21 @@ import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import top.weixiansen574.hybridfilexfer.ServerService
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.hfxDialogShape
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 internal data class NumberDialogSpec(
     val title: String,
@@ -121,7 +131,7 @@ private fun parentPath(path: String): String? {
 
 @Composable
 internal fun NumberDialog(spec: NumberDialogSpec, onDismiss: () -> Unit, onConfirm: (Int) -> Unit) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     var input by remember { mutableStateOf(spec.initial.toString()) }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(
@@ -130,7 +140,7 @@ internal fun NumberDialog(spec: NumberDialogSpec, onDismiss: () -> Unit, onConfi
         ) {
             FullScreenWindow()
             Column(
-                modifier = Modifier.width(320.dp).clip(RoundedCornerShape(24.dp)).background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
+                modifier = Modifier.width(320.dp).clip(hfxDialogShape()).background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(spec.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -164,7 +174,7 @@ internal fun NumberDialog(spec: NumberDialogSpec, onDismiss: () -> Unit, onConfi
                         },
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColorsPrimary(),
-                    ) { Text("确定", color = Color.White) }
+                    ) { Text("确定", color = HfxColors.current.onActionPrimary) }
                 }
             }
         }
@@ -173,7 +183,7 @@ internal fun NumberDialog(spec: NumberDialogSpec, onDismiss: () -> Unit, onConfi
 
 @Composable
 internal fun TextDialog(spec: TextDialogSpec, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     var input by remember { mutableStateOf(spec.initial) }
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Box(
@@ -181,7 +191,7 @@ internal fun TextDialog(spec: TextDialogSpec, onDismiss: () -> Unit, onConfirm: 
             contentAlignment = Alignment.Center,
         ) {
             Column(
-                modifier = Modifier.width(320.dp).clip(RoundedCornerShape(24.dp)).background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
+                modifier = Modifier.width(320.dp).clip(hfxDialogShape()).background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(spec.title, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -205,7 +215,7 @@ internal fun TextDialog(spec: TextDialogSpec, onDismiss: () -> Unit, onConfirm: 
                 ) {
                     Button(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("取消") }
                     Button(onClick = { onConfirm(input) }, modifier = Modifier.weight(1f), colors = ButtonDefaults.buttonColorsPrimary()) {
-                        Text("确定", color = Color.White)
+                        Text("确定", color = HfxColors.current.onActionPrimary)
                     }
                 }
             }
@@ -220,7 +230,7 @@ internal fun PcFolderDialog(
     onDismiss: () -> Unit,
     onSelected: (String) -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     var currentPath by remember { mutableStateOf(initialPath) }
     var entries by remember { mutableStateOf(listOf<PcEntry>()) }
     var loading by remember { mutableStateOf(false) }
@@ -271,7 +281,7 @@ internal fun PcFolderDialog(
         ) {
             FullScreenWindow()
             Column(
-                modifier = Modifier.width(340.dp).clip(RoundedCornerShape(24.dp)).background(colorScheme.surfaceContainer).clickable { }.padding(vertical = 16.dp),
+                modifier = Modifier.width(340.dp).clip(hfxDialogShape()).background(colorScheme.surfaceContainer).clickable { }.padding(vertical = 16.dp),
             ) {
                 Text("浏览电脑文件夹", modifier = Modifier.fillMaxWidth(), fontSize = 20.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
                 Text(currentPath, modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), fontSize = 12.sp, color = colorScheme.onSurfaceVariantSummary, maxLines = 2, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -317,7 +327,7 @@ internal fun PcFolderDialog(
                         },
                         modifier = Modifier.weight(1f),
                         colors = ButtonDefaults.buttonColorsPrimary(),
-                    ) { Text("选定此目录", color = Color.White) }
+                    ) { Text("选定此目录", color = HfxColors.current.onActionPrimary) }
                 }
             }
         }
@@ -397,7 +407,7 @@ internal fun ReceiveProgressPanel(
     /** 点队列行上的「取消」：取消那个任务（排队中的也走这个） */
     onQueueCancel: ((Int) -> Unit)? = null,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val haptic = LocalHapticFeedback.current
     // 用累计字节数算速率：多台电脑同时接收时显示的是合计速率。
     //
@@ -515,7 +525,7 @@ internal fun ReceiveProgressPanel(
             modifier = Modifier
                 .width(cardWidth)
                 .heightIn(max = 560.dp)
-                .clip(RoundedCornerShape(24.dp))
+                .clip(hfxDialogShape())
                 .background(colorScheme.surfaceContainer)
                 .clickable { }
                 .verticalScroll(rememberScrollState())
@@ -660,7 +670,7 @@ internal fun ReceiveProgressPanel(
                                 modifier = Modifier.weight(1f),
                                 colors = ButtonDefaults.buttonColorsPrimary(),
                             ) {
-                                Text("继续", color = Color.White)
+                                Text("继续", color = HfxColors.current.onActionPrimary)
                             }
                             TextButton(
                                 text = if (sending) "取消发送" else "取消接收",
@@ -728,7 +738,7 @@ private fun QueueSection(
     onOpen: ((Int) -> Unit)?,
     onCancel: ((Int) -> Unit)?,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val haptic = LocalHapticFeedback.current
     Spacer(Modifier.height(14.dp))
     Box(Modifier.fillMaxWidth().height(1.dp).background(colorScheme.surfaceVariant))
@@ -929,7 +939,7 @@ internal fun PcChooserDialog(
     onDismiss: () -> Unit,
     onSelected: (Int) -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -940,7 +950,7 @@ internal fun PcChooserDialog(
         ) {
             FullScreenWindow()
             Column(
-                modifier = Modifier.width(320.dp).clip(RoundedCornerShape(24.dp))
+                modifier = Modifier.width(320.dp).clip(hfxDialogShape())
                     .background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
             ) {
                 Text("发送到哪台电脑", fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -990,7 +1000,7 @@ internal fun PcChooserDialog(
  */
 @Composable
 internal fun KeepPartialDialog(paths: List<String>, onKeep: () -> Unit, onDelete: () -> Unit) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     Dialog(
         onDismissRequest = onKeep,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
@@ -1001,7 +1011,7 @@ internal fun KeepPartialDialog(paths: List<String>, onKeep: () -> Unit, onDelete
         ) {
             FullScreenWindow()
             Column(
-                modifier = Modifier.width(320.dp).clip(RoundedCornerShape(24.dp))
+                modifier = Modifier.width(320.dp).clip(hfxDialogShape())
                     .background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
             ) {
                 Text("已取消接收", fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -1059,7 +1069,7 @@ internal fun CancelTransferDialog(
     onDiscard: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     Dialog(
         // 点框外面 / 按返回键 = 取消这次「取消」：传输继续
         onDismissRequest = onDismiss,
@@ -1071,7 +1081,7 @@ internal fun CancelTransferDialog(
         ) {
             FullScreenWindow()
             Column(
-                modifier = Modifier.width(320.dp).clip(RoundedCornerShape(24.dp))
+                modifier = Modifier.width(320.dp).clip(hfxDialogShape())
                     .background(colorScheme.surfaceContainer).clickable { }.padding(20.dp),
             ) {
                 Text(if (sending) "取消发送？" else "取消接收？", fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -1106,7 +1116,7 @@ internal fun CancelTransferDialog(
                     onClick = onKeep,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
-                ) { Text("保留进度", color = Color.White) }
+                ) { Text("保留进度", color = HfxColors.current.onActionPrimary) }
                 Spacer(Modifier.height(10.dp))
                 TextButton(
                     text = "不保留，删掉未完成文件",
@@ -1123,3 +1133,4 @@ internal fun CancelTransferDialog(
         }
     }
 }
+

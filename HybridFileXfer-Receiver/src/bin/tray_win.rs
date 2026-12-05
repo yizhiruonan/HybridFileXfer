@@ -31,6 +31,65 @@ extern "system" {
         pv_attribute: *mut std::ffi::c_void,
         cb_attribute: u32,
     ) -> i32;
+    fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        dw_attribute: u32,
+        pv_attribute: *const std::ffi::c_void,
+        cb_attribute: u32,
+    ) -> i32;
+}
+
+/// 让 Windows 自己画的**标题栏**也进深色。
+///
+/// 为什么需要：标题栏（含最小化/关闭按钮）是 DWM 画的，既不归 Slint 管，也读不到我们的
+/// HfxTheme —— 应用强制深色而系统是浅色时，会得到"深色界面 + 一条白标题栏"。
+/// DWMWA_USE_IMMERSIVE_DARK_MODE = 20（Win10 20H1 之前是 19），两个都试一下。
+pub fn set_titlebar_dark(hwnd: HwndVal, dark: bool) {
+    let value: i32 = if dark { 1 } else { 0 };
+    let ptr = &value as *const i32 as *const std::ffi::c_void;
+    unsafe {
+        if DwmSetWindowAttribute(hwnd as HWND, 20, ptr, 4) != 0 {
+            DwmSetWindowAttribute(hwnd as HWND, 19, ptr, 4);
+        }
+    }
+}
+
+/// 给「Windows 自己画的标题栏」上色（Win11 的 DWMWA_CAPTION_COLOR）。
+///
+/// 为什么要它：上面那个 `set_titlebar_dark` 只决定标题栏用**深色的系统色**还是
+/// **浅色的系统色**，具体是哪种灰由系统说了算 —— 浅色模式下就是纯白 #FFFFFF，
+/// 而我们的窗口正文是 Win11 基色 #F3F3F3，并排放着就是「灰底 + 一条白标题栏」，
+/// 用户一眼就看见那道白条（2026-12-01 用户原话：「窗口标题和背景色同色」）。
+/// 要让两者同色只能自己指定。
+///
+/// 属性号：DWMWA_BORDER_COLOR = 34，DWMWA_CAPTION_COLOR = 35（Win11 22000+）。
+/// **老系统（Win10）上这两个属性会返回失败**：静默跳过，标题栏保持系统默认，
+/// 绝不因为一个美化把开窗流程搞崩。
+///
+/// 注意 DWM 收的是 COLORREF：0x00BBGGRR（低字节是 R），和 0xRRGGBB 正好反着 ——
+/// 直接传 RGB 会得到蓝红互换的标题栏（#F3F3F3 / #202020 这种灰看不出，
+/// 换成有彩色就立刻露馅），所以这里按 COLORREF 拼。
+pub fn set_caption_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
+    let color: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+    let ptr = &color as *const u32 as *const std::ffi::c_void;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 35, ptr, 4);
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+    }
+}
+
+/// 只给窗口**外沿**上色（DWMWA_BORDER_COLOR = 34，Win11 22000+）。
+///
+/// 为什么要单独一条：用户 12-05 要求「标题栏和窗口背景同色 + 消除接缝」。
+/// Slint 的 Rectangle 只能四边同宽（1.18 没有 border-top-width），自己画就必然
+/// 在标题栏和正文之间留一道 1px；于是正文那圈边框整个去掉，改由 DWM 画窗口外沿 ——
+/// 外沿在窗口最外侧，不会插在标题栏和正文中间。
+pub fn set_border_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
+    let color: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+    let ptr = &color as *const u32 as *const std::ffi::c_void;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+    }
 }
 
 // windows-sys 0.59 没有导出 RegisterClassW，自己声明

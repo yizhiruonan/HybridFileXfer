@@ -223,7 +223,22 @@ pub fn encode_abort(err: PairError) -> Vec<u8> {
 /// "忽略未知消息"——那会给"两边版本不一致但都不报错"留后门）。
 pub fn read_message<R: Read>(r: &mut R) -> PairResult<Incoming> {
     let mut tag = [0u8; 1];
-    r.read_exact(&mut tag)?;
+    if let Err(e) = r.read_exact(&mut tag) {
+        // 真机上「等了 N 秒然后配对失败」必须能分清是**谁先动的手**，而 PairError 里
+        // 存不下这个区别（`Io.code()` 恒为 0，日志上只剩「错误码 0」）：
+        //   * UnexpectedEof / ConnectionReset / ConnectionAborted → **对端**关了连接
+        //     （平板的配对等待到点、或它 abort 了）；
+        //   * WouldBlock / TimedOut → 本机预算到点（会折成 PairError::Timeout）。
+        // 所以在这**折叠之前**把原始 io::Error 说出来。读 tag 这一步失败，就是
+        // 「对端一个字节都没给」—— 真机上那 20.0 秒正是卡在这里。
+        crate::log::info(&format!(
+            "配对：读对端消息头失败 —— kind={:?} raw={:?} msg={}（本机这一档的预算见上一条『…预算…』）",
+            e.kind(),
+            e.raw_os_error(),
+            e
+        ));
+        return Err(PairError::from(e));
+    }
     // Tap 只记录 body 的字节：tag 已经在上面单独吃掉了，所以不放进 raw。
     let mut tap = Tap::new(r);
     match tag[0] {
@@ -574,6 +589,18 @@ mod tests {
             let err = read_message(&mut &full[..cut]).unwrap_err();
             assert_eq!(err, PairError::Io, "截断到 {} 字节应该是 Io（对端断了）", cut);
         }
+    }
+
+    /// 对端**一个字节都不给**就关连接（真机上正好 20.0 秒那次）：必须折成 `Io`，而不是
+    /// `Timeout`。这条映射是判断「谁先动的手」的唯一依据 —— 真机上已经因此误判过一次，
+    /// 把平板的等待到点当成了电脑的读超时。走这条路径时也会打一行
+    /// `配对：读对端消息头失败 —— kind=… raw=…`，那是下一轮真机的判据。
+    #[test]
+    fn silent_close_is_io_not_timeout() {
+        let empty: &[u8] = &[];
+        let err = read_message(&mut &empty[..]).unwrap_err();
+        assert_eq!(err, PairError::Io, "对端静默关闭 = Io（读取错误），不是本机超时");
+        assert_ne!(err, PairError::Timeout, "折成 Timeout 就会冤枉本机预算");
     }
 
     /// proto 版本不一致 → Version（给用户的话是"两端消息格式不一致，请升级"）。

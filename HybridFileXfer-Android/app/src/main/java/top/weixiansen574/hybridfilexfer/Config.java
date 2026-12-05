@@ -128,15 +128,55 @@ public class Config {
     }
 
     /**
-     * 主题模式，对应 Miuix 0.9 的 ColorSchemeMode 枚举序号：
-     * 0 跟随系统 / 1 浅色 / 2 深色 / 3 Monet（跟随系统）/ 4 Monet（浅色）/ 5 Monet（深色）
+     * 主题的明暗三档：0 跟随系统 / 1 浅色 / 2 深色。下标直接对应下拉里的三项，也对应
+     * Miuix [ColorSchemeMode] 的头三项（System / Light / Dark）。
+     *
+     * <p>3/4/5 是 3.1.0 里 Miuix 的 Monet 三档。现在"风格"单独成了一个维度（MIUIX / Material 3），
+     * Monet 挪去当 Material 3 风格下的一个开关，明暗维度只留三档。**老配置读到 3/4/5 一律落到
+     * 「深色」**：既不会读出越界下标，也不会把老用户丢回"跟随系统"变个样子 —— 不炸配置比语义整齐重要。
      */
     public int getThemeMode() {
-        return preferences.getInt("theme_mode", 0);
+        int mode = preferences.getInt("theme_mode", 0);
+        if (mode >= 3) {
+            return 2;
+        }
+        return mode < 0 ? 0 : mode;
     }
 
     public void setThemeMode(int mode) {
-        preferences.edit().putInt("theme_mode", Math.max(0, Math.min(5, mode))).apply();
+        preferences.edit().putInt("theme_mode", Math.max(0, Math.min(2, mode))).apply();
+    }
+
+    /**
+     * 界面风格（和上面的明暗是**两个独立维度**）：0 = MIUIX（默认，升级后视觉与 3.7 完全一致）/ 1 = Material 3。
+     *
+     * <p>单独存一个键，是因为"换风格"和"换明暗"要能各自记住：用户可能想要 Material 3 + 深色，
+     * 下次冷启动还得是 Material 3 + 深色。读的时候不认识的值一律当 0（MIUIX），
+     * 老配置里没有这个键 → getInt 默认 0 → 老用户升级后还是原来的 MIUIX。
+     */
+    public int getUiStyle() {
+        return preferences.getInt("ui_style", 0) == 1 ? 1 : 0;
+    }
+
+    public void setUiStyle(int style) {
+        preferences.edit().putInt("ui_style", style == 1 ? 1 : 0).apply();
+    }
+
+    /**
+     * 动态取色（Material You）：默认**关**。
+     *
+     * <p>默认关的理由：这个界面是"信息型"的（大量文字、状态、进度），品牌色统一比个性化重要；
+     * 而且默认开会让截图/演示不可复现（颜色取决于设备壁纸）。用户想要个性化自己开。
+     *
+     * <p>只在 {@link #getUiStyle()} == 1（Material 3）时有意义，MIUIX 分支不看这个值。
+     * Android 12（API 31）以下没有系统取色接口，读到了也只会走固定色板。
+     */
+    public boolean getDynamicColor() {
+        return preferences.getBoolean("dynamic_color", false);
+    }
+
+    public void setDynamicColor(boolean enabled) {
+        preferences.edit().putBoolean("dynamic_color", enabled).apply();
     }
 
     /** 限速（MB/s），0 表示不限速 */

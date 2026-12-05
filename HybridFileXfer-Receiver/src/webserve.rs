@@ -89,6 +89,108 @@ fn is_allowed(ip: IpAddr) -> bool {
     }
 }
 
+
+// ───────────────────────── 扫码配对（/qr） ─────────────────────────
+
+/// 二维码窗口开着时挂的一次性邀请：手机扫码后带着它来报到，用完即失效。
+#[derive(Debug)]
+struct Invite {
+    token: String,
+    expires: std::time::Instant,
+    used: bool,
+}
+
+static INVITE: OnceLock<Mutex<Option<Invite>>> = OnceLock::new();
+
+/// 失败的令牌尝试计数（限速用）：窗口开始时间 + 次数。
+static QR_FAILS: OnceLock<Mutex<(std::time::Instant, u32)>> = OnceLock::new();
+
+fn invite_slot() -> &'static Mutex<Option<Invite>> {
+    INVITE.get_or_init(|| Mutex::new(None))
+}
+
+/// 手机报到之后要回调的那个函数（GUI 里负责「去连这台手机」）。
+type QrHook = Box<dyn Fn(IpAddr, u16) + Send + Sync>;
+static QR_HOOK: OnceLock<QrHook> = OnceLock::new();
+
+/// 由 GUI 在启动时注册：扫码报到成功后，用这个回调去发起连接。
+/// 重复注册会被忽略（第一次生效）。
+pub fn set_qr_hook(hook: QrHook) {
+    let _ = QR_HOOK.set(hook);
+}
+
+/// 挂上一枚新邀请（GUI 显示二维码时调用）。旧的会被顶掉。
+pub fn arm_invite(token: String, ttl: std::time::Duration) {
+    if let Ok(mut slot) = invite_slot().lock() {
+        *slot = Some(Invite {
+            token,
+            expires: std::time::Instant::now() + ttl,
+            used: false,
+        });
+    }
+}
+
+/// 撤掉邀请（GUI 关掉二维码窗口时调用）。
+pub fn disarm_invite() {
+    if let Ok(mut slot) = invite_slot().lock() {
+        *slot = None;
+    }
+}
+
+/// 定长比较，别用 == 提前返回（时间侧信道，虽然局域网里意义不大，但没成本）
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// 校验令牌：正确 + 未过期 + 没用过。通过时把邀请标成已用（一次性）。
+///
+/// 抽成纯函数是为了不起网络就能测：过期、重放、瞎猜三条都在这层验。
+fn verify_invite(invite: &mut Invite, token: &str, now: std::time::Instant) -> Result<(), &'static str> {
+    if now >= invite.expires {
+        return Err("二维码已过期，请在电脑上重新打开扫码窗口");
+    }
+    if invite.used {
+        return Err("这枚二维码已经被用过了");
+    }
+    if !ct_eq(&invite.token, token) {
+        return Err("二维码里的令牌不对");
+    }
+    invite.used = true;
+    Ok(())
+}
+
+/// 限速：一分钟内最多 10 次失败，超了就一律拒（挡住拿令牌瞎试）。
+fn qr_fail_allowed(now: std::time::Instant) -> bool {
+    let slot = QR_FAILS.get_or_init(|| Mutex::new((now, 0)));
+    match slot.lock() {
+        Ok(mut guard) => {
+            if now.duration_since(guard.0) >= std::time::Duration::from_secs(60) {
+                *guard = (now, 0);
+            }
+            guard.1 < 10
+        }
+        Err(_) => false,
+    }
+}
+
+fn note_qr_failure(now: std::time::Instant) {
+    let slot = QR_FAILS.get_or_init(|| Mutex::new((now, 0)));
+    if let Ok(mut guard) = slot.lock() {
+        if now.duration_since(guard.0) >= std::time::Duration::from_secs(60) {
+            *guard = (now, 1);
+        } else {
+            guard.1 += 1;
+        }
+    }
+}
+
 /// 初始化并启动浏览接口（重复调用只启动一次）。
 pub fn init(dir: &PathBuf) {
     if DIR.get().is_some() {
@@ -128,13 +230,120 @@ pub fn current_dir() -> SharedDir {
     DIR.get_or_init(|| SharedDir::new(PathBuf::from("."))).clone()
 }
 
+/// 把请求头读完（我们只用请求行，但必须消费掉，否则客户端会以为我们没收到）。
+fn consume_headers<R: BufRead>(reader: &mut R) -> std::io::Result<()> {
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn reply(mut stream: TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.as_bytes().len(),
+        body
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+/// `GET /qr?t=<令牌>&pp=<手机监听端口>`：手机扫到二维码后拿它来报到。
+///
+/// 成功之后**不是**手机连电脑，而是电脑按报到的源 IP 反向去连手机的 5740 ——
+/// 传输协议里手机始终是服务端，扫码只是省掉「找 IP」这一步。
+///
+/// 鉴权只有这枚一次性令牌（不看来源 IP）：所以它短命（默认 5 分钟）、一次性、
+/// 失败还限速。配对与加密开着的时候，报到之后照样要走 6 位码确认，这里绕不过去。
+fn handle_qr(stream: TcpStream, peer: Option<IpAddr>, target: &str) -> std::io::Result<()> {
+    let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
+    let param = |key: &str| {
+        query
+            .split('&')
+            .find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
+            .map(|v| v.to_string())
+    };
+    let now = std::time::Instant::now();
+    let Some(ip) = peer else {
+        reply(stream, "400 Bad Request", "E\tno peer address");
+        return Ok(());
+    };
+    if !qr_fail_allowed(now) {
+        log::warn(&format!("扫码配对：{} 连续输错太多次，先拒一会儿", ip));
+        reply(stream, "429 Too Many Requests", "E\ttoo many attempts");
+        return Ok(());
+    }
+    let Some(token) = param("t") else {
+        note_qr_failure(now);
+        reply(stream, "400 Bad Request", "E\tmissing token");
+        return Ok(());
+    };
+    let phone_port: u16 = match param("pp").and_then(|v| v.parse().ok()) {
+        Some(port) if port != 0 => port,
+        _ => {
+            note_qr_failure(now);
+            reply(stream, "400 Bad Request", "E\tmissing phone port");
+            return Ok(());
+        }
+    };
+    let verdict = match invite_slot().lock() {
+        Ok(mut slot) => match slot.as_mut() {
+            Some(invite) => verify_invite(invite, &token, now),
+            None => Err("电脑上没有打开扫码窗口"),
+        },
+        Err(_) => Err("电脑上状态异常"),
+    };
+    match verdict {
+        Ok(()) => {
+            log::info(&format!(
+                "扫码配对：{} 报到（手机监听 {}），电脑这就去连它",
+                ip, phone_port
+            ));
+            // 邀请是一次性的：verify_invite 已经把它标成 used，这里**不撤**（不置 None）——
+            // 留着才能对重放的人说清楚「这枚二维码已经被用过了」，而不是含糊的「没打开扫码窗口」。
+            if let Some(hook) = QR_HOOK.get() {
+                hook(ip, phone_port);
+            } else {
+                log::warn("扫码配对：界面没有登记连接回调，报到成功但不会自动连");
+            }
+            reply(stream, "200 OK", "OK\tconnecting");
+        }
+        Err(reason) => {
+            note_qr_failure(now);
+            log::warn(&format!("扫码配对：{} 报到被拒（{}）", ip, reason));
+            reply(stream, "403 Forbidden", &format!("E\t{reason}"));
+        }
+    }
+    Ok(())
+}
+
 fn handle(mut stream: TcpStream, dir: &SharedDir) -> std::io::Result<()> {
     // 来源检查放在最前面：连请求行都不读，避免被当成可探测的接口。
     //
     // 为什么要有这一步：5742 绑在 0.0.0.0 上、没有鉴权，/set 还能改接收目录 ——
     // 同一 Wi-Fi 下任何人都能把接收目录指到自启动目录，再走 5740 推文件进去。
     // 只放行「刚才真的跟我们建立过控制连接的那台手机」。
+    // 请求行先读出来：/qr（扫码报到）靠令牌鉴权，不走来源 IP 白名单，
+    // 所以得先看得到路径，再决定后面要不要过白名单那道门。
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut request = String::new();
+    if reader.read_line(&mut request)? == 0 {
+        return Ok(());
+    }
+    let qr_target = request
+        .split_whitespace()
+        .nth(1)
+        .filter(|t| *t == "/qr" || t.starts_with("/qr?"))
+        .map(|t| t.to_string());
     let peer = stream.peer_addr().map(|addr| addr.ip()).ok();
+    if let Some(target) = qr_target {
+        consume_headers(&mut reader)?;
+        return handle_qr(stream, peer, &target);
+    }
     match peer {
         Some(ip) if is_allowed(ip) => {}
         other => {
@@ -155,18 +364,7 @@ fn handle(mut stream: TcpStream, dir: &SharedDir) -> std::io::Result<()> {
             return Ok(());
         }
     }
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut request = String::new();
-    if reader.read_line(&mut request)? == 0 {
-        return Ok(());
-    }
-    loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 || line == "\r\n" {
-            break;
-        }
-    }
+    consume_headers(&mut reader)?;
     let mut parts = request.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
@@ -348,4 +546,74 @@ fn url_decode(input: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn fresh_invite(token: &str, ttl: Duration) -> Invite {
+        Invite {
+            token: token.to_string(),
+            expires: Instant::now() + ttl,
+            used: false,
+        }
+    }
+
+    #[test]
+    fn right_token_works_exactly_once() {
+        let mut invite = fresh_invite("ABCD2345", Duration::from_secs(300));
+        let now = Instant::now();
+        assert!(verify_invite(&mut invite, "ABCD2345", now).is_ok());
+        // 一次性：同一枚二维码不能被第二台手机重放
+        assert_eq!(
+            verify_invite(&mut invite, "ABCD2345", now),
+            Err("这枚二维码已经被用过了")
+        );
+    }
+
+    #[test]
+    fn wrong_or_expired_token_is_rejected() {
+        let mut invite = fresh_invite("ABCD2345", Duration::from_secs(300));
+        let now = Instant::now();
+        assert_eq!(
+            verify_invite(&mut invite, "ZZZZ9999", now),
+            Err("二维码里的令牌不对")
+        );
+        assert!(!invite.used, "输错不该把邀请作废");
+
+        let mut stale = fresh_invite("ABCD2345", Duration::from_secs(1));
+        let later = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            verify_invite(&mut stale, "ABCD2345", later),
+            Err("二维码已过期，请在电脑上重新打开扫码窗口")
+        );
+    }
+
+    #[test]
+    fn ct_eq_is_a_plain_equality() {
+        assert!(ct_eq("ABCD2345", "ABCD2345"));
+        assert!(!ct_eq("ABCD2345", "ABCD2346"));
+        assert!(!ct_eq("ABCD2345", "ABCD234"));
+        assert!(!ct_eq("", "A"));
+    }
+
+    #[test]
+    fn ten_bad_tokens_per_minute_then_blocked() {
+        // 全局状态：先把窗口重置成一个新周期
+        let start = Instant::now();
+        {
+            let slot = QR_FAILS.get_or_init(|| Mutex::new((start, 0)));
+            let mut guard = slot.lock().unwrap();
+            *guard = (start, 0);
+        }
+        assert!(qr_fail_allowed(start));
+        for i in 0..10 {
+            note_qr_failure(start + Duration::from_millis(i));
+        }
+        assert!(!qr_fail_allowed(start + Duration::from_secs(1)), "10 次之后必须挡");
+        // 过了一分钟窗口重置
+        assert!(qr_fail_allowed(start + Duration::from_secs(61)));
+    }
 }

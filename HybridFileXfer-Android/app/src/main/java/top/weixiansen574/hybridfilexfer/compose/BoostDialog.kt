@@ -23,7 +23,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -37,13 +36,23 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.weixiansen574.hybridfilexfer.NetInterfaces
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.hfxDialogShape
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 /**
  * 「榨干 IO」引导。
@@ -145,12 +154,11 @@ private fun runShell(cmd: String): Boolean = runSu(cmd) || runShizuku(cmd)
  * <p>弹窗要照着这个结果说人话：有权限就说「已用 ROOT 自动打开」，没有就说「只能手动开」。
  * 探测本身会起一个 su 进程（没 root 时会等到 4 秒超时），所以**只能在 IO 线程调**。
  */
-private fun detectPrivilege(): String? = when {
+private fun detectPrivilege(): String? {
     // 复用 PrivCheck（设置页那行「ROOT 已授权 / 未授权」用的就是它）：
-    // 它带 30 秒缓存，不会因为弹窗一来就再弹一次 SukiSU 授权框
-    PrivCheck.rootStatus() == "已授权" || PrivCheck.rootStatus() == "等待授权" -> "ROOT"
-    PrivCheck.shizukuStatus() == "已授权" -> "Shizuku（ADB）"
-    else -> null
+    // 它带 30 秒缓存，不会因为弹窗一来就再弹一次 SukiSU 授权框。
+    // 状态字符串翻成人话这一步放在 BoostPrivilege 里，好在单测里直接断言
+    return BoostPrivilege.of(PrivCheck.rootStatus(), PrivCheck.shizukuStatus())
 }
 
 private fun buildSlots(): List<BoostSlot> = listOf(
@@ -205,9 +213,9 @@ internal fun boostHasRoom(ctx: Context): Boolean = buildSlots().any { !it.ready(
 
 /**
  * @param autoBoost 是用户特意点进来的（设置 →「榨干 IO」）还是主页自己冒出来的。
- *   特意点进来的就**直接开**：有 ROOT / Shizuku 权限时缺的链路立刻推一遍，不再让用户点第二次；
- *   主页自动弹的那次不自动开 —— 用户可能故意关着 Wi-Fi，每次启动都给他打开就太横了，
- *   那种情况下弹窗里给一颗「一键开启」按钮，点了才动。
+ *   两个入口**都**要用户点「确定」才去动系统开关 —— 弹窗出现、探到 ROOT 权限、
+ *   授权回调、界面重建都不算确认（判据在 BoostOpenGate 里，见它的单测）。
+ *   这个参数只影响那句提示的措辞，不放行任何东西。
  */
 @Composable
 internal fun BoostDialog(
@@ -220,8 +228,7 @@ internal fun BoostDialog(
         return
     }
     val ctx = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     // 每秒重新探一次网卡：用户从设置页回来，这里自己就更新了
     var tick by remember { mutableIntStateOf(0) }
     LaunchedEffect(Unit) {
@@ -239,27 +246,46 @@ internal fun BoostDialog(
     /**
      * 现在能用哪种高权限（"ROOT" / "Shizuku（ADB）" / null）：探测一次，整张卡片都照着它说人话。
      *
-     * <p>有权限的话**打开弹窗就自动开**，不劳用户点「确定」再一条条走：
-     * 缺的那几条先各自跑一遍 [BoostSlot.kick]（svc wifi enable / svc usb setFunctions rndis,adb …），
-     * 再复探网卡；开好的在列表里打 ✓ 并注明「已用 ROOT 自动打开」，没开成的退回手动引导。
+     * <p>探测本身不开通道：要不要跑 [BoostSlot.kick]（svc wifi enable / svc usb setFunctions rndis,adb …）
+     * 只由 [gate] 说了算，这里只负责把「确定」和探测结果喂给它。
      */
     var privilege by remember { mutableStateOf<String?>(null) }
     var probing by remember { mutableStateOf(true) }
     /** 每条链路自动打开的结果（key → 复探后是否真的起来了） */
     var autoResult by remember { mutableStateOf<Map<String, Boolean>>(emptyMap()) }
     var autoRan by remember { mutableStateOf(false) }
-    /** 要不要跑那遍「高权限自动打开」（特意点进来 = 直接跑；主页自动弹 = 等用户点按钮） */
-    var autoRequested by remember { mutableStateOf(false) }
+    /**
+     * 确认闸门：自动开通道的唯一放行条件（判据在 BoostOpenGate 里，单测直接覆盖）。
+     *
+     * <p>用 remember 而不是 rememberSaveable：Activity 重建 / 界面恢复后一律回到「没确认过」，
+     * 重建既不会重复开一遍，也不能把「没点确定」变成「点过了」。
+     */
+    val gate = remember { BoostOpenGate() }
+    /** 点「确定」之后 +1：这是触发自动开通道的唯一信号（0 = 还没确认） */
+    var openToken by remember { mutableIntStateOf(0) }
+    /**
+     * 关掉弹窗（取消 / 返回 / 点弹窗外 / 「稍后」/「好」）：先把闸门关死再交给调用方。
+     *
+     * <p>关窗不等于关掉已经发出的 su，所以确认和还没领走的许可都要在这里作废 ——
+     * 用户点过「确定」又马上关窗时，那遍自动开也不能再跑。
+     */
+    val closeDialog: () -> Unit = {
+        gate.dismiss()
+        onDismiss()
+    }
     LaunchedEffect(Unit) {
         val level = withContext(Dispatchers.IO) { detectPrivilege() }
         privilege = level
         probing = false
-        if (level != null && autoBoost) {
-            autoRequested = true
-        }
+        // 弹窗出现只是「出现」：闸门把它记成入口来源，不当确认
+        gate.onShown(autoBoost)
     }
-    LaunchedEffect(autoRequested, probing, privilege) {
-        if (!autoRequested || probing || privilege == null || autoRan) {
+    // 自动开通道：只有闸门给了这一次性许可，才会真的去跑 su / adb
+    LaunchedEffect(openToken, probing, privilege) {
+        if (probing) {
+            return@LaunchedEffect
+        }
+        if (!gate.acquireOpenPermit(privilege)) {
             return@LaunchedEffect
         }
         // 只自动推「还缺、并且写了 kick」的那几条（USB 数据线没插就什么也做不了）
@@ -290,15 +316,15 @@ internal fun BoostDialog(
         }
     }
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = closeDialog,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
     ) {
         androidx.compose.foundation.layout.Box(
-            modifier = Modifier.fillMaxSize().background(Color.Transparent).clickable { onDismiss() },
+            modifier = Modifier.fillMaxSize().background(Color.Transparent).clickable { closeDialog() },
             contentAlignment = Alignment.Center,
         ) {
             Column(
-                modifier = Modifier.width(330.dp).clip(RoundedCornerShape(24.dp))
+                modifier = Modifier.width(330.dp).clip(hfxDialogShape())
                     .background(colorScheme.surfaceContainer).clickable { }
                     .verticalScroll(rememberScrollState())
                     .padding(20.dp),
@@ -322,23 +348,16 @@ internal fun BoostDialog(
                             privilege == null ->
                                 "没有 ROOT / Shizuku 权限：下面这些只能手动开。" +
                                     "想一键自动开，就把设置 →「连接模式」换成 ROOT 或 ADB 再来一次。"
-                            autoRan -> "已检测到 " + privilege + " 权限：缺的链路已经自动开过一遍了，开好的下面打了 ✓。"
-                            else -> "已检测到 " + privilege + " 权限：点下面的「一键开启」，缺的这几条直接帮你打开" +
-                                "（会动系统开关：Wi-Fi、USB 调试开关等）。"
+                            autoRan -> "已检测到 " + privilege + " 权限：缺的链路已经按你点的「确定」开过一遍了，开好的下面打了 ✓。"
+                            autoBoost -> "已检测到 " + privilege + " 权限：点「确定」就照办 —— 缺的这几条直接帮你打开" +
+                                "（会动系统开关：Wi-Fi、USB 调试开关等）；不点就什么都不动。"
+                            else -> "已检测到 " + privilege + " 权限：点「确定」我才动手，帮你把缺的这几条打开" +
+                                "（会动系统开关：Wi-Fi、USB 调试开关等）；不点、或者关掉这个弹窗，都一点都不动。"
                         },
                         fontSize = 11.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = 6.dp),
                     )
-                    // 主页自动弹的那次不擅自改系统开关，给一颗按钮让用户自己按
-                    if (privilege != null && !autoRan && missing.isNotEmpty()) {
-                        Button(
-                            onClick = { autoRequested = true },
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                        ) {
-                            Text("用 " + privilege + " 一键开启")
-                        }
-                    }
                 }
                 Spacer(Modifier.height(12.dp))
                 if (!guiding) {
@@ -386,12 +405,16 @@ internal fun BoostDialog(
                         modifier = Modifier.padding(top = 6.dp),
                     )
                     // 到这一条就先用 root / adb 试一遍（试过就不重复试）；
-                    // su 会阻塞几秒，必须丢到 IO 线程，否则主线程卡住会 ANR
+                    // su 会阻塞几秒，必须丢到 IO 线程，否则主线程卡住会 ANR。
+                    // 两条前置：确认过（闸门）+ 权限真的到手 —— 没权限就别起 su，
+                    // 否则跑出一条 su 就等于又冒一个 SukiSU 授权框，绕回了「没确认也动系统开关」
                     LaunchedEffect(index) {
                         if (!kicked) {
                             kicked = true
                             val slot = missing.getOrNull(index)
-                            withContext(Dispatchers.IO) { slot?.kick?.invoke() }
+                            if (gate.hasConfirmed() && privilege != null) {
+                                withContext(Dispatchers.IO) { slot?.kick?.invoke() }
+                            }
                             tick++
                         }
                     }
@@ -421,7 +444,7 @@ internal fun BoostDialog(
                         modifier = Modifier.padding(top = 6.dp),
                     )
                     Row(modifier = Modifier.fillMaxWidth().padding(top = 14.dp)) {
-                        Button(onClick = onDismiss, modifier = Modifier.weight(1f)) { Text("好") }
+                        Button(onClick = closeDialog, modifier = Modifier.weight(1f)) { Text("好") }
                     }
                 }
                 if (!guiding) {
@@ -431,21 +454,15 @@ internal fun BoostDialog(
                     ) {
                         // 「不再提示」单独放一行：325dp 宽度里三个按钮挤在一起，
                         // 「不再提示」四个字会被压成两行，看着别扭
-                        TextButton(text = "稍后", onClick = onDismiss, modifier = Modifier.weight(1f))
+                        TextButton(text = "稍后", onClick = closeDialog, modifier = Modifier.weight(1f))
                         Button(
                             onClick = {
                                 guiding = true
                                 index = 0
                                 kicked = true
-                                // 高权限那一遍在弹窗打开时就跑过了（见上面的 LaunchedEffect）；
+                                // 高权限那一遍由上面那个 LaunchedEffect 跑（闸门放行才跑）；
                                 // 没有权限 / 自动没开成的，这里只负责逐条领去系统设置手动开
-                                if (!autoRan) {
-                                    val todo = missing
-                                    scope.launch {
-                                        withContext(Dispatchers.IO) { todo.forEach { it.kick?.invoke() } }
-                                        tick++
-                                    }
-                                }
+                                if (gate.confirm()) openToken += 1
                             },
                             modifier = Modifier.weight(1f),
                         ) {
@@ -454,7 +471,10 @@ internal fun BoostDialog(
                     }
                     TextButton(
                         text = "不再提示",
-                        onClick = onDismissForever,
+                        onClick = {
+                            gate.dismiss()
+                            onDismissForever()
+                        },
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
                     )
                 }
@@ -462,3 +482,4 @@ internal fun BoostDialog(
         }
     }
 }
+

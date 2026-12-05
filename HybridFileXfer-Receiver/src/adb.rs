@@ -1,7 +1,9 @@
 //! Thin wrapper around the adb command line tool.
 
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -121,7 +123,59 @@ impl Adb {
                 state: state.to_string(),
             });
         }
-        Ok(devices)
+        Ok(self.dedupe_transports(devices))
+    }
+
+    /// 同一台手机在「无线调试」下会同时列出**两条** adb 通道：
+    ///
+    /// ```text
+    /// 192.168.3.119:41531                                ← adb connect 建的那条
+    /// adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp  ← mDNS 自动发现那条
+    /// ```
+    ///
+    /// 两条都是 `device` 状态。按 serial 当设备就会同一台手机连两次：
+    /// 一条连得上，另一条永远停在「等待连接」。2026-12-05 15:2x 实测 ——
+    /// 手机开无线调试后界面显示「已连接的设备 3 台」（平板 1 + 手机 2）。
+    ///
+    /// 这里按 `ro.serialno`（物理序列号，换通道不变）归并，一台设备只留一条：
+    /// 优先 USB（不带冒号），其次 `IP:端口`，最后 mDNS 名。
+    fn dedupe_transports(&self, devices: Vec<Device>) -> Vec<Device> {
+        if devices.len() < 2 {
+            return devices;
+        }
+        let mut ids: HashMap<String, String> = HashMap::new();
+        for device in &devices {
+            if device.state != "device" {
+                continue;
+            }
+            if let Some(id) = self.serial_no(&device.serial) {
+                ids.insert(device.serial.clone(), id);
+            }
+        }
+        dedupe_by_identity(devices, &ids)
+    }
+
+    /// 问一次物理序列号（只读 getprop）。同一 serial 一辈子不会变，问过就缓存。
+    fn serial_no(&self, serial: &str) -> Option<String> {
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(hit) = cache.lock().ok().and_then(|m| m.get(serial).cloned()) {
+            return Some(hit);
+        }
+        let mut cmd = self.command();
+        cmd.arg("-s").arg(serial).arg("shell").arg("getprop").arg("ro.serialno");
+        let out = run(&mut cmd, Duration::from_secs(10)).ok()?;
+        if !out.success {
+            return None;
+        }
+        let id = out.stdout.trim().to_string();
+        if id.is_empty() {
+            return None;
+        }
+        if let Ok(mut m) = cache.lock() {
+            m.insert(serial.to_string(), id.clone());
+        }
+        Some(id)
     }
 
     /// 本机 <local_port> → 手机 <remote_port>（多设备时每台用不同的本机端口）
@@ -330,6 +384,54 @@ fn command_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 通道优先级：USB(0) < IP:端口(1) < mDNS 服务名(2)，越小越优先。
+fn transport_rank(serial: &str) -> u8 {
+    if serial.starts_with("adb-") && serial.contains("_adb-tls-") {
+        2
+    } else if serial.contains(':') {
+        1
+    } else {
+        0
+    }
+}
+
+/// 按「物理身份」（ro.serialno）把同一台设备的多条 adb 通道并成一条。
+///
+/// `ids` 里没有的 serial（getprop 失败 / 设备没就绪）原样保留 —— 宁可多显示一条，
+/// 也不能因为问不到序列号就把能用的设备丢掉。
+fn dedupe_by_identity(devices: Vec<Device>, ids: &HashMap<String, String>) -> Vec<Device> {
+    // 每组（同一物理设备）留下 rank 最小的那条
+    let mut best: HashMap<&str, usize> = HashMap::new();
+    for (index, device) in devices.iter().enumerate() {
+        let Some(id) = ids.get(&device.serial) else {
+            continue;
+        };
+        match best.get(id.as_str()) {
+            Some(&current)
+                if transport_rank(&devices[current].serial) <= transport_rank(&device.serial) => {}
+            _ => {
+                best.insert(id.as_str(), index);
+            }
+        }
+    }
+    if best.is_empty() {
+        return devices;
+    }
+    let keep: std::collections::HashSet<usize> = best.values().copied().collect();
+    let mut merged = Vec::with_capacity(devices.len());
+    for (index, device) in devices.into_iter().enumerate() {
+        let drop_it = match ids.get(&device.serial) {
+            Some(_) => !keep.contains(&index),
+            None => false,
+        };
+        if drop_it {
+            continue;
+        }
+        merged.push(device);
+    }
+    merged
+}
+
 /// 多设备：返回所有就绪设备（可按 serial 过滤），最多 `limit` 台
 pub fn pick_devices<'a>(
     devices: &'a [Device],
@@ -365,5 +467,81 @@ pub fn pick_device<'a>(devices: &'a [Device], wanted: Option<&str>) -> Result<&'
         0 => Err("no authorized device".to_string()),
         1 => Ok(ready[0]),
         _ => Err("more than one device connected, please set \"device\" in config.ini".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod dedupe_tests {
+    use super::*;
+
+    fn dev(serial: &str, state: &str) -> Device {
+        Device {
+            serial: serial.to_string(),
+            state: state.to_string(),
+        }
+    }
+
+    fn ids(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(serial, id)| (serial.to_string(), id.to_string()))
+            .collect()
+    }
+
+    fn serials(devices: &[Device]) -> Vec<String> {
+        devices.iter().map(|d| d.serial.clone()).collect()
+    }
+
+    /// 真机现场：无线调试时同一台手机两条通道，界面显示成两台。
+    #[test]
+    fn same_phone_two_transports_collapses_to_one() {
+        let devices = vec![
+            dev("192.168.3.119:41531", "device"),
+            dev("adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp", "device"),
+        ];
+        let ids = ids(&[
+            ("192.168.3.119:41531", "HUHES8F6TO5X69H6"),
+            ("adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp", "HUHES8F6TO5X69H6"),
+        ]);
+        let out = dedupe_by_identity(devices, &ids);
+        assert_eq!(serials(&out), vec!["192.168.3.119:41531"]);
+    }
+
+    /// 优先 USB：USB 那条永远最先连上，也不用担心 IP 变了。
+    #[test]
+    fn usb_wins_over_ip_and_mdns() {
+        let devices = vec![
+            dev("adb-XXX._adb-tls-connect._tcp", "device"),
+            dev("192.168.3.119:41531", "device"),
+            dev("a6eb08a5", "device"),
+        ];
+        let ids = ids(&[
+            ("adb-XXX._adb-tls-connect._tcp", "SAME"),
+            ("192.168.3.119:41531", "SAME"),
+            ("a6eb08a5", "SAME"),
+        ]);
+        let out = dedupe_by_identity(devices, &ids);
+        assert_eq!(serials(&out), vec!["a6eb08a5"]);
+    }
+
+    /// 两台**不同**的手机（序列号不同）不能被并掉。
+    #[test]
+    fn different_phones_are_kept() {
+        let devices = vec![dev("a6eb08a5", "device"), dev("192.168.3.119:41531", "device")];
+        let ids = ids(&[("a6eb08a5", "PAD"), ("192.168.3.119:41531", "PHONE")]);
+        let out = dedupe_by_identity(devices, &ids);
+        assert_eq!(out.len(), 2);
+    }
+
+    /// 问不到序列号（getprop 失败 / 设备没就绪）时原样保留 —— 宁可多一条也不能少一条。
+    #[test]
+    fn unknown_identity_is_never_dropped() {
+        let devices = vec![
+            dev("192.168.3.119:41531", "device"),
+            dev("adb-XXX._adb-tls-connect._tcp", "offline"),
+        ];
+        let ids = ids(&[("192.168.3.119:41531", "PHONE")]);
+        let out = dedupe_by_identity(devices, &ids);
+        assert_eq!(out.len(), 2);
     }
 }

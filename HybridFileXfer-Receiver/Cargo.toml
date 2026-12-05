@@ -2,7 +2,7 @@
 # src/bin 下的 tray_win.rs 是模块而不是独立程序
 autobins = false
 name = "hybridfilexfer-receiver"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 description = "Receiver for HybridFileXfer / 多轨快传, with a GUI"
 
@@ -28,6 +28,8 @@ ring = "0.17"
 # 更新检测：用 native-tls（走 Windows 证书库），这样系统代理/镜像证书也能校验通过
 ureq = { version = "2", features = ["json", "native-certs"] }
 serde_json = "1"
+# 二维码连接：纯 Rust 实现，不引 C 依赖（能直接编成静态 exe）
+qrcodegen = "1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -45,6 +47,11 @@ windows-sys = { version = "0.59", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
+
+# 只有测试用：把画好的位图**解码回字符串**，证明这张图是真能被扫码器认出来的二维码
+# （纯 Rust，不留 C 依赖）
+[dev-dependencies]
+rqrr = "0.9"
 
 [build-dependencies]
 slint-build = "1.18"

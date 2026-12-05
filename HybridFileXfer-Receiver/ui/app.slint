@@ -1,11 +1,151 @@
 // 多轨快传 · 电脑接收器（Slint / fluent 样式，紧凑版）
-import { Button, LineEdit, CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
+//
+// ============================================================================
+// 动效相关的两个坑（都各花了一次编译才试出来，记在这里省下一个人那两次编译）
+//
+// 1) rotation-angle 在 Slint 1.18 里是**废弃别名**。写在 Rectangle 上会报
+//    "Unknown property rotation-angle in Rectangle"；当前名字是 transform-rotation，
+//    要写 animate transform-rotation { ... } 才有效。Slint 自带的 ChevronExpander
+//    也是这么写的（widgets/common/internal-components.slint:165）。
+//
+// 2) **Path 不支持 transform**（transform-rotation / scale 都不认，报 Unknown property）。
+//    要让箭头转起来，得在 Path 外面套一层空的 Rectangle，把 transform-rotation 与
+//    animate 写在那层上，Path 用 width/height: parent.width/parent.height 填满它。
+//    10x6 的框转 180° 正好把 ▼ 变成 ▲（中心旋转）。
+// ============================================================================
+import { Button, LineEdit, CheckBox, ComboBox, ScrollView, Palette } from "std-widgets.slint";
+
+// ---------------- 主题（明暗） ----------------
+//
+// ---------------- 主题（明暗） ----------------
+//
+// 为什么要有这个 global：以前整个 ui/app.slint 里写死了 250 多处色值，浅色深色只能改代码。
+// 现在所有色值都从这里取，只有一根轴：mode = 0 跟随系统 / 1 浅色 / 2 深色（设置卡里的三档，
+// 存 config.ini，所以冷启动第一帧就是对的）。
+//
+// **色值来源：WinUI 3 的令牌，不自己调色。**
+// 取值见 WIN11-THEME.md（从 microsoft-ui-xaml 的 Common_themeresources_any.xaml 抓的），
+// 每个 property 后面标着对应的 WinUI 令牌名 —— 半年后看到 #FBFBFB 能顺着令牌查回去，
+// 而不是当成随手写的数字删掉。带 alpha 的令牌（B3FFFFFF 这种）在这里一律是**合成后的不透明值**：
+// Slint 的色值不参与混合，alpha 必须自己按底色算完（算式见文档第一节）。
+//
+// 跟随系统靠 Palette.color-scheme —— winit 后端会把它填成系统当前明暗（winitwindowadapter.rs:655），
+// 零依赖，系统换主题时实时跟着变。
+export global HfxTheme {
+    in-out property <int> mode: 0;
+
+    // 系统现在是不是深色（跟随系统时用它）
+    out property <bool> system-dark: Palette.color-scheme == ColorScheme.dark;
+
+    out property <bool> dark: mode == 1 ? false : (mode == 2 ? true : system-dark);
+
+    // ---- 文字：TextFillColor* ----
+    // 浅色下 TextFillColorPrimary 是 #E4000000（90% 黑），合成到 #F3F3F3 底上是 #1A1A1A。
+    out property <color> text: dark ? #FFFFFF : #1A1A1A;        // TextFillColorPrimary
+    out property <color> text-dim: dark ? #FFFFFF : #1A1A1A;    // TextFillColorPrimary
+    out property <color> text-deep: dark ? #FFFFFF : #1A1A1A;   // TextFillColorPrimary
+    out property <color> text-2: dark ? #CFCFCF : #5F5F5F;      // TextFillColorSecondary
+    out property <color> text-2b: dark ? #CFCFCF : #5F5F5F;     // TextFillColorSecondary
+    out property <color> text-2c: dark ? #CFCFCF : #5F5F5F;     // TextFillColorSecondary
+    out property <color> text-3: dark ? #9B9B9B : #8A8A8A;      // TextFillColorTertiary
+    out property <color> text-3b: dark ? #9B9B9B : #8A8A8A;     // TextFillColorTertiary
+    out property <color> text-3c: dark ? #9B9B9B : #8A8A8A;     // TextFillColorTertiary
+    // 描边：卡片用 CardStrokeColorDefault，输入框/按钮/进度槽用 ControlStrokeColorDefault
+    out property <color> border-strong: dark ? #3A3A3A : #E4E4E4;   // ControlStrokeColorDefault
+    out property <color> border-strong-2: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-3: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-4: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border-strong-5: dark ? #3A3A3A : #E4E4E4; // ControlStrokeColorDefault
+    out property <color> border: dark ? #262626 : #ECECEC;          // CardStrokeColorDefault
+    out property <color> border-2: dark ? #262626 : #ECECEC;        // CardStrokeColorDefault
+    out property <color> track: dark ? #3A3A3A : #E4E4E4;           // ControlStrokeColorDefault
+    out property <color> track-2: dark ? #3A3A3A : #E4E4E4;         // ControlStrokeColorDefault
+    out property <color> divider-soft: dark ? #262626 : #ECECEC;    // CardStrokeColorDefault
+    // ---- 底：SolidBackgroundFillColor* / CardBackgroundFillColorDefault ----
+    // 四档底色（Base → Secondary → Tertiary → Quarternary）是 Win11 灰阶的全部依据，
+    // sunken / sunken-2 / sunken-3 / surface-alt / page 这些历史名字都往这四档上归。
+    out property <color> sunken: dark ? #1C1C1C : #EEEEEE;      // SolidBackgroundFillColorSecondary
+    out property <color> sunken-2: dark ? #1C1C1C : #EEEEEE;    // SolidBackgroundFillColorSecondary
+    out property <color> sunken-3: dark ? #202020 : #F3F3F3;    // SolidBackgroundFillColorBase
+    // 悬停：文档只给了 100ms 的时长，没给色值；这里用 Secondary（浅）/ ControlFillColorDefault（深），
+    // 都是在上面这四档里取，不另调色。
+    out property <color> hover-2: dark ? #2E2E2E : #EEEEEE;         // SolidBackgroundFillColorSecondary
+    out property <color> hover-surface: dark ? #2E2E2E : #EEEEEE;   // SolidBackgroundFillColorSecondary
+    out property <color> page: dark ? #202020 : #F3F3F3;        // SolidBackgroundFillColorBase
+    out property <color> page-2: dark ? #282828 : #F9F9F9;      // SolidBackgroundFillColorTertiary
+    out property <color> surface: dark ? #2B2B2B : #FBFBFB;     // CardBackgroundFillColorDefault
+    out property <color> surface-alt: dark ? #282828 : #F9F9F9; // SolidBackgroundFillColorTertiary
+    // 主色（按钮 / 选中 / 进度条）= WinUI 的 AccentFillColorDefault。
+    // 浅色 #0078D4、深色 #4CC2FF 是 Windows 默认蓝/青（WIN11-THEME.md 第三节）；
+    // 用户在设置里勾了「使用系统强调色」时，改用 Rust 从注册表读来的系统强调色
+    // （已经过对比度护栏调整，保证白字 >= 4.5:1，见 src/bin/accent_win.rs）。
+    in-out property <bool> use-accent: false;
+    in-out property <color> accent-custom: #005FB8;
+    in-out property <color> accent-hover-custom: #196FBF;
+    // #0078D4 是**基础强调色**（SystemAccentColor）；填充控件（实心按钮 / 下划线 / 进度条）
+    // 用的是它深一档的派生值 —— Win11 浅色主题下就是 #005FB8，深色主题是 #4CC2FF。
+    // 2026-12-01 与 lead 核对：WIN11-THEME.md 第三节把「基础强调色」和「填充档」混成了一件事，
+    // 先按 #0078D4 铺下去会让实心按钮比 Win11 的按钮浅一档。这里用的是填充档。
+    out property <color> accent: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    out property <color> accent-2: use-accent ? accent-custom : (dark ? #4CC2FF : #005FB8);
+    // AccentFillColorSecondary（90% 强调色）合成到卡片底 #FBFBFB 上 = 浅 #196FBF / 深 #48B3EA。
+    // 浅：#005FB8 = (0,95,184)；0.9*0+0.1*251=25→#19；0.9*95+0.1*251=111→#6F；0.9*184+0.1*251=191→#BF
+    out property <color> accent-3: use-accent ? accent-hover-custom : (dark ? #48B3EA : #196FBF);
+    // ---- 语义色：文档（WinUI 令牌表）没有收，沿用 Fluent 的 SystemFillColor 语义档 ----
+    out property <color> success: dark ? #6CCB5F : #0F7B0F;
+    out property <color> success-2: dark ? #5CB84F : #0E6E0E;
+    out property <color> success-bright: dark ? #6CCB5F : #06B025;
+    out property <color> success-soft: dark ? #1E3A1A : #CDEFD3;
+    out property <color> success-mid: dark ? #3E6B36 : #8EDD7B;
+    out property <color> success-mid-2: dark ? #4A7C40 : #A7E591;
+    out property <color> warning: dark ? #FCE100 : #9D5D00;
+    out property <color> danger: dark ? #FF99A4 : #C42B1C;
+    out property <color> disabled-fill: dark ? #2E2E2E : #EEEEEE;   // ControlFillColorDisabled（文档未收）
+
+    // ---- 原生对话框一套（2026-12-01 用户：「改成纯粹的 windows 风格，配色 1:1 套用」）----
+    // 数值是 lead 照原生「删除多个项目」框逐像素量的，浅色那一列**别改**：
+    // 主体 #F0F0F0 / 按钮填充 #FDFDFD / 按钮描边 #D0D0D0 / 默认按钮焦点环 #0078D4 / 正文 #000000。
+    // 标题栏 #F1F3F9 和主体**不是同色**（原生就这样，别"顺手统一"）——
+    // 它由 Rust 用 DWMWA_CAPTION_COLOR 画，见 gui_slint.rs 的 window_frames。
+    // 深色列是按 Win11 暗色对话框取的对应档，只为不让深色下突然冒出一块白。
+    out property <color> dlg-bg: dark ? #202020 : #F0F0F0;
+    out property <color> dlg-btn-fill: dark ? #2B2B2B : #FDFDFD;
+    out property <color> dlg-btn-fill-hover: dark ? #323232 : #F5F5F5;
+    out property <color> dlg-btn-border: dark ? #3A3A3A : #D0D0D0;
+    out property <color> dlg-text: dark ? #FFFFFF : #000000;
+    out property <color> dlg-focus: dark ? #4CC2FF : #0078D4;
+
+    // 彩色底上的字（绿底按钮 / 蓝底按钮）。深色下强调色是浅青蓝 #4CC2FF，白字会糊，
+    // 按 Fluent 的 accent-foreground 用黑字；浅色下仍是白字。
+    // 跟着系统强调色时一律白字 —— 强调色已经按"白字 >= 4.5:1"调过，这个组合是验过的
+    out property <color> on-accent: use-accent ? #FFFFFF : (dark ? #000000 : #FFFFFF);
+
+    // 让 Slint **自带控件**（输入框 / 下拉 / 复选框 / 滚动条）也进入同一档明暗。
+    //
+    // 为什么要这一步：自带控件的外观读的是 Palette.color-scheme（由后端按系统明暗填）。
+    // 应用强制深色而系统是浅色时，页面和卡片已经是深的，输入框和下拉却还是浅灰 ——
+    // 深色下像几块白补丁（实测过）。Palette.color-scheme 是 in-out 的
+    // （见 fluent/style-base.slint:34），覆盖它就等于告诉内置控件"现在是深色"；
+    // 写 unknown 表示"别管，跟我系统走"，正好对应"跟随系统"这一档。
+    public function sync-palette() {
+        Palette.color-scheme = mode == 1 ? ColorScheme.light : (mode == 2 ? ColorScheme.dark : ColorScheme.unknown);
+    }
+    // global 里没有 init 回调（Slint 限制），所以启动时由 Rust 显式调一次 sync-palette()，
+    // 之后每次 mode 变化靠下面这个 changed。
+    changed mode => { sync-palette(); }
+
+    // 用户在下拉里换了明暗：Rust 侧负责写回 config.ini（界面不重建，只重绑颜色）
+    callback appearance-changed(int);
+
+    // 用户勾选「使用系统强调色」：Rust 侧负责读注册表 / 写回 config.ini
+    callback use-accent-toggled(bool);
+}
 
 component Card inherits Rectangle {
-    background: #FFFFFF;
+    background: HfxTheme.surface;
     border-radius: 10px;
     border-width: 1px;
-    border-color: #E5E5E5;
+    border-color: HfxTheme.border-2;
     drop-shadow-blur: 8px;
     drop-shadow-offset-y: 2px;
     drop-shadow-color: #10182810;
@@ -13,20 +153,20 @@ component Card inherits Rectangle {
 
 component Divider inherits Rectangle {
     height: 1px;
-    background: #EDEDED;
+    background: HfxTheme.divider-soft;
 }
 
 component ProgressBar inherits Rectangle {
     in property <float> value: 0;
     height: 6px;
     border-radius: 3px;
-    background: #E8E8E8;
+    background: HfxTheme.track-2;
 
     Rectangle {
         width: parent.width * Math.max(0.0, Math.min(1.0, root.value));
         height: parent.height;
         border-radius: 3px;
-        background: #005FB8;
+        background: HfxTheme.accent;
     }
 }
 
@@ -38,13 +178,13 @@ component PrimaryButton inherits Rectangle {
     width: 108px;
     height: 32px;
     border-radius: 4px;
-    background: !enabled ? #E6E9ED : (ta.has-hover ? #1A6FC4 : #005FB8);
+    background: !enabled ? HfxTheme.disabled-fill : (ta.has-hover ? HfxTheme.accent-3 : HfxTheme.accent);
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: enabled ? #FFFFFF : #9AA4AE;
+        color: enabled ? HfxTheme.on-accent : HfxTheme.text-3c;
         font-size: 13px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -58,20 +198,23 @@ component PrimaryButton inherits Rectangle {
 
 component SecondaryButton inherits Rectangle {
     in property <string> label;
+    // 「停止接收」这种「做了就中断」的动作：文字与描边走 HfxTheme.danger。
+    // 默认 false，其它调用点（配对手机…）行为一字不变。
+    in property <bool> danger: false;
     callback clicked;
 
     width: 92px;
     height: 32px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: #D7D7D7;
-    background: ta.has-hover ? #F5F5F5 : #FFFFFF;
+    border-color: danger ? HfxTheme.danger : HfxTheme.border-strong-3;
+    background: ta.has-hover ? HfxTheme.hover-surface : HfxTheme.surface;
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
-        color: #1A1A1A;
+        color: danger ? HfxTheme.danger : HfxTheme.text-dim;
         font-size: 13px;
         font-weight: 400;
         horizontal-alignment: center;
@@ -95,7 +238,7 @@ component SecondaryButton inherits Rectangle {
 //   * 次按钮底色 #FAFAFA、边框 #D0D0D0 = Windows 11 ContentDialog 的实测值（用户给的）；
 //   * hover #F5F5F5 是从 #FAFAFA 往下压一档，和按钮自己的常态拉开明度差
 //     （原生按钮的 hover 就是这么来的，压的是明度，不动色相）；
-//   * 默认那颗 #F0F0F0 / hover #E8E8E8：比次按钮再深一档，配合加粗字，一眼看出它是默认项。
+//   * 默认那颗 HfxTheme.hover-2 / hover #E8E8E8：比次按钮再深一档，配合加粗字，一眼看出它是默认项。
 component AskButton inherits Rectangle {
     in property <string> label;
     // true = 默认按钮（灰底深一档 + 加粗），false = 普通按钮
@@ -105,21 +248,75 @@ component AskButton inherits Rectangle {
     height: 32px;
     border-radius: 4px;
     border-width: 1px;
-    border-color: #D0D0D0;
+    border-color: HfxTheme.border-strong-2;
     background: root.primary
-        ? (ta.has-hover ? #E8E8E8 : #F0F0F0)
-        : (ta.has-hover ? #F5F5F5 : #FAFAFA);
+        ? (ta.has-hover ? HfxTheme.track-2 : HfxTheme.hover-2)
+        : (ta.has-hover ? HfxTheme.hover-surface : HfxTheme.surface-alt);
 
     Text {
         width: parent.width;
         height: parent.height;
         text: root.label;
         // #000000 = 参考图 docs/explorer-copy-dialog.png 文字的最暗像素（(60,141)、(46,50)）
-        color: #000000;
+        color: HfxTheme.text;
         font-size: 13px;
         font-weight: root.primary ? 600 : 400;
         horizontal-alignment: center;
         vertical-alignment: center;
+    }
+
+    ta := TouchArea { clicked => { root.clicked(); } }
+}
+
+// 纯 Windows 原生风格的按钮（原生「删除多个项目」框里那种）。
+//
+// 为什么新做一个而不是改 AskButton：AskButton 是应用自己那套（32 高、13px、默认项加粗），
+// 主窗口各处都在用。对话框要的是**原生**：26 高、最小宽 76、圆角 4、
+// 填充 #FDFDFD、描边 #D0D0D0、正文 12px **常规**（用户明确说不要加粗）。
+// 默认按钮（按下回车就响应的那颗）靠 #0078D4 的一圈细环区分 —— 原生也是这么表示的，
+// 不是靠加粗或反白。环的**厚度是 1px，不是 2px**：2026-12-02 用原生 TaskDialog 实测
+// （comctl32 同一个控件，Explorer 的删除框就是它），详见下面 border-width 那段。
+export component NativeButton inherits Rectangle {
+    in property <string> label: "";
+    in property <bool> default-button: false;
+    callback clicked();
+
+    // 外圈这一层就负责「描边」本身：普通按钮是 #D0D0D0，默认按钮换成强调色环。
+    // 内层 body 缩进 1px、自己不再画描边 —— 原生就是这样：环上内侧紧贴填充，没有第二道灰边。
+    //
+    // 厚度 1px 是量出来的（原生 TaskDialog，366x160 的抓图，PrintWindow 直采）：
+    //   「是(Y)」按钮外框 x207..272 / y119..141，中心行 y=131 的水平剖面：
+    //     x=207 (0,120,212) → x=208 起 (253,253,253) 填充 → x=272 (0,120,212) → x=273 背景
+    //   (0,120,212) 就是 #0078D4；左/右/上/下各**只有 1 个像素**，环内侧直接是 #FDFDFD 填充，
+    //   同一排的「否(N)」描边是 (208,208,208) = #D0D0D0。
+    // 之前写的是 2px 环 + 内缩 2px：用户 2026-12-02 反馈「描边边框太粗」就是它（2 > 1，差一倍）。
+    height: 26px;
+    min-width: 76px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.default-button ? HfxTheme.dlg-focus : HfxTheme.dlg-btn-border;
+    background: transparent;
+
+    body := Rectangle {
+        x: 1px;
+        y: 1px;
+        width: parent.width - 2px;
+        height: parent.height - 2px;
+        border-radius: 4px;
+        background: ta.has-hover ? HfxTheme.dlg-btn-fill-hover : HfxTheme.dlg-btn-fill;
+
+        Text {
+            width: parent.width - 16px;
+            height: parent.height;
+            x: 8px;
+            text: root.label;
+            color: HfxTheme.dlg-text;
+            font-size: 12px;
+            font-weight: 400;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            overflow: elide;
+        }
     }
 
     ta := TouchArea { clicked => { root.clicked(); } }
@@ -213,6 +410,23 @@ export struct XferOp {
 // （Slint 的窗口高度取根布局需求，set_size 会被夹回去，见 TRANSFER-WINDOW.md §6.2）。
 // 独立窗口不用跟布局较劲：自己的尺寸自己说了算，传输窗口该多高还是多高；
 // 也不会挡住传输窗口上的暂停/取消按钮 —— 用户可以先处理完这个框再说。
+// 「已信任设备」一行的数据（住在主窗口的「设备」页，配对窗口里不再有这张表）。
+export struct TrustedRow {
+    // 手机上自报的设备名（机型默认名，两台同型号手机同名是常态）
+    name: string,
+    // 指纹前 8 位：同名设备靠它区分（真机截图里用户就是靠 b126182d / a7a7c4d1 分的）
+    hint: string,
+    // 上次见到：**绝对**时间「2026-11-28 15:19」，不再用「3 天前」。
+    //
+    // 用户的真实困惑是「这两条同名记录到底是不是同一台手机」，而区别恰恰在**11 分钟**
+    // 这个尺度上 —— 相对说法刚好把它糊掉（「3 天前」和「2 天前」看起来都很久，
+    // 谁也看不出后面那条才是刚被换上的身份）。
+    seen: string,
+    // 同名多身份时的一行小字（「同名 2 个身份」）；空串 = 不显示。
+    // 只写这一行，不写整段解释 —— 解释在文档和「关于」里。
+    dup: string,
+}
+
 export component CancelAskWindow inherits Window {
     // 两个方向共用这一张确认框，问的是同一件事：「半截文件怎么处置」。
     // 差别只在半截文件在哪一头 —— 接收方向在电脑上，发送方向在手机上
@@ -231,31 +445,34 @@ export component CancelAskWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        // 底色 #FFFFFF = 参考图 docs/explorer-copy-dialog.png 客户区 (5,60) 取的，
-        // 原生对话框就是纯白，不用再压（原来的 #FFFFFF 本来就对，保留并注明出处）
-        background: #FFFFFF;
-        border-width: 1px;
-        // #D0D0D0 = Windows 11 控件的细描边（用户给的 ContentDialog 值），原来是 #C8C8C8；
-        // 压淡一档是为了和「浅灰底按钮」同一套灰度，别让边框抢眼
-        border-color: #D0D0D0;
+        // 原生对话框主体色 #F0F0F0（浅）/ #202020（深）。
+        // 原来是纯白 #FFFFFF（照 docs/explorer-copy-dialog.png 的客户区取的）——
+        // 那次取的是**传输窗口**的参考图；2026-12-01 用户拿原生「删除多个项目」框
+        // 重新对了一遍，实测主体是 #F0F0F0，标题栏 #F1F3F9（不同色，原生就这样）。
+        background: HfxTheme.dlg-bg;
+        // 边框交给 DWM 画（见下面 CancelAskWindow / QrWindow 里的说明），
+        // 自己画会在标题栏和正文之间露出一道 1px 的接缝
+        border-width: 0px;
 
         VerticalLayout {
             padding: 16px;
             spacing: 8px;
 
+            // 这一句是**正文**（对话框里的问句），不是窗口标题 —— 标题在标题栏里。
+            // 12px 常规、纯黑：用户要求「不要加粗」；原生的正文就是 9pt 常规。
             Text {
                 text: root.sending ? "取消发送？" : "取消接收？";
-                font-size: 15px;
-                font-weight: 600;
-                // #000000 = 参考图正文文字的最暗像素（(60,141)、(46,50)），原来是 #1A1A1A
-                color: #000000;
+                font-size: 12px;
+                font-weight: 400;
+                // #000000 = 原生正文色（lead 实测 (0,0,0)），原来是 #1A1A1A
+                color: HfxTheme.dlg-text;
             }
             Text {
                 text: root.sending
                     ? "手机上已经收到的部分怎么处理？（选好之后就停，这几秒传输先照常跑）"
                     : "已经收到的部分怎么处理？（选好之后就停，这几秒传输先照常跑）";
                 font-size: 12px;
-                color: #616161;
+                color: HfxTheme.text-2;
                 wrap: word-wrap;
             }
             Text {
@@ -263,36 +480,289 @@ export component CancelAskWindow inherits Window {
                     ? "保留进度：手机留着已收到的部分，下次接着传；不保留：让手机删掉。"
                     : "保留进度：留半截文件和续传记录，下次接着传；不保留：删掉。";
                 font-size: 12px;
-                color: #8A8A8A;
+                color: HfxTheme.text-3;
                 wrap: word-wrap;
             }
             Rectangle { vertical-stretch: 1; }
             HorizontalLayout {
-                height: 32px;
+                height: 26px;
                 spacing: 8px;
                 Rectangle { horizontal-stretch: 1; }
-                // 三颗都用 AskButton：浅灰底 + 细边框 + 深色字（见文件上半部分的组件注释）。
-                // 以前是 SecondaryButton(#FFFFFF) + PrimaryButton(#005FB8 蓝底白字)，
-                // 那颗蓝底就是用户说的「太鲜艳」；现在默认项只用「深一档的灰 + 加粗」表示。
-                AskButton {
+                // 原生按钮（26 高 / 圆角 4 / #FDFDFD 填充 / #D0D0D0 描边 / 12px 常规）。
+                // 以前是 AskButton：32 高、13px、默认项字重 600 —— 用户说的"加粗字体"就是它。
+                NativeButton {
                     width: 92px;
                     label: root.sending ? "继续发送" : "继续接收";
                     clicked => { root.dismiss(); }
                 }
-                AskButton {
+                NativeButton {
                     width: 128px;
                     label: "不保留，删掉";
                     clicked => { root.discard(); }
                 }
-                AskButton {
+                NativeButton {
                     width: 104px;
                     label: "保留进度";
-                    primary: true;
+                    // 默认按钮：回车就保留进度（最保守的那颗，不会丢半截文件数据）
+                    default-button: true;
                     clicked => { root.keep(); }
                 }
             }
         }
     }
+}
+
+// 配对手机：**独立窗口**，只干一件事 —— 把 6 位数字亮出来，等用户在手机上点「同意」。
+//
+// 用户原话（2026-12-01）：「界面太丑了，配对界面只需简单的显示配对号和确定取消按钮即可，
+// 已信任设备直接放接收器主UI里」。所以这里只剩：标题 / 六位码 / 一行提示 / 一个按钮；
+// 结束态是**一行**结果 + 「关闭」。
+//
+// 删掉的那些（已信任列表、移除按钮、「移除只删本机记录」的长说明、「配对成功…下次启动
+// 还要点一次…」那一段、同名提示与清理入口）不是不重要，而是放错了地方：它们属于
+// 「设备」页与文档/「关于」，不属于用户只有 30 秒注意力的配对窗口。
+// 判断标准是「扫一眼就知道现在要干什么」，不是「把所有规则都写清楚」。
+//
+// 为什么没有「确认」按钮：人工确认发生在**手机**上（手机显示同一串数字，用户比对后点
+// 「同意」），电脑这边只负责把数字亮出来、等手机的 CONFIRM。电脑端再加一颗"确认"
+// 要么是装饰按钮，要么就得改协议。
+export component PairWindow inherits Window {
+    // 0 = 等手机确认 / 1 = 已配对成功 / 2 = 已取消 / 3 = 失败
+    in-out property <int> phase: 0;
+    // 已经按「3+3」分好组的六位码（如 010 559），和手机屏上那一串逐字对应。
+    // 分组在 Rust 里做（gui_slint.rs 的 group_sas）：Slint 没有字符串切片。
+    in-out property <string> sas: "--- ---";
+    // 结束态的一句话（成功 / 已取消 / 失败原因）。只占一行，别在这里塞解释。
+    in-out property <string> status-text: "";
+    // 标题只出现在**标题栏**里（原生对话框就是如此）：正文再写一遍「配对手机」，
+    // 就成了用户说的"不像 Windows" —— 一个窗口两个标题。
+    title: "配对手机";
+    width: 420px;
+    // 高度按内容走，只留一个下限（136 = 16 + 六位码 34 + 6 + 提示 17 + 10 + 按钮 26 + 16）。
+    // 下限是为了 phase 0 和结束态高度一致：点完「同意」窗口突然缩一截比多留几像素难看得多。
+    min-height: 136px;
+
+    callback cancel-clicked();
+    callback close-clicked();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        // 原生对话框主体色（浅 #F0F0F0 / 深 #202020）。
+        //
+        // 2026-12-01 两轮用户意见：先说「背景太亮了，与设置页背景同色就行」（那时是纯白 →
+        // sunken-3），再说「改成纯粹的 windows 风格，配色 1:1 套用」（→ 原生实测的 #F0F0F0）。
+        // 标题栏**不是**这个色（原生是 #F1F3F9），由 Rust 用 DWMWA_CAPTION_COLOR 单独画，
+        // 见 gui_slint.rs 的 window_frames。
+        background: HfxTheme.dlg-bg;
+        // 不画自己的边框了（用户 12-05：「消除接缝」）：
+        // 标题栏和正文同色之后，这圈 1px 会在标题栏下面露出一道 #E4E4E4 的横线
+        // （实测窗口第 31 行）。Slint 1.18 的 Rectangle 又不支持只去掉上边，
+        // 所以整圈交给 DWM 画（DWMWA_BORDER_COLOR，见 gui_slint 的 paint_window_frame）——
+        // 那是**窗口外沿**的一圈，不会插在标题栏和正文中间。
+        border-width: 0px;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            // ---- 等手机确认：六位码 + 一行提示（提示不许折成两行）----
+            if root.phase == 0 : VerticalLayout {
+                spacing: 6px;
+                Text {
+                    text: root.sas;
+                    // 26px 但**常规字重**：用户明确说不要加粗。原来 40px/700 是照着
+                    // "大数字要醒目"调的，放到原生风格里就像贴了一张海报。
+                    font-size: 26px;
+                    font-weight: 400;
+                    letter-spacing: 4px;
+                    horizontal-alignment: center;
+                    color: HfxTheme.dlg-text;
+                }
+                Text {
+                    text: "在手机上点「同意」";
+                    font-size: 12px;
+                    color: HfxTheme.dlg-text;
+                    horizontal-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // ---- 结束态：一行结果（不静默关窗，也不写第二段解释）----
+            // 用正文色而不是绿/黄：原生对话框不靠字体颜色表达成败，靠词本身。
+            if root.phase != 0 : Text {
+                text: root.status-text;
+                font-size: 12px;
+                color: HfxTheme.dlg-text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                // 这里**不设** default-button，一颗蓝环都不画。
+                //
+                // 用户 2026-12-02 反馈：「取消按钮描边边框太粗」。根因不是 2px 该改 1px，
+                // 而是这扇窗**只有一个按钮**，原生在单按钮提示框上根本不画强调色环 ——
+                // Win11 的「默认按钮」环只在有多个按钮、需要指明「回车落到哪颗」时才出现
+                // （Explorer 的多选删除框里是「是(Y)」那颗）。只有一个按钮时，回车就是它，
+                // 没得选，也就不标。所以按钮就是普通描边（#D0D0D0 1px），不要环。
+                //
+                // 结束态的「关闭」同理：那扇窗里也只有它一颗。
+                if root.phase == 0 : NativeButton {
+                    width: 88px;
+                    label: "取消";
+                    clicked => { root.cancel-clicked(); }
+                }
+                if root.phase != 0 : NativeButton {
+                    width: 88px;
+                    label: "关闭";
+                    clicked => { root.close-clicked(); }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 标签栏里的一颗标签。
+//
+// 选中态只用「强调色文字 + 下方一条 2px 强调色下划线」，**不用色块**：
+// 色块要额外管「块上的字用黑还是白」那套对比度分支（HfxTheme.on-accent，只有主按钮需要），
+// 下划线不用 —— 浅色 / 深色 / 跟随系统 / 系统强调色 四种组合直接取现成 token，不用另算。
+//
+// 宽度写死 88px 而不是按文字量：三个标签都是两个汉字，88 够宽，
+// 520 最小宽度下三颗一共只占 3*88 + 2*2 + 16 = 284px，绝不会换行；
+// 而按文字宽算要引用 Text 的 preferred-width，Text 的宽又要吃满父级，两处会成环。
+// ---------------------------------------------------------------------------
+component TabItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    // 右上角一个小圆点（有新版本时挂在「设置」标签上）
+    in property <bool> dot: false;
+    callback clicked;
+
+    width: 88px;
+    height: 32px;
+    border-radius: 6px;
+    // 选中态不铺底色，只有 hover 才给一层很淡的面
+    background: ta.has-hover ? HfxTheme.hover-surface : transparent;
+    // 悬停 100ms linear（WIN11-THEME.md 第四节「悬停（按钮/行）」）
+    animate background { duration: 100ms; easing: linear; }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 13px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? HfxTheme.accent : HfxTheme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 选中下划线**不在这里画**：整排只有一条，挂在标签栏上跟着滑动
+    // （见 AppWindow 标签栏里的 active-underline，200ms decelerate）。
+    // 以前每颗标签自己画一条 28px 的线，切页是「这边灭、那边亮」——
+    // Win11 设置页是滑过去的，这里照它做。
+
+    if (root.dot) : Rectangle {
+        x: parent.width - 20px;
+        y: 6px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: HfxTheme.accent;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 设置页里的第二层标签（常规 / 连接）。
+//
+// 和主标签栏的 TabItem 是**两套尺寸**，不是复用：主标签是窗口级导航（88x32、
+// 13px 字、整条下划线滑动），这里是卡片内的分组（72x26、12px 字、每颗自己
+// 一条 24px 短下划线）。共用一颗会把 88 宽 / 32 高带进卡片，把「连接」的
+// 内容顶出 146 高的页体（146 是量出来的，见 gui_slint.rs 的 PAGE_H）。
+//
+// 键盘：这是整排**一个**焦点停靠点，不是每颗一个 —— 照抄 Slint 自带
+// fluent TabWidget 的做法（widgets/fluent/tabwidget.slint:118 那个 0 宽的
+// FocusScope 就是干这个的）：Tab 键落到这一排，←/→ 在组内移动，回车 / 空格
+// 确认。
+//
+// 「0 尺寸的元素进不了 Tab 焦点链」这句原结论是**错的**，已经实测推翻：
+// Slint 1.18 拉 Tab 候选只按可见性过滤（i-slint-core window.rs 里
+// is_visible_or_clipped_by_flickable），0 宽照样算可见，所以整排这个停靠点在
+// 真窗口里按两次 Tab 就落到了（gui_slint.rs 的 keyboard_guard 测试钉的就是
+// 这件事）。每颗标签各带一个 FocusScope 也能落焦，只是 Tab 会在组内停两次，
+// 和这里 tab-list + delegate-focus 的读屏语义对不上，所以仍然用整排一个。
+//
+// 读屏：外层报 tab-list（这是一组标签），每颗报 tab + accessible-checked
+// 报选中态；名字直接用可见文字，读屏念出来的和看到的同一个词。
+// ---------------------------------------------------------------------------
+component SettingTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    // 键盘焦点停在这一颗上。鼠标点标签也会把焦点收进整排的 FocusScope（见下面的
+    // clicked），所以点完立刻就能按 ←/→；只有 Tab 落下和鼠标点过才会亮这圈。
+    in property <bool> focused: false;
+    callback clicked;
+
+    width: 72px;
+    height: 26px;
+    border-radius: 4px;
+    // 悬停底色取 Win11 的 Secondary 档（和 TabItem 同一套 token）。
+    // 选中不靠色块，只靠字色 + 下划线 —— 色块要额外管「块上的字用黑还是白」，
+    // 下划线不用，浅色 / 深色 / 跟随系统 / 系统强调色 四种组合都取现成 token。
+    background: ta.has-hover ? HfxTheme.hover-surface : transparent;
+    animate background { duration: 100ms; easing: linear; }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? HfxTheme.accent : HfxTheme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 选中下划线：每颗自己画一条 24px（比主标签的 28px 短一点，
+    // 免得两颗标签的下划线在视觉上连成一条）。
+    if (root.active) : Rectangle {
+        x: (parent.width - 24px) / 2;
+        y: parent.height - 2px;
+        width: 24px;
+        height: 2px;
+        border-radius: 1px;
+        background: HfxTheme.accent;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    // 焦点圈：has-focus 在整排那个 FocusScope 上，哪个标签算「焦点停在这一颗」由外面
+    // 传进来（focused）。鼠标点标签也会把焦点收进那一排，所以点完这一圈同样会亮 ——
+    // 这是对的：亮着就说明现在按 ←/→ 能切页。
+    if (root.focused) : Rectangle {
+        border-width: 1px;
+        border-color: HfxTheme.accent;
+        border-radius: 4px;
+        background: transparent;
+    }
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-checked: root.active;
 }
 
 export component AppWindow inherits Window {
@@ -301,19 +771,32 @@ export component AppWindow inherits Window {
     default-font-family: "Segoe UI, Microsoft YaHei UI";
     default-font-size: 13px;
 
-    preferred-width: 560px;
-    min-width: 520px;
-    // 高度：给的是「最小」而不是「首选」。
+    // ---- 窗口尺寸：**只认 min-width / min-height** ----
     //
-    // 只给 preferred-width 时窗口按系统默认开（实测 536x439），底部
-    // 「停止接收 / 开始接收」正好被裁在窗口外、右边还挂一条滚动条 —— 用户
-    // 2026-11-21 的截图就是这个。preferred-height 也不行：整块内容包在
-    // ScrollView 里，首选高度由内容算，ScrollView 会把它盖掉。把最小高度定成
-    // 内容实测需要的 464（状态卡 66 + 设置卡 + 分隔线 + 按钮行 32 + 边距）。
-    // 464 是逐个像素试出来的：463 还差一点、右侧挂滚动条，464 刚好放下。
-    // 打开就是完整的，往下拖也不会裁按钮（再矮才出滚动条）。
-    min-height: 435px;
-    background: #F3F3F3;
+    // Slint（winit 后端）建窗时拿的是最小值当初始尺寸，preferred-width /
+    // preferred-height **完全被忽略**。2026-11-29 实测：把 preferred-width
+    // 从 560 改成 600 重新编译，窗口开出来还是 520 宽 —— 520 正好是 min-width。
+    // （所以「默认 560 宽」这件事从来没成立过，真机看到的 560 是用户自己拉大的。）
+    //
+    // 推论，也是这里唯一要记住的一条：
+    //   **min-* 就是第一帧的真实尺寸，必须和 Rust 算出来的那一帧完全相等。**
+    //   写小了第一帧右侧闪一条滚动条，写大了底下多一条白边。
+    //
+    // 主窗口是「标签栏 + 页体 + 常驻底栏」三段的固定结构，高度由 gui_slint.rs
+    // 每帧算出来设进去（见那里 PAGE_H 的推导）：
+    //
+    //    标签栏 33 + 页体内边距 24 + page-h + 底栏 44 = page-h + 101 = 247
+    //
+    // 老版写的是 min-height: 435，而内容实测 461 —— 差的 26px 就是第一帧那条
+    // 滚动条。别再按 preferred 去算，也别把这里当「下限」随便写小。
+    in-out property <length> page-h: 146px;
+    min-height: 247px;
+    // 只给了 min-*，winit 就把"布局最大尺寸"当成窗口的可拖拽上限（实测：
+    // 往外拖一点反应都没有，往里拖才缩）。显式给一个够大的上限，
+    // 窗口才真的能拉大；内容怎么排由上面的 ScrollView + min-height 负责。
+    max-width: 1600px;
+    max-height: 1200px;
+    background: HfxTheme.sunken-3;
 
     in-out property <string> status-title: "未开始接收";
     in-out property <string> status-sub: "点「开始接收」等待手机连接";
@@ -334,8 +817,12 @@ export component AppWindow inherits Window {
     // 边输边转 int 会把中间态吞掉（用户输 10 时先清空，那一瞬会被当成 0 存下来）。
     in-out property <string> speed-limit-text: "0";
     // 限速输入框现在有没有焦点。LineEdit 的 has-focus 是 out property，
-    // 不能直接在上面挂 changed，所以先绑到这个本地属性上，由下面的 changed 监听。
-    out property <bool> limit-focus: limit-edit.has-focus;
+    // 不能直接在上面挂 changed，所以先写到这个本地属性上，由下面的 changed 监听。
+    //
+    // 注意：这个框现在住在「设置」页里，if 里的元素 id 不能从根上引用
+    // （Slint 报 Cannot access id），所以改成由 LineEdit 自己回写 ——
+    // 见设置页里那段 changed has-focus。
+    out property <bool> limit-focus: false;
     // 用户在这个框里**真的打了字、但还没提交**。公开给 Rust：
     // 308 起两端共用一个值，手机端改了要写回这个框 —— 用户正在打字时不能抢，
     // 所以 tick 用这个标志判断「现在能不能改他的输入」。
@@ -347,6 +834,27 @@ export component AppWindow inherits Window {
     // 刚写进框、用户随手点一下别处，就被旧文本原样覆盖回去了。
     changed limit-focus => {
         if (!limit-focus && root.limit-typed) {
+            root.limit-typed = false;
+            root.speed-limit-changed(root.speed-limit-text);
+        }
+    }
+    // 换页时补一次提交：限速框住在「设置」页里，切页时它被 if 销毁，
+    // 销毁不会再发一次 has-focus 变化 —— 不在这里补一刀，用户打完字直接换页就把那个值丢了。
+    changed tab => {
+        if (root.limit-typed) {
+            root.limit-typed = false;
+            root.speed-limit-changed(root.speed-limit-text);
+        }
+        // 淡入从 0 开始（tick 负责往上推）。同一帧里页面内容已经换成新的一页，
+        // 所以这里归零 = 新页从透明开始淡入，不会先把新页闪一帧再淡。
+        root.page-fade = 0.0;
+    }
+
+    // 第二层标签页之间切换时也要补一次提交：限速框住在「连接」页里，切到「常规」
+    // 时它被 if 销毁，销毁不会再发一次 has-focus 变化 —— 不补这一刀，用户打完字
+    // 直接切「常规」就把那个值丢了（和上面主标签页那条同一个理由）。
+    changed settings-tab => {
+        if (root.limit-typed) {
             root.limit-typed = false;
             root.speed-limit-changed(root.speed-limit-text);
         }
@@ -372,15 +880,44 @@ export component AppWindow inherits Window {
     in-out property <float> file-progress: 0.0;
     in-out property <string> file-text: "";
     in-out property <string> session-text: "";
-    // 多设备列表（点状态卡展开）
+    // ---- 标签页 ----
+    // 0 = 接收（默认）/ 1 = 设备 / 2 = 设置。
+    // 纯界面状态，Rust 不读它 —— 窗口高度**不随标签页变**（见 TAB_BASE_H），
+    // 所以切页时窗口不会跳，也不需要把「现在在第几页」告诉 Rust。
+    in-out property <int> tab: 0;
+    // 页体不透明度：切页那一帧由下面的 changed tab 归零，再由 gui_slint.rs 的 16ms tick
+    // 在 150ms 内按 decelerate 曲线推回 1（WIN11-THEME.md 第四节：内容淡入 150ms，
+    // **不做横向滑动** —— Win11 设置页就是淡入）。
+    // 放在这里而不是用 Slint 的 animate：animate 只能从「旧值」过渡到「新值」，
+    // 而切页是一次 0→1 的复位，Slint 侧没有「先归零再动」的时机。
+    in-out property <float> page-fade: 1;
+    // 设置页里的第二层标签页：0 = 常规 / 1 = 连接。
+    // 界面状态（不落盘，每次启动都停在「常规」），Rust 要读它算窗口高度 ——
+    // 「连接」里切到「指定 IP」时会多一行 IP 地址（+38），「常规」没有这一行。
+    in-out property <int> settings-tab: 0;
+
+    // 多设备列表（「设备」页 + 「选接收设备」横幅都用它）
     in-out property <[DeviceRow]> devices: [];
     // 两两配对后的行（一行两个小卡片）
     in-out property <[DevicePair]> device-rows: [];
-    in-out property <bool> devices-expanded: false;
+
+    // ---- 已信任的设备（只住在「设备」页）----
+    //
+    // 2026-12-01 用户定的方向：「已信任设备直接放接收器主UI里」。
+    // 配对窗口只负责亮数字，看表和清理由这一页负责 —— 配对那 30 秒里没人要翻这张表。
+    in-out property <[TrustedRow]> trusted: [];
+    // 列表的显示高度，由 Rust 按行数算好送进来（refresh_trusted 用 trust_list_height 算）。
+    // 为什么不在 Slint 里算：Rust 那边还要拿它算窗口高度，两处各写一份迟早会错开。
+    // 写死 68px 时 4 条记录只露 2 条，而"找出重复的那两条"正是这一页的理由。
+    in-out property <length> trust-list-h: 68px;
+    // 同名多身份时建议清理的条数（>0 才出现「清理同名旧记录」入口）
+    in-out property <int> trust-dup-count: 0;
+    in-out property <bool> cleanup-pending: false;
+    in-out property <string> cleanup-text: "";
+    // 列表下方的一行结果（清理完 / 没有可清理的）。空 = 不显示。
+    in-out property <string> trust-notice: "";
     // 多台设备时，有文件要推送但没指定目标 → 让用户选一台
     in-out property <bool> ask-target: false;
-    // 有设备可展开时才让状态卡可点
-    private property <bool> has-devices: root.devices.length > 0;
 
     // ---- 更新检查：0 检查中 / 1 已是最新 / 2 有新版 / 3 正在下载 / 4 出错 ----
     in-out property <int> update-state: 0;
@@ -388,6 +925,10 @@ export component AppWindow inherits Window {
     in-out property <bool> update-busy: false;
 
     callback update-clicked();
+    // 「配对手机…」：打开配对窗口并让引擎按配对模式去连（详见 PairWindow 的注释）
+    callback pair-clicked();
+    // 扫码连接：打开扫码窗口（电脑出码）
+    callback qr-clicked();
 
     callback browse-clicked();
     callback start-clicked();
@@ -397,6 +938,11 @@ export component AppWindow inherits Window {
     callback sendto-toggled(bool);
     callback speed-limit-changed(string);
     callback device-clicked(int);
+    // 已信任设备：移除一条 / 清理同名旧记录（两步：先看清单再确认）
+    callback remove-trusted(int);
+    callback cleanup-trusted();
+    callback cleanup-confirm();
+    callback cleanup-cancel();
     callback device-chosen(int);
     callback toggle-pause-send();
     // （发送方向的取消回调不在这里：它挂在 TransferWindow / PushWindow 上，
@@ -409,180 +955,81 @@ export component AppWindow inherits Window {
     callback cancel-dismiss();
     callback open-dir();
 
-    private property <color> status-color: root.status-kind == 2 ? #0F7B0F : root.status-kind == 3 ? #9D5D00 : #8A8A8A;
+    private property <color> status-color: root.status-kind == 2 ? HfxTheme.success : root.status-kind == 3 ? HfxTheme.warning : HfxTheme.text-3;
     private property <string> status-text: root.status-kind == 2 ? "已连接" : root.status-kind == 3 ? "重试中" : root.status-kind == 1 ? "等待中" : "未启动";
 
-    ScrollView {
+    // ======================================================================
+    // 主窗口布局：标签栏 + 页体 + 常驻底栏
+    //
+    // 用户 2026-11-29 的反馈：「电脑端 GUI 有点冗杂，加标签页区分功能，简洁化」。
+    // 原来是一根 461 高的竖列（状态卡 + 11 件事挤在一张设置卡里 + 按钮行），
+    // 最常用的「开始接收」被顶在最底下。现在按「每次都看」/「装一次就不再碰」切成三页：
+    //
+    //   接收页（默认）：状态卡一行 + 接收文件夹
+    //   设备页        ：设备列表独占一页（原来是状态卡里点「展开」才露出来）
+    //   设置页        ：第二层标签「常规」（主题、强调色、托盘、发送到菜单）
+    //                   /「连接」（限速、端口、连接方式、开机启动）
+    //
+    // 三条硬规矩：
+    //  1. 底栏（配对手机… / 右侧主位：开始接收 或 停止接收）在 ScrollView **外面**，结构上不可能被裁。
+    //     老注释里「设置卡每多一行，主按钮就被顶到可视区外」的问题到此为止。
+    //  2. 三页的页体高度都等于 page-h，**切标签页窗口高度不变**（不会跳）。
+    //     只有内容真的变多（设备增加、切到指定 IP、有新版、有提示）才长高，
+    //     长高量的算式在 src/bin/gui_slint.rs 的 TAB_BASE_H 那一块，两边必须同步。
+    //  3. 页体用 if 切，不用 visible：visible:false 的元素照样在布局里占位，
+    //     用它切页会把另外两页的高度白留出来（端口 / IP 那一行踩过这个坑）。
+    // ======================================================================
     VerticalLayout {
-        padding: 12px;
-        spacing: 9px;
+        padding: 0px;
+        spacing: 0px;
 
-        // ---------------- 状态（点击展开设备） ----------------
-        Card {
-            vertical-stretch: 0;
-            VerticalLayout {
-            HorizontalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-top: 12px;
-                padding-bottom: 12px;
-                spacing: 12px;
-
-                Rectangle {
-                    width: 40px;
-                    height: 40px;
-                    border-radius: 20px;
-                    background: #F3F3F3;
-
-                    // 已连接用对勾（与手机端一致），其它状态用手机图标
-                    Image {
-                        visible: root.status-kind == 2;
-                        source: @image-url("status-check.png");
-                        colorize: root.status-color;
-                        width: 22px;
-                        height: 22px;
-                        x: 9px;
-                        y: 9px;
-                    }
-                    Image {
-                        visible: root.status-kind != 2;
-                        source: @image-url("status-phone.png");
-                        colorize: root.status-color;
-                        width: 22px;
-                        height: 22px;
-                        x: 9px;
-                        y: 9px;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    spacing: 2px;
-                    Text { text: root.status-title; font-size: 17px; font-weight: 600; color: #1A1A1A; }
-                    Text {
-                        text: root.devices-expanded ? root.status-sub-full : root.status-sub;
-                        font-size: 11px;
-                        color: #616161;
-                        // 收起时单行省略；展开后换行显示完整通道列表
-                        wrap: root.devices-expanded ? word-wrap : no-wrap;
-                        overflow: root.devices-expanded ? clip : elide;
-                    }
-                }
-
-                Rectangle { horizontal-stretch: 1; }
-
-                Text {
-                    text: root.status-text;
-                    font-size: 12px;
-                    font-weight: 400;
-                    color: root.status-color;
-                    vertical-alignment: center;
-                }
-
-                if root.has-devices : Text {
-                    text: root.devices-expanded ? "收起" : "展开";
-                    font-size: 11px;
-                    color: #8A8A8A;
-                    vertical-alignment: center;
-                }
-            }
-
-            // 取消接收之后的一句结果提示（保留进度 / 已删除未完成文件），
-            // 下一次传输开始、或重新点「开始接收」时自动消失
-            if root.notice-text != "" : VerticalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-bottom: 10px;
-                Text {
-                    text: root.notice-text;
-                    font-size: 12px;
-                    color: #0F7B0F;
-                    wrap: word-wrap;
-                }
-            }
-
-            // 展开后的设备：一行两个小卡片（和手机端首页的卡片风格一致）
-            if (root.devices-expanded) : VerticalLayout {
-                spacing: 6px;
-                padding-left: 12px;
-                padding-right: 12px;
-                padding-bottom: 10px;
-                for p in root.device-rows : HorizontalLayout {
-                    spacing: 6px;
-                            Rectangle {
-                                horizontal-stretch: 1;
-                                height: 46px;
-                                border-radius: 10px;
-                                background: #F7F7F7;
-                                VerticalLayout {
-                                    padding-left: 10px;
-                                    padding-right: 10px;
-                                    spacing: 2px;
-                                    alignment: center;
-                                    Text {
-                                        text: p.left.name;
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        color: #1A1A1A;
-                                        overflow: elide;
-                                    }
-                                    Text {
-                                        text: p.left.state + "  ·  " + p.left.rate;
-                                        font-size: 11px;
-                                        color: #616161;
-                                        overflow: elide;
-                                    }
-                                }
-                            }
-                    if (p.has-right) : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 46px;
-                        border-radius: 10px;
-                        background: #F7F7F7;
-                        VerticalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 2px;
-                            alignment: center;
-                            Text {
-                                text: p.right.name;
-                                font-size: 12px;
-                                font-weight: 600;
-                                color: #1A1A1A;
-                                overflow: elide;
-                            }
-                            Text {
-                                text: p.right.state + "  ·  " + p.right.rate;
-                                font-size: 11px;
-                                color: #616161;
-                                overflow: elide;
-                            }
-                        }
-                    }
-                    if (!p.has-right) : Rectangle {
-                        horizontal-stretch: 1;
-                        height: 46px;
-                        background: transparent;
-                    }
-                }
-            }
-            }
-            TouchArea {
-                clicked => {
-                    if (root.has-devices) {
-                        root.devices-expanded = !root.devices-expanded;
-                    }
-                }
+        // ---- 焦点落脚点：专门用来「把焦点从别处挪走」 ----------------
+        //
+        // 为什么需要它：fluent 的 ComboBox 一有焦点就画 2px 焦点环
+        // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
+        // 而它**被点开一次就一直持有焦点** —— 点开时 common/combobox-base.slint:152 做了
+        // `root.focus()`，选完项 popup 关掉后焦点仍留在内部 FocusScope 上（:126 的
+        // changed has-focus 只顺带把 popup-has-focus 清掉，不还焦点），于是那条边一直亮着。
+        //
+        // 试过、不管用的：在 selected 里同步调 `self.clear-focus()` —— 实测选完那两列边照旧
+        // （#191919/#171717 浅色、#FFFFFF 深色）。两种解释都指向同一件事：真焦点在它内部那个
+        // FocusScope 上（fluent 的 ComboBox 还把 has-focus 重新导出成了 out property），
+        // 组件根上同步撤一下根本撤不掉，或者撤掉了又被 popup 关窗装回来。
+        // **管用的**：把焦点挪到别的可聚焦元素上 —— 实测点一下旁边的 LineEdit，那两列立刻
+        // 回到卡片底色。所以放一个 0 尺寸的 FocusScope 当落脚点。
+        //
+        // 为什么撤焦点要**延后到 Timer 里**（这个坑很值钱）：selected 是在 popup 还开着的时候
+        // 发出的 —— 鼠标点选项是先 select() 再 popup.close()（fluent/combobox.slint:120 起的
+        // 列表项 clicked），键盘 ↓ 更早，move-selection-down() 里当场就 select() 了
+        // （common/combobox-base.slint:37）。在 selected 里同步抢焦点，popup 的 FocusScope 当场
+        // 失焦，随后的 popup.close() / 回车关窗再也不会发生：实测下拉框**一直挂在屏幕上**，
+        // 而 UIA 又报 Collapsed（popup-has-focus 已经被清掉），看起来就是「关不掉」。
+        // 所以改成一次性 Timer：等 popup 关干净了再让焦点走。
+        //
+        // 放在窗口最外层、且这个 VerticalLayout 的 spacing 是 0：两个都 0 宽 0 高，视觉与布局
+        // 都不影响（id 在 if 里可以往外引用，反过来不行，所以只能放外面 —— 见上面 limit-focus 那段）。
+        focus-anchor := FocusScope { width: 0px; height: 0px; }
+        blur-timer := Timer {
+            // 200ms：够 popup 关干净，又不至于让焦点环在眼前晃。
+            // 每次 selected 都重开一次（连按 ↓ 只会在最后一次之后 200ms 才挪焦点）。
+            interval: 200ms;
+            running: false;
+            triggered => {
+                self.running = false;
+                focus-anchor.focus();
             }
         }
 
-        // ---------------- 选择接收设备 ----------------
-        if (root.ask-target) : Card {
-            vertical-stretch: 0;
+        // ---------------- 选设备横幅（跨页） ----------------
+        // 多设备时手机推文件但没指定目标：这是「现在就得回答」的打断式询问，
+        // 不该被标签页藏起来，所以放在标签栏之上，三页都看得见。
+        if (root.ask-target) : Rectangle {
+            height: 60px;
+            background: HfxTheme.surface;
+
             VerticalLayout {
-                width: parent.width;
-                padding-left: 12px;
-                padding-right: 12px;
+                padding-left: 14px;
+                padding-right: 14px;
                 padding-top: 8px;
                 padding-bottom: 8px;
                 spacing: 4px;
@@ -590,7 +1037,7 @@ export component AppWindow inherits Window {
                 Text {
                     text: "有文件要推送，选择接收的设备：";
                     font-size: 12px;
-                    color: #1A1A1A;
+                    color: HfxTheme.text-dim;
                 }
                 for d[i] in root.devices : HorizontalLayout {
                     height: 26px;
@@ -598,7 +1045,7 @@ export component AppWindow inherits Window {
                     Text {
                         text: d.name;
                         font-size: 12px;
-                        color: #1A1A1A;
+                        color: HfxTheme.text-dim;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                     }
@@ -608,223 +1055,943 @@ export component AppWindow inherits Window {
                     }
                 }
             }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: HfxTheme.divider-soft;
+            }
         }
 
-        // 进度卡已经从主界面删掉（用户：「接收器里的进度条 ui 直接去掉」）。
-        // 传输进度只在独立的 TransferWindow 里看 —— 那里才是主角，主窗口只留设备 / 设置 / 提示。
-        // 下面的 file-text / session-text / xfer-visible 这些属性和回调还留着：
-        // gui_slint.rs 还在往里喂（一张卡换一种画法时不用改协议层），只是没人画了。
+        // ---------------- 标签栏 ----------------
+        // 背景取窗口底色（不是卡片白）：标签是「浮在页面上」的那一排。
+        // 选中态只靠文字颜色 + 下划线（不用色块）—— 色块要额外管「块上的字用黑还是白」，
+        // 下划线不用，浅色 / 深色 / 跟随系统 / 系统强调色 四种组合直接取现成 token。
+        Rectangle {
+            height: 33px;
+            background: HfxTheme.sunken-3;
 
-        // ---------------- 设置 ----------------
-        Card {
-            vertical-stretch: 0;
+            HorizontalLayout {
+                padding-left: 8px;
+                padding-right: 8px;
+                spacing: 2px;
+                alignment: start;
+
+                tab-recv := TabItem {
+                    label: "接收";
+                    active: root.tab == 0;
+                    clicked => { root.tab = 0; }
+                }
+                tab-dev := TabItem {
+                    label: "设备";
+                    active: root.tab == 1;
+                    clicked => { root.tab = 1; }
+                }
+                tab-set := TabItem {
+                    label: "设置";
+                    active: root.tab == 2;
+                    // 更新提示搬到了设置页：不给个记号，用户永远看不到「有新版本」。
+                    dot: root.update-state == 2;
+                    clicked => { root.tab = 2; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+
+            // 选中下划线：整排**只有一条**，切标签时滑过去（200ms，decelerate
+            // cubic-bezier(0,0,0,1)，WIN11-THEME.md 第四节）。
+            //
+            // 公式 x = 标签.x + (标签.width - 28px) / 2 里两个数各自的来历：
+            //   · 标签.width —— 不是写死的 88，是 TabItem 自己声明的 width: 88px
+            //     （见文件上面的 component TabItem）。标签变宽这里自动跟。
+            //   · 28px       —— 下划线自己的宽度，和改造前每颗标签里那条线**同一个值**
+            //     （原来写的是 width: 28px、x: (parent.width - 28px) / 2）。
+            //     所以居中偏移仍然是 (88-28)/2 = 30，落点和改造前逐像素一致。
+            //   · y —— tab-recv.y + height - 4px，等价于改造前的 parent.height - 4px
+            //     （标签 32 高、线 2 高），只是跟着布局走，不假设标签贴在 y=0。
+            // 结论：这条线**只比改造前多了「中途会动」**，起点终点一个像素没变；
+            // 不写 8 + 90*i 这种「序号乘宽度」，标签宽度 / 间距 / 内边距一改这里不用跟。
+            active-underline := Rectangle {
+                x: root.tab == 0 ? tab-recv.x + (tab-recv.width - 28px) / 2
+                 : root.tab == 1 ? tab-dev.x + (tab-dev.width - 28px) / 2
+                 : tab-set.x + (tab-set.width - 28px) / 2;
+                // 贴在标签底边（标签 32 高、线 2 高 → 上沿 = 32-4）。
+                // 用 tab-recv.y 而不是写死 28px：标签栏 33 高、标签 32 高，
+                // 垂直居中时标签 y 可能不是 0，跟着它算才不会差半像素。
+                y: tab-recv.y + tab-recv.height - 4px;
+                width: 28px;
+                height: 2px;
+                border-radius: 1px;
+                background: HfxTheme.accent;
+                animate x, width { duration: 200ms; easing: cubic-bezier(0, 0, 0, 1); }
+            }
+
+            Rectangle {
+                y: parent.height - 1px;
+                width: parent.width;
+                height: 1px;
+                background: HfxTheme.border;
+            }
+        }
+
+        // ---------------- 页体 ----------------
+        // 页体高度锁成 page-h：三页一样高，切页窗口不跳。
+        // 外面仍然套一层 ScrollView 兜底 —— 正常状态内容 <= 视口，不出滚动条；
+        // 万一将来字号 / DPI 变化让它溢出，这里是滚动，而不是把底栏裁掉。
+        ScrollView {
+            vertical-stretch: 1;
+
             VerticalLayout {
-                padding-left: 14px;
-                padding-right: 14px;
-                padding-top: 10px;
-                padding-bottom: 10px;
-                spacing: 6px;
+                padding: 12px;
+                spacing: 0px;
 
-                // 接收文件夹：标签在上，输入框自适应
-                Text { text: "接收文件夹"; font-size: 11px; color: #8A8A8A; }
-                HorizontalLayout {
-                    height: 30px;
-                    vertical-stretch: 0;
-                    spacing: 6px;
-                    LineEdit {
-                        horizontal-stretch: 1;
-                        text <=> root.dir-text;
-                        placeholder-text: "D:\\接收文件夹";
-                    }
-                    Button { text: "浏览…"; clicked => { root.browse-clicked(); } }
-                    Button { text: "打开"; clicked => { root.open-dir(); } }
-                }
+                Rectangle {
+                    // 页体的**下限**是 page-h，不再锁死成它（用户 12-05：
+                    // 「手动拉伸窗口时元素被截断，要做自动排列」）。
+                    // 锁死高度时，整个根布局的最大高度 = 内容高度，winit 就按这个
+                    // 上限设了窗口的 ptMaxTrackSize —— 于是用户拖边框**根本拉不大**，
+                    // 只能往里缩，缩到内容以下就开始裁。改成"下限 + 拉伸"之后：
+                    // 窗口拉大 → 这块跟着长（卡片留在顶上，下方是空白）；
+                    // 窗口缩小 → 到 page-h 就不再缩，再小就由外面的 ScrollView 滚动。
+                    // 只给下限、不拉伸：拉大窗口时内容保持自然高度、贴着顶部，
+                    // 多余的高度留给外面的 ScrollView（拉大 = 下方多一块空白，
+                    // 而不是把「接收文件夹」那张卡撑成一大片空卡片 —— 试过，很难看）。
+                    min-height: root.page-h;
+                    background: transparent;
+                    // 切页淡入（值由 Rust 每 16ms 推一格，见 page-fade 的注释）。
+                    // 只影响不透明度，不影响任何布局数值。
+                    opacity: root.page-fade;
 
-                Divider { }
+                    // ============ 第 1 页：接收（默认打开） ============
+                    if (root.tab == 0) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
+                        spacing: 9px;
 
-                // 端口 / 连接方式
-                HorizontalLayout {
-                    spacing: 14px;
-                    vertical-stretch: 0;
+                        // ---- 状态卡：只剩一行 ----
+                        // 设备明细搬到了「设备」页，所以这里不再有「展开 / 收起」：
+                        // 设备已经独占一页，再要一次「展开」就是多一次点击。
+                        // 右侧那颗「未启动 / 等待中 / 已连接」状态字也删了 ——
+                        // 它和左边的主标题是同义重复，颜色意义由图标承担。
+                        // vertical-stretch: 0 —— 窗口被拉高时卡片保持自然高度，
+                        // 别把「接收文件夹」那张卡撑成一大片空卡片（用户 12-05 要的
+                        // 是"重新排列"，不是"拉长"）。
+                        Card {
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                HorizontalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-top: 12px;
+                                    padding-bottom: 12px;
+                                    spacing: 12px;
 
-                    VerticalLayout {
-                        width: 110px;
-                        spacing: 3px;
-                        Text { text: "端口"; font-size: 11px; color: #8A8A8A; }
-                        // fluent 样式的 LineEdit 自带 `min-width: 160px`：放进 110px 宽的栏里
-                        // 它不会缩，而是往右溢出 51px —— 被后面的「连接方式」下拉框压住，
-                        // 看起来就是「端口输入框的底板和连接方式重叠了」。这里显式覆盖掉
-                        // 这个最小宽度（端口号就四位数，110px 足够），底板才不会再外溢。
-                        LineEdit { min-width: 110px; text <=> root.port-text; }
-                    }
+                                    Rectangle {
+                                        width: 40px;
+                                        height: 40px;
+                                        border-radius: 20px;
+                                        background: HfxTheme.sunken-3;
 
-                    VerticalLayout {
-                        horizontal-stretch: 1;
-                        spacing: 3px;
-                        Text { text: "连接方式"; font-size: 11px; color: #8A8A8A; }
-                        ComboBox {
-                            model: ["自动发现（USB / 局域网）", "指定 IP"];
-                            current-index <=> root.mode-index;
+                                        // 已连接用对勾（与手机端一致），其它状态用手机图标
+                                        Image {
+                                            visible: root.status-kind == 2;
+                                            source: @image-url("status-check.png");
+                                            colorize: root.status-color;
+                                            width: 22px;
+                                            height: 22px;
+                                            x: 9px;
+                                            y: 9px;
+                                        }
+                                        Image {
+                                            visible: root.status-kind != 2;
+                                            source: @image-url("status-phone.png");
+                                            colorize: root.status-color;
+                                            width: 22px;
+                                            height: 22px;
+                                            x: 9px;
+                                            y: 9px;
+                                        }
+                                    }
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        spacing: 2px;
+                                        Text { text: root.status-title; font-size: 17px; font-weight: 600; color: HfxTheme.text-dim; }
+                                        Text {
+                                            text: root.status-sub;
+                                            font-size: 11px;
+                                            color: HfxTheme.text-2;
+                                            wrap: no-wrap;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    Rectangle { horizontal-stretch: 1; }
+                                }
+
+                                // 点「开始接收」时的校验提示（端口 / 文件夹不对）和取消后的结果提示，
+                                // 都贴在状态卡里：用户刚按下的就是那颗按钮，提示就该出现在它旁边。
+                                if (root.message != "") : VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-bottom: 10px;
+                                    Text {
+                                        text: root.message;
+                                        font-size: 12px;
+                                        color: HfxTheme.warning;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                                if (root.notice-text != "") : VerticalLayout {
+                                    padding-left: 14px;
+                                    padding-right: 14px;
+                                    padding-bottom: 10px;
+                                    Text {
+                                        text: root.notice-text;
+                                        font-size: 12px;
+                                        color: HfxTheme.success;
+                                        wrap: word-wrap;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- 接收文件夹 ----
+                        Card {
+                            vertical-stretch: 0;
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                Text { text: "接收文件夹"; font-size: 11px; color: HfxTheme.text-3; }
+                                HorizontalLayout {
+                                    // 32 而不是 30：里面是 LineEdit + 两颗自带 Button（32 高），
+                                    // 行高比子控件矮 2px 就会被压住/裁掉底边 —— 和「移除」按钮
+                                    // 那次是同一类（行高 < 子控件高），2026-12-01 全仓排查时一起修的。
+                                    height: 32px;
+                                    vertical-stretch: 0;
+                                    spacing: 6px;
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        text <=> root.dir-text;
+                                        placeholder-text: "D:\\接收文件夹";
+                                    }
+                                    Button { text: "浏览…"; clicked => { root.browse-clicked(); } }
+                                    Button { text: "打开"; clicked => { root.open-dir(); } }
+                                }
+                            }
                         }
                     }
-                }
 
-                // 指定 IP（仅在指定 IP 模式显示）。
-                // 用 if 而不是 visible：Slint 里 visible:false 的元素**照样在布局里占位**，
-                // 用它隐藏这个输入框会白留 32px 空档（窗口因此被撑高，中间一大片空白）。
-                if root.mode-index == 1 : LineEdit {
-                    text <=> root.ip-text;
-                    placeholder-text: "192.168.1.5";
-                }
+                    // ============ 第 2 页：设备 ============
+                    if (root.tab == 1) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
+                        spacing: 9px;
 
-                Rectangle { height: 2px; }
+                        Card {
+                            // 撑满整页：一台设备都没有时也不留半张空卡
+                            vertical-stretch: 1;
 
-                Rectangle { height: 2px; }
-                CheckBox {
-                    text: "开机自动启动（登录后最小化运行）";
-                    checked <=> root.autostart;
-                    toggled => { root.autostart-toggled(root.autostart); }
-                }
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
 
-                CheckBox {
-                    text: "关闭窗口后最小化到托盘（后台继续等待连接）";
-                    checked <=> root.tray;
-                    toggled => { root.tray-toggled(root.tray); }
-                }
+                                HorizontalLayout {
+                                    height: 22px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "已连接的设备";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: HfxTheme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.devices.length == 0 ? "" : "\{root.devices.length} 台";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                    }
+                                }
 
-                CheckBox {
-                    text: "在右键「发送到」菜单里显示「发送到手机」";
-                    checked <=> root.sendto;
-                    toggled => { root.sendto-toggled(root.sendto); }
-                }
+                                Divider { }
 
-                // 限速：和手机端的同一个设置互相协商，取非零里较小的一个。
-                // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
-                // 这是本协议里唯一一个「0 有特殊含义」的字段，不写清楚会被理解反。
-                HorizontalLayout {
-                    spacing: 8px;
-                    Text {
-                        text: "限速";
-                        font-size: 12px;
-                        color: #444444;
-                        vertical-alignment: center;
-                    }
-                    // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
-                    //
-                    // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次
-                    // （i-slint-core/items/text.rs 里每次文本改动都 TriggerCallbacks），
-                    // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：配置被写两次、
-                    // 界面上的值在打字途中来回跳，而且中途那个「2」如果正好赶上一轮握手，
-                    // 就会用 2 MB/s 去跟手机协商。
-                    //
-                    // accepted 对应回车（Enter），limit-focus 由真变假对应「点了别处」，
-                    // 两者各存一次，语义和原生 Windows 的输入框一致。
-                    limit-edit := LineEdit {
-                        width: 64px;
-                        text <=> root.speed-limit-text;
-                        placeholder-text: "0";
-                        // edited 只在用户敲键时发（程序里改 text 不会触发），
-                        // 正好用来记「用户现在手里有没提交的输入」。
-                        edited => { root.limit-typed = true; }
-                        accepted => {
-                            root.limit-typed = false;
-                            root.speed-limit-changed(root.speed-limit-text);
-                            // 回车 = 提交**并结束编辑**：焦点得撤走。
-                            //
-                            // 以前只提交不撤焦点，框里那条蓝色下划线一直亮着
-                            // （用户原话「输入完按回车不能退出输入框焦点」），
-                            // 看起来像还在编辑、光标停在那儿，再点别处还得再来一次。
-                            // 撤焦点会让 has-focus 变假、触发下面那段 changed ——
-                            // 那时 limit-typed 已经置 false，不会再提交一遍。
-                            limit-edit.clear-focus();
+                                // 零设备：给一句「怎么才会有」，不留白板
+                                if (root.devices.length == 0) : VerticalLayout {
+                                    vertical-stretch: 1;
+                                    spacing: 4px;
+                                    Rectangle { vertical-stretch: 1; }
+                                    Text {
+                                        text: "还没有设备连接";
+                                        font-size: 12px;
+                                        color: HfxTheme.text-2;
+                                        horizontal-alignment: center;
+                                    }
+                                    Text {
+                                        text: "点「开始接收」后，手机连上来就会出现在这里";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle { vertical-stretch: 1; }
+                                }
+
+                                // 有设备：一行两个小卡片（和手机端首页的卡片风格一致）
+                                if (root.devices.length > 0) : VerticalLayout {
+                                    spacing: 6px;
+                                    for p in root.device-rows : HorizontalLayout {
+                                        spacing: 6px;
+                                        Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            border-radius: 10px;
+                                            background: HfxTheme.page-2;
+                                            VerticalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                Text {
+                                                    text: p.left.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: HfxTheme.text-dim;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.left.state + "  ·  " + p.left.rate;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-2;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        if (p.has-right) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            border-radius: 10px;
+                                            background: HfxTheme.page-2;
+                                            VerticalLayout {
+                                                padding-left: 10px;
+                                                padding-right: 10px;
+                                                spacing: 2px;
+                                                alignment: center;
+                                                Text {
+                                                    text: p.right.name;
+                                                    font-size: 12px;
+                                                    font-weight: 600;
+                                                    color: HfxTheme.text-dim;
+                                                    overflow: elide;
+                                                }
+                                                Text {
+                                                    text: p.right.state + "  ·  " + p.right.rate;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-2;
+                                                    overflow: elide;
+                                                }
+                                            }
+                                        }
+                                        if (!p.has-right) : Rectangle {
+                                            horizontal-stretch: 1;
+                                            height: 46px;
+                                            background: transparent;
+                                        }
+                                    }
+                                    // 通道总览（Rust 一直在喂 status-sub-full，就是「通道：a, b」那串）。
+                                    // 一台设备都没连上时 Rust 给的是光秃秃的「通道：」，那行不画 ——
+                                    // 否则界面上会留一根没有内容的「通道：」。
+                                    if (root.status-sub-full != "通道：" && root.status-sub-full != "") : Text {
+                                        text: root.status-sub-full;
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        // ---- 已信任的设备（从配对窗口搬来的）----
+                        //
+                        // 一行一条：名字 · 指纹前 8 位 · 上次见到（绝对时间） · 移除。
+                        // 同名多身份时在该行**下面**补一行小字，不写整段解释。
+                        // 高度固定：标题 22 + 分隔 1 + 列表 68 + 清理按钮行 32，加上下内边距 20、
+                        // 间距 18 = 161px（与 gui_slint.rs 的 TRUST_CARD_H 必须一致，改这里要同步）。
+                        Card {
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    height: 22px;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "已信任的设备";
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: HfxTheme.text;
+                                        vertical-alignment: center;
+                                    }
+                                    Text {
+                                        text: root.trusted.length == 0 ? "" : "\{root.trusted.length} 台";
+                                        font-size: 11px;
+                                        color: HfxTheme.text-3;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        horizontal-alignment: right;
+                                    }
+                                }
+
+                                Divider { }
+
+                                if root.trusted.length == 0 : Text {
+                                    text: "还没有已信任的设备。配过对的手机下次会出现在这里。";
+                                    font-size: 11px;
+                                    color: HfxTheme.text-3;
+                                    wrap: word-wrap;
+                                }
+
+                                if root.trusted.length > 0 : ScrollView {
+                                    // 高度由 Rust 按行数算好送进来（trust-list-h）：
+                                    // 写死 68px 时 4 条记录只露 2 条，用户第一眼看不到"重复的那两条"，
+                                    // 而找出重复正是这一页存在的理由。上限 200px，再多就滚动。
+                                    height: root.trust-list-h;
+                                    VerticalLayout {
+                                        // 行间距 4：行高 32（下面 HorizontalLayout 写死）＋ 4 = 每行占 36，
+                                        // 这个 36 和 gui_slint.rs 的 trust_list_height 是**同一个口径**，
+                                        // 改一边必须改另一边（列表高度写小了就会出现滚动条/末行被裁）。
+                                        spacing: 4px;
+                                        for row[i] in root.trusted : VerticalLayout {
+                                            spacing: 0px;
+                                            // 行高 32 是被**按钮高度**撑出来的，不是随手写的：
+                                            // 这颗「移除」是 26 高（原生对话框按钮的尺寸），上下各留 3px；
+                                            // 以前这里没写高度、按钮却是 32 高（还按每行 20 算），
+                                            // 相邻两行的按钮必然互相压住 —— 用户说的"贴得太近"就是这个。
+                                            HorizontalLayout {
+                                                height: 32px;
+                                                spacing: 8px;
+                                                Text {
+                                                    text: row.name;
+                                                    font-size: 12px;
+                                                    color: HfxTheme.text-2b;
+                                                    vertical-alignment: center;
+                                                    overflow: elide;
+                                                    horizontal-stretch: 1;
+                                                }
+                                                Text {
+                                                    text: row.hint;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-3;
+                                                    vertical-alignment: center;
+                                                }
+                                                Text {
+                                                    text: row.seen;
+                                                    font-size: 11px;
+                                                    color: HfxTheme.text-3;
+                                                    vertical-alignment: center;
+                                                }
+                                                AskButton {
+                                                    width: 64px;
+                                                    height: 26px;
+                                                    label: "移除";
+                                                    clicked => { root.remove-trusted(i); }
+                                                }
+                                            }
+                                            // 「同名 N 个身份」挂在**这一行下面**：32 的行高塞不进第二行字，
+                                            // 所以它单独占一行（13px ≈ 10px 字 + 行距），
+                                            // trust_list_height 里每有一条这样的记录就多加 13。
+                                            if row.dup != "" : Text {
+                                                height: 13px;
+                                                text: row.dup;
+                                                font-size: 10px;
+                                                color: HfxTheme.warning;
+                                                overflow: elide;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if root.trust-notice != "" : Text {
+                                    text: root.trust-notice;
+                                    font-size: 11px;
+                                    color: HfxTheme.text-2;
+                                    wrap: word-wrap;
+                                }
+
+                                // 清理确认：把"要删哪几条"原文摆出来，用户看完再点。
+                                // 默认保留哪一条由程序算（每组同名只留最近用过的），但**绝不自己动手**。
+                                if root.cleanup-pending : VerticalLayout {
+                                    spacing: 6px;
+                                    // 固定高度的滚动区：清单可能很长，直接放 Text 会把下面的
+                                    // 「确认清理」顶出窗口 —— 那就是"看不见的确认框"。
+                                    ScrollView {
+                                        height: 54px;
+                                        Text {
+                                            text: root.cleanup-text;
+                                            font-size: 11px;
+                                            color: HfxTheme.text-2;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        height: 26px;
+                                        spacing: 8px;
+                                        Rectangle { horizontal-stretch: 1; }
+                                        // 清理确认框属于"破坏性操作的三选一"，和原生确认框同类：
+                                        // 用原生按钮，别在这里混一套应用自己的按钮（只改一半会更怪）。
+                                        NativeButton {
+                                            width: 88px;
+                                            label: "取消";
+                                            clicked => { root.cleanup-cancel(); }
+                                        }
+                                        NativeButton {
+                                            width: 104px;
+                                            label: "确认清理";
+                                            clicked => { root.cleanup-confirm(); }
+                                        }
+                                    }
+                                }
+
+                                if root.trust-dup-count > 0 && !root.cleanup-pending : HorizontalLayout {
+                                    height: 32px;
+                                    spacing: 8px;
+                                    Rectangle { horizontal-stretch: 1; }
+                                    AskButton {
+                                        width: 128px;
+                                        label: "清理同名旧记录";
+                                        clicked => { root.cleanup-trusted(); }
+                                    }
+                                }
+                            }
                         }
                     }
-                    Text {
-                        text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
-                        font-size: 11px;
-                        color: #8A8A8A;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                }
 
-                // 同上：用 if 而不是 visible，否则没消息时也占着一行字的高度。
-                if root.message != "" : Text {
-                    text: root.message;
-                    font-size: 11px;
-                    color: #9D5D00;
-                }
+                    // ============ 第 3 页：设置 ============
+                    if (root.tab == 2) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
+                        spacing: 9px;
 
-                // 有新版才出现的一行
-                if root.update-state == 2 : HorizontalLayout {
-                    height: 30px;
-                    vertical-stretch: 0;
-                    spacing: 8px;
-                    Rectangle {
-                        width: 8px;
-                        height: 8px;
-                        border-radius: 4px;
-                        background: #005FB8;
-                    }
-                    Text {
-                        text: root.update-text;
-                        font-size: 12px;
-                        color: #005FB8;
-                        vertical-alignment: center;
-                        horizontal-stretch: 1;
-                    }
-                    Button {
-                        text: "去下载";
-                        clicked => { root.update-clicked(); }
-                    }
-                }
+                        Card {
+                            vertical-stretch: 1;
 
-                if root.update-state == 3 : Text {
-                    text: root.update-text;
-                    font-size: 12px;
-                    color: #005FB8;
-                }
+                            VerticalLayout {
+                                padding-left: 14px;
+                                padding-right: 14px;
+                                padding-top: 10px;
+                                padding-bottom: 10px;
+                                // 4 而不是 6：卡片里多了一行 26px 的第二层标签栏。
+                                // 146（PAGE_H）= 20 内边距 + 26 标签栏 + 4 间距 + 94 内容。
+                                // 94 是「连接」的上限（限速 32 + 5 + 端口 32 + 5 + 开机启动 20），
+                                // 底下还余 2px 给字号 / DPI 的取整误差。这个数是倒推出来的，
+                                // 和 gui_slint.rs 的 PAGE_H 一起改，别单改一边。
+                                spacing: 4px;
 
-                if root.update-state == 4 : Text {
-                    text: root.update-text;
-                    font-size: 11px;
-                    color: #9D5D00;
-                }
+                                // ---- 第二层标签页：常规 / 连接 ----
+                                // 用户 12-05：「设置窗口的更多设置展开按钮删除，对设置项做分类做
+                                // 第二层标签页」。原来「端口 / 连接方式 / 开机启动」收在「更多设置」
+                                // 折叠里：折叠本身要多一次点击，展开还要把窗口撑高 90px（Rust 那边
+                                // 记着 want_h），而且它是全局状态 —— 展开后切走再回来还是高的。
+                                // 现在按语义分两组，两组都一键直达，窗口高度不随展开变。
+                                //
+                                // 「常规」在前、且是默认页：主题 / 强调色 / 托盘 / 发送到菜单是装完
+                                // 第一次就会碰的那一类；端口 / 连接方式是一次性配置，进来再切。
+                                //
+                                // 高度 26、标签 72 宽的来历见上面 spacing 那段和 SettingTab 的注释。
+                                // 外层是 Rectangle 而不是直接把标签放进卡片布局里：键盘那个 0 宽的 FocusScope
+                                // 必须绝对定位（在 HorizontalLayout 里 x 由布局决定，写 x: 0 会编译失败 ——
+                                // Slint 1.18 报「The property x cannot be set for elements placed in this layout」）。
+                                Rectangle {
+                                    height: 26px;
+                                    // 读屏：这是一组标签页（不是一排按钮），delegate-focus 报键盘焦点停在第几颗。
+                                    accessible-role: tab-list;
+                                    accessible-delegate-focus: tab-focus.has-focus ? tab-focus.focused-tab : root.settings-tab;
 
-                if root.update-state == 5 : Text {
-                    text: root.update-text;
-                    font-size: 11px;
-                    color: #0F7B0F;
-                    overflow: elide;
-                }
+                                    HorizontalLayout {
+                                        spacing: 4px;
 
-                Divider { }
+                                        tab-common := SettingTab {
+                                            label: "常规";
+                                            active: root.settings-tab == 0;
+                                            focused: tab-focus.has-focus && tab-focus.focused-tab == 0;
+                                            // 鼠标点完也要能接着按 ←/→：把焦点收进这排标签的 FocusScope。不这么做，
+                                            // 焦点还停在上一个控件上（甚至已经没有焦点），键盘事件根本走不到下面那个
+                                            // key-pressed —— 实测（2026-12-05）：点「连接」之后再按 ←，页面一动不动，
+                                            // 要按两次 Tab 才生效。
+                                            // focused-tab 还要在这里显式同步：焦点已经在这一排时再 focus() 是空操作，
+                                            // changed has-focus 不会重发，只靠它会把 focused-tab 留在上一颗上。
+                                            clicked => {
+                                                root.settings-tab = 0;
+                                                tab-focus.focused-tab = 0;
+                                                tab-focus.focus();
+                                            }
+                                        }
+                                        tab-conn := SettingTab {
+                                            label: "连接";
+                                            active: root.settings-tab == 1;
+                                            focused: tab-focus.has-focus && tab-focus.focused-tab == 1;
+                                            clicked => {
+                                                root.settings-tab = 1;
+                                                tab-focus.focused-tab = 1;
+                                                tab-focus.focus();
+                                            }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
 
-                HorizontalLayout {
-                    height: 32px;
-                    vertical-stretch: 0;
-                    spacing: 8px;
-                    Rectangle { horizontal-stretch: 1; }
-                    // 用 if 而不是 visible：不接收时这颗按钮不该占位（占位会把
-                    // 「开始接收」往左挤，右边留一道和按钮等宽的空白）。
-                    if root.running : SecondaryButton {
-                        label: "停止接收";
-                        clicked => { root.stop-clicked(); }
-                    }
-                    PrimaryButton {
-                        label: "开始接收";
-                        enabled: !root.running;
-                        clicked => { root.start-clicked(); }
+                                    // 键盘入口：整排一个焦点停靠点（0 宽，Tab 落进来，←/→ 在组内走）。
+                                    // 换页和焦点一起动，不做「先移焦点再按回车确认」—— 两颗标签的组里
+                                    // 多一步确认只会让人以为没反应。边界不循环（最左按 ← 不动），和 Win11 一致。
+                                    //
+                                    // 谁来点亮它：① Tab 走焦点链落进来；② 鼠标点上面那颗 SettingTab
+                                    // （它的 clicked 里 focus() 到这里，见上面的注释）。少了 ②，用户
+                                    // 点完标签再按 ←/→ 是没反应的 —— 那是 2026-12-05 报上来的现象。
+                                    tab-focus := FocusScope {
+                                        x: 0;
+                                        width: 0px;
+                                        height: parent.height;
+                                        property <int> focused-tab: 0;
+                                        // Tab 刚落到这一排时，焦点圈先盖在当前选中的那颗上（而不是永远从 0 开始）。
+                                        changed has-focus => {
+                                            if (self.has-focus) {
+                                                self.focused-tab = root.settings-tab;
+                                            }
+                                        }
+                                        key-pressed(event) => {
+                                            if (event.text == Key.LeftArrow && self.focused-tab > 0) {
+                                                self.focused-tab -= 1;
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            if (event.text == Key.RightArrow && self.focused-tab < 1) {
+                                                self.focused-tab += 1;
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            if (event.text == Key.Return || event.text == Key.Space) {
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
+                                    }
+                                }
+
+                                // ---- 常规（默认页）----
+                                if (root.settings-tab == 0) : VerticalLayout {
+                                    spacing: 5px;
+
+                                    // ---- 外观 ----
+                                    // 明暗：跟随系统 / 浅色 / 深色。用户要的是 WinUI 3 的浅色/暗色主题，
+                                    // 电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
+                                    // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的
+                                    // 底色和描边，自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+
+                                        Text {
+                                            text: "主题";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 150px;
+                                            model: ["跟随系统", "浅色", "深色"];
+                                            // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
+                                            // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0
+                                            // 写回全局，把 Rust 刚设好的 2（深色）覆盖掉。
+                                            current-index: HfxTheme.mode;
+                                            // selected 回传的是**文字**不是下标（Slint 1.18：
+                                            // common/combobox-base.slint:16 callback selected(current-value: string)），
+                                            // 所以在这一处把文字对回 0/1/2。
+                                            //
+                                            // 为什么这里要把焦点挪走：fluent 的 ComboBox 一有焦点就画一圈 2px 焦点环
+                                            // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
+                                            // 而选完一项后焦点**留在控件上** —— 那条边就一直亮着。实测（浅色，右边框里侧两列）：
+                                            // 未操作 #EFEFEF（就是描边本身），选完变 #191919/#171717；深色下同样两列变 #FFFFFF。
+                                            // 用户说的「选完黑边不消失」就是它。
+                                            //
+                                            // 用 selected 而不是 changed current-index：后者在启动时（Rust 设 mode）和
+                                            // 程序改值时也会空响一次，撤焦点就会误伤；selected 只在**用户选中**那一刻发。
+                                            // （注意 selected 发得比 popup 关掉还早，所以不能在这里同步抢焦点 —— 见下面那行。）
+                                            //
+                                            // 覆盖不到的情形（写在这里，免得下一个人以为已经全覆盖）：
+                                            // 打开下拉 → 一项都不选 → 按 Esc 或点空白处关掉。这条路径没有 selected，
+                                            // 焦点环会留在控件上。做不到的原因不是「没想到」：Slint 1.18 的 fluent ComboBox
+                                            // 只重新导出了 model / enabled / has-focus / current-index / current-value / selected，
+                                            // 下拉开合状态在私有的 ComboBoxBase.popup-has-focus 里
+                                            // （common/combobox-base.slint:14），外部拿不到「下拉关了」这个信号，
+                                            // 也就没有地方挂 clear-focus()。它也不属于本次要修的 bug（用户报的是「选了之后」）。
+                                            selected(text) => {
+                                                HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
+                                                HfxTheme.appearance-changed(HfxTheme.mode);
+                                                // 别在这里**同步**撤焦点：self.clear-focus() 实测撤不掉，
+                                                // 而挪到别的元素上又会把 popup 卡在屏幕上（popup 还没关）。
+                                                // 交给窗口里那个一次性 Timer + 0 尺寸落脚点：
+                                                // 理由与实测数据都写在窗口最外层的 focus-anchor / blur-timer 上。
+                                                blur-timer.running = true;
+                                            }
+                                        }
+
+                                        // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
+                                        // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力。
+                                        // checked 用单向绑定 + toggled 回写（双向绑定会让控件在初始化时
+                                        // 把自己的默认值写回全局，覆盖刚读出来的配置）。
+                                        use-accent-check := CheckBox {
+                                            text: "使用系统强调色";
+                                            checked: HfxTheme.use-accent;
+                                            toggled => {
+                                                HfxTheme.use-accent = use-accent-check.checked;
+                                                HfxTheme.use-accent-toggled(use-accent-check.checked);
+                                            }
+                                        }
+
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    // ---- 关窗行为（常驻，归「常规」页）----
+                                    // 这是唯一一个会改变用户对「我点了 ✕ 之后程序还在吗」预期的开关，
+                                    // 要藏进第二层标签里会变成投诉 —— 所以它留在默认的「常规」页第一屏。
+                                    CheckBox {
+                                        text: "关闭窗口后最小化到托盘（后台继续等待连接）";
+                                        checked <=> root.tray;
+                                        toggled => { root.tray-toggled(root.tray); }
+                                    }
+
+                                    // ---- 发送到菜单 ----
+                                    CheckBox {
+                                        text: "在右键「发送到」菜单里显示「发送到手机」";
+                                        checked <=> root.sendto;
+                                        toggled => { root.sendto-toggled(root.sendto); }
+                                    }
+                                }
+
+                                // ---- 连接 ----
+                                if (root.settings-tab == 1) : VerticalLayout {
+                                    spacing: 5px;
+
+                                    // ---- 限速 ----
+                                    // 和手机端的同一个设置互相协商，取非零里较小的一个。
+                                    // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
+                                    // 这是本协议里唯一一个「0 有特殊含义」的字段。
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "限速";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
+                                        // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次，
+                                        // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：
+                                        // 配置被写两次、界面上的值在打字途中来回跳。
+                                        limit-edit := LineEdit {
+                                            width: 64px;
+                                            text <=> root.speed-limit-text;
+                                            placeholder-text: "0";
+                                            // 焦点变化写回根属性：失焦提交靠上面那段 changed limit-focus。
+                                            changed has-focus => { root.limit-focus = self.has-focus; }
+                                            // edited 只在用户敲键时发（程序里改 text 不会触发），
+                                            // 正好用来记「用户现在手里有没提交的输入」。
+                                            edited => { root.limit-typed = true; }
+                                            accepted => {
+                                                root.limit-typed = false;
+                                                root.speed-limit-changed(root.speed-limit-text);
+                                                // 回车 = 提交**并结束编辑**：焦点得撤走，
+                                                // 否则框里那条蓝色下划线一直亮着，像还在编辑。
+                                                limit-edit.clear-focus();
+                                            }
+                                        }
+                                        Text {
+                                            text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
+                                            font-size: 11px;
+                                            color: HfxTheme.text-3;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
+                                    }
+
+                                    // ---- 端口 / 连接方式 ----
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "端口";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        // fluent 样式的 LineEdit 自带 min-width: 160px，
+                                        // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
+                                        // 端口号就四位数，110px 足够，底板才不会外溢。
+                                        LineEdit {
+                                            min-width: 110px;
+                                            max-width: 110px;
+                                            text <=> root.port-text;
+                                        }
+                                        Text {
+                                            text: "连接方式";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 200px;
+                                            model: ["自动发现（USB / 局域网）", "指定 IP"];
+                                            current-index <=> root.mode-index;
+                                            // 选完撤焦点，别留焦点环 —— 和上面「主题」那颗同一个毛病
+                                            // （实测浅色 #191919/#171717、深色 #FFFFFF 两列边），理由和 Esc 那条
+                                            // 覆盖不到的说明都写在「主题」那颗上，不再抄一遍。
+                                            // 这里既然已经用 <=> 双向绑定，就只加 selected，绝不加
+                                            // changed current-index —— 那条会和绑定互相触发。
+                                            selected(v) => { blur-timer.running = true; }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    // 指定 IP（仅在指定 IP 模式显示）。
+                                    // 用 if 而不是 visible：visible:false 的元素照样占位。
+                                    if (root.mode-index == 1) : HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "IP 地址";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.ip-text;
+                                            placeholder-text: "192.168.1.5";
+                                        }
+                                    }
+
+                                    CheckBox {
+                                        text: "开机自动启动（登录后最小化运行）";
+                                        checked <=> root.autostart;
+                                        toggled => { root.autostart-toggled(root.autostart); }
+                                    }
+                                }
+
+                                // ---- 更新提示（有才出现）----
+                                // 高度 32 = 里面那颗「去下载」自带 Button 的高度（原来是 30，被压 2px）
+                                if (root.update-state == 2) : HorizontalLayout {
+                                    height: 32px;
+                                    vertical-stretch: 0;
+                                    spacing: 8px;
+                                    Rectangle {
+                                        width: 8px;
+                                        height: 8px;
+                                        border-radius: 4px;
+                                        background: HfxTheme.accent;
+                                    }
+                                    Text {
+                                        text: root.update-text;
+                                        font-size: 12px;
+                                        color: HfxTheme.accent;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                    }
+                                    Button {
+                                        text: "去下载";
+                                        clicked => { root.update-clicked(); }
+                                    }
+                                }
+
+                                if (root.update-state == 3) : Text {
+                                    text: root.update-text;
+                                    font-size: 12px;
+                                    color: HfxTheme.accent;
+                                }
+
+                                if (root.update-state == 4) : Text {
+                                    text: root.update-text;
+                                    font-size: 11px;
+                                    color: HfxTheme.warning;
+                                }
+
+                                if (root.update-state == 5) : Text {
+                                    text: root.update-text;
+                                    font-size: 11px;
+                                    color: HfxTheme.success;
+                                    overflow: elide;
+                                }
+
+                                // 内容不满时把东西顶到上面，别让它们浮在卡片中央
+                                Rectangle { vertical-stretch: 1; }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 这里原来有一个 vertical-stretch:1 的占位矩形，用来把内容顶到窗口顶部。
-        // 去掉它：它在 ScrollView 里会把「滚动内容高度」撑成视口高度，于是内容明明
-        // 放得下、ScrollView 还是判定要滚，右侧就一直挂一条滚动条（373 行那次老
-        // 截图里的那条）。没有它，内容按自然高度排，视口够大就不滚。
-    }
+        // ---------------- 常驻底栏 ----------------
+        // 在 ScrollView 外面：任何一页、任何内容高度下，这三颗按钮都在原地。
+        // 「配对手机…」放最左边，占的是这一行本来就有的留白，不增加任何高度。
+        HorizontalLayout {
+            height: 44px;
+            padding-left: 12px;
+            padding-right: 12px;
+            padding-bottom: 12px;
+            spacing: 8px;
+
+            SecondaryButton {
+                label: "配对手机…";
+                clicked => { root.pair-clicked(); }
+            }
+            // 扫码连接（3.9）：电脑出码、手机扫。广播被掐的局域网靠它，
+            // 普通家庭网也能少点一次「在手机上点启动服务」。
+            SecondaryButton {
+                label: "扫码连接";
+                clicked => { root.qr-clicked(); }
+            }
+            Rectangle { horizontal-stretch: 1; }
+            // 右侧那个位置是「你现在最该点的按钮」，运行态和空闲态各放各的：
+            //   · 空闲：「开始接收」主色实心，把手机接进来；
+            //   · 运行：「停止接收」**占同一个位置**，用次要+危险的描边红，
+            //     而不是让一颗置灰的「开始接收」占着主位（2026-11-29 真机：
+            //     主位放死按钮，想停的人得往左找一个不显眼的按钮，
+            //     我自己点错过一次 —— 点在置灰的开始接收上，界面一帧都没动）。
+            // 用 if 而不是 visible：visible:false 的元素照样占位。
+            if (!root.running) : PrimaryButton {
+                label: "开始接收";
+                clicked => { root.start-clicked(); }
+            }
+            if (root.running) : SecondaryButton {
+                label: "停止接收";
+                danger: true;
+                clicked => { root.stop-clicked(); }
+            }
+        }
     }
 
     // 取消接收的确认框不在这儿画了：它是独立窗口 CancelAskWindow（见文件开头），
@@ -851,7 +2018,7 @@ export component AppWindow inherits Window {
 //   * 文字 #000000 —— 主文案 (46,50) 一带、明细行「详细信息」(60,141) 一带的最暗
 //     像素都是纯黑（图上那些彩色点是 ClearType 的次像素红蓝边，不是字色）。
 //     原来是 #1A1A1A，按图改成 #000000。
-//   * 三角 ▼ 最暗 #1F1F1F（(31,141..147) 那条细线），本质上还是黑，和文字同色。
+//   * 三角 ▼ 最暗 HfxTheme.text-deep（(31,141..147) 那条细线），本质上还是黑，和文字同色。
 //   * ✕ 图标 (409..416, 64..82) 最暗 #000000；⏸ 同样 #000000。
 //   * 「详细信息」那一行：三角墨迹 x=31..41、文字 x=51..98（4 个字 48px → 12px 字），
 //     墨迹 y=139..149；配 22px 的行高正好是 y=133..155 这个框（行内居中），
@@ -927,7 +2094,7 @@ component XferOperation inherits Rectangle {
                 font-size: 14px;
                 // #000000 = 参考图主文案「正在将…」那一行的最暗像素（(46,50) 一带，纯黑），
                 // 原来是 #1A1A1A（比原生浅一档）
-                color: #000000;
+                color: HfxTheme.text;
                 height: 20px;
                 vertical-alignment: center;
                 overflow: elide;
@@ -949,7 +2116,7 @@ component XferOperation inherits Rectangle {
                     font-weight: 600;
                     // #000000 = 参考图「已完成 8%」大字的最暗像素（(28..120, 66..79) 里的纯黑）；
                     // 失败那一行的红 #C42B1C 没动（参考图里没有失败态可采，沿用现值）
-                    color: root.op.failed ? #C42B1C : #000000;
+                    color: root.op.failed ? HfxTheme.danger : HfxTheme.text;
                     vertical-alignment: center;
                 }
                 // 排队中这一块还没开始传，没有百分比可言：写「0%」看着像传了但卡住，
@@ -965,7 +2132,7 @@ component XferOperation inherits Rectangle {
                     // 和旁边 12px 的明细、右边 12px 的按钮字不齐。13 是三档里最小的一档，
                     // 再小（12 与明细同号）就看不出它是这一块的主语了。
                     font-size: 13px;
-                    color: #616161;
+                    color: HfxTheme.text-2;
                     vertical-alignment: center;
                 }
                 Text {
@@ -973,7 +2140,7 @@ component XferOperation inherits Rectangle {
                     // #616161 = 沿用现值：参考图里没有次级灰字（正文全是黑的），
                     // 这已经是中性灰（R=G=B），不存在「太鲜艳」的问题
                     font-size: 12px;
-                    color: #616161;
+                    color: HfxTheme.text-2;
                     vertical-alignment: center;
                     horizontal-stretch: 1;
                     overflow: elide;
@@ -984,7 +2151,7 @@ component XferOperation inherits Rectangle {
                     width: root.op.paused ? 36px : 30px;
                     height: 28px;
                     border-radius: 4px;
-                    background: pause-ta.has-hover ? #F0F0F0 : transparent;
+                    background: pause-ta.has-hover ? HfxTheme.hover-2 : transparent;
                     // 排队中的块没有在跑，暂停 / 继续对它没有意义（点了也只会暂停别的块）
                     visible: !root.op.done && !root.op.waiting;
 
@@ -996,7 +2163,7 @@ component XferOperation inherits Rectangle {
                         y: 8px;
                         width: 3px;
                         height: 12px;
-                        background: #000000;
+                        background: HfxTheme.text;
                     }
                     Rectangle {
                         visible: !root.op.paused;
@@ -1004,13 +2171,13 @@ component XferOperation inherits Rectangle {
                         y: 8px;
                         width: 3px;
                         height: 12px;
-                        background: #000000;
+                        background: HfxTheme.text;
                     }
                     Text {
                         visible: root.op.paused;
                         text: "继续";
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -1031,7 +2198,7 @@ component XferOperation inherits Rectangle {
                     width: 30px;
                     height: 28px;
                     border-radius: 4px;
-                    background: cancel-ta.has-hover ? #F0F0F0 : transparent;
+                    background: cancel-ta.has-hover ? HfxTheme.hover-2 : transparent;
                     // 失败时也要留着这颗 ✕：它是把「接收失败」这个窗口关掉的唯一按钮
                     // 排队中的块也不给 ✕：取消是**这一轮传输**的事（control.rs 里是进程级
                     // 标志），从一块还没开始的块上点取消，停掉的是正在传的那一块 —— 骗人。
@@ -1042,7 +2209,7 @@ component XferOperation inherits Rectangle {
                         text: "×";
                         font-size: 18px;
                         // #000000 = 参考图右上角 ✕ 图标 (409..416, 64..82) 的最暗像素，原来是 #1A1A1A
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 100%;
                         height: 100%;
                         horizontal-alignment: center;
@@ -1069,7 +2236,7 @@ component XferOperation inherits Rectangle {
             if root.op.failed : Text {
                 text: root.op.fail-text;
                 font-size: 12px;
-                color: #C42B1C;
+                color: HfxTheme.danger;
                 height: 20px;
                 width: 100%;
                 vertical-alignment: center;
@@ -1108,9 +2275,9 @@ component XferOperation inherits Rectangle {
                 // 不是这个画法的问题，是切分点算错了（未知归属在中间一分为二，见 §6.1c）。
                 bar := Rectangle {
                     height: 15px;
-                    background: #E6E6E6;
+                    background: HfxTheme.track;
                     border-width: 1px;
-                    border-color: #BCBCBC;
+                    border-color: HfxTheme.border-strong;
                     border-radius: 0px;
                     clip: true;
 
@@ -1131,7 +2298,7 @@ component XferOperation inherits Rectangle {
                             height: 100%;
                             // 暂停 → 深琥珀 #9D5D00（参考图 native-paused.png 整条 (200,97) 都是它；
                             // 这一轮补上：以前暂停时条子还是绿的，和原生的「暂停色」差着一档）
-                            background: root.op.paused ? #9D5D00 : #0F7B0F;
+                            background: root.op.paused ? HfxTheme.warning : HfxTheme.success;
                             clip: true;
 
                             // 流光：**一道光扫整条**，不是每截各扫各的。
@@ -1165,7 +2332,7 @@ component XferOperation inherits Rectangle {
                         x: 1px + (bar.width - 2px) * seg.x;
                         width: 1px;
                         height: bar.height - 2px;
-                        background: #F2F2F2;
+                        background: HfxTheme.sunken-2;
                     }
                 }
             }
@@ -1184,7 +2351,7 @@ component XferOperation inherits Rectangle {
         // ---- 分隔线：贯穿整窗（参考图就是整窗宽，不带内边距）----
         // #E3E3E3 = 参考图 (10,122)/(200,122)/(440,122)，整行 447 个像素全是这个值。
         // 颜色本来就是对的（不是深灰），扎眼是上面那个 0 间距造成的，所以这里只保留原色。
-        Rectangle { height: 1px; background: #E3E3E3; }
+        Rectangle { height: 1px; background: HfxTheme.border; }
 
         // ---- 下半：详情（展开时）+「详细信息 / 简略信息」开关行 ----
         // 顺序照原生 native-details.png：分隔线 → 名称 / 剩余时间 / 剩余项目 → 大聚合条
@@ -1215,7 +2382,7 @@ component XferOperation inherits Rectangle {
                 Text {
                     text: "名称：" + root.op.file-name;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1225,7 +2392,7 @@ component XferOperation inherits Rectangle {
                     // 算不出来时 Rust 传「正在计算...」（原生的写法就是这个）
                     text: "剩余时间：" + root.op.eta-text;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1234,7 +2401,7 @@ component XferOperation inherits Rectangle {
                 Text {
                     text: "剩余项目：" + root.op.remain-text;
                     font-size: 12px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     height: 18px;
                     width: 100%;
                     vertical-alignment: center;
@@ -1266,7 +2433,7 @@ component XferOperation inherits Rectangle {
                     height: 80px;
                     // 外框用「底色 + 内嵌两块」画，不用 border-width —— 后者对子元素的坐标系
                     // 是内缩还是原点是 Slint 的实现细节，直接摆坐标最稳。
-                    background: #BCBCBC;
+                    background: HfxTheme.border-strong;
                     clip: true;
 
                     // 内侧 1px #E6E6E6（顶和底；左右两边也被这一层盖住）
@@ -1275,7 +2442,7 @@ component XferOperation inherits Rectangle {
                         y: 1px;
                         width: parent.width - 2px;
                         height: parent.height - 2px;
-                        background: #E6E6E6;
+                        background: HfxTheme.track;
                     }
 
                     // ---- 图表主体 76px（贴完原生实测的 463x302 复制对话框）----
@@ -1294,7 +2461,7 @@ component XferOperation inherits Rectangle {
                         y: 2px;
                         width: parent.width - 4px;
                         height: 76px;
-                        background: #FFFFFF;
+                        background: HfxTheme.surface;
                         clip: true;
 
                         // ---- 已完成区：浅绿底 ----
@@ -1303,7 +2470,7 @@ component XferOperation inherits Rectangle {
                             y: 0px;
                             width: body.width * root.op.fill;
                             height: 100%;
-                            background: #A7E591;
+                            background: HfxTheme.success-mid-2;
                         }
 
                         // ---- 已完成区：网格 + 速度面积（整块裁到已完成区间）----
@@ -1319,12 +2486,12 @@ component XferOperation inherits Rectangle {
                                 y: 0px;
                                 width: 1px;
                                 height: 100%;
-                                background: #8EDD7B;
+                                background: HfxTheme.success-mid;
                             }
-                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: #8EDD7B; }
-                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: #8EDD7B; }
+                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
+                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: HfxTheme.success-mid; }
 
                             // 面积画在网格之上（原生曲线区内网格是被盖住的）
                             // fit 必须写 fill（= 拉伸）：Path 默认的 contain 会「等比缩放 + 居中」，
@@ -1341,7 +2508,7 @@ component XferOperation inherits Rectangle {
                                 viewbox-height: 76;
                                 commands: root.op.curve-path;
                                 // 暂停 → 面积换琥珀 #9D5D00（网格、黑线不变）
-                                fill: root.op.paused ? #9D5D00 : #06B025;
+                                fill: root.op.paused ? HfxTheme.warning : HfxTheme.success-bright;
                             }
                         }
 
@@ -1360,13 +2527,13 @@ component XferOperation inherits Rectangle {
                                 y: 0px;
                                 width: 1px;
                                 height: 100%;
-                                background: #CDEFD3;
+                                background: HfxTheme.success-soft;
                                 visible: (body.width * (i + 1) / 10) > (body.width * root.op.fill);
                             }
-                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: #CDEFD3; }
-                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: #CDEFD3; }
+                            Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 46px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
+                            Rectangle { x: 0px; y: 61px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
                         }
 
                         // ---- 黑线：整条横贯（未完成区里也有），压在其它所有东西之上 ----
@@ -1377,7 +2544,7 @@ component XferOperation inherits Rectangle {
                             y: root.op.guide-y * 1px;
                             width: 100%;
                             height: 1px;
-                            background: #000000;
+                            background: HfxTheme.text;
                         }
 
                         // ---- 「速度: xx MB/秒」：底边恒在黑线上方 6px，靠右留 6px ----
@@ -1385,7 +2552,7 @@ component XferOperation inherits Rectangle {
                         Text {
                             text: root.op.speed-text;
                             font-size: 12px;
-                            color: #000000;
+                            color: HfxTheme.text;
                             x: 0px;
                             // 字底 = 黑线上方 6px（原生 4 帧实测都是 6px）：
                             // 12px 字在 18px 高的盒子里垂直居中，盒子底 = y + 18，
@@ -1415,7 +2582,7 @@ component XferOperation inherits Rectangle {
                     Text {
                         text: row.name;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 110px;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1423,7 +2590,7 @@ component XferOperation inherits Rectangle {
                     Text {
                         text: row.amount;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         horizontal-stretch: 1;
                         vertical-alignment: center;
                         overflow: elide;
@@ -1432,7 +2599,7 @@ component XferOperation inherits Rectangle {
                         // 「9.2 MB/s」/「已完成」/「0 KB/s」（Rust 那边按状态给）
                         text: row.rate;
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         width: 78px;
                         horizontal-alignment: right;
                         vertical-alignment: center;
@@ -1442,7 +2609,7 @@ component XferOperation inherits Rectangle {
                         text: row.percent + "%";
                         font-size: 12px;
                         // #616161 = 次级灰（和收起态 detail-text 同一个灰，中性、不艳）
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         width: 44px;
                         horizontal-alignment: right;
                         vertical-alignment: center;
@@ -1452,7 +2619,7 @@ component XferOperation inherits Rectangle {
                 if root.op.rows.length == 0 : Text {
                     text: "这一轮还没有分通道数据";
                     font-size: 12px;
-                    color: #8A8A8A;
+                    color: HfxTheme.text-3;
                     height: 22px;
                     vertical-alignment: center;
                 }
@@ -1547,7 +2714,7 @@ export component TransferWindow inherits Window {
     private property <float> content-h: Math.min(root.raw-content-h, root.cap-h);
     // 确认框现在是独立窗口，不再需要把高度撑到 216 —— 传“细节”让位给它自己的窗口
     preferred-height: root.content-h * 1px;
-    background: #FFFFFF;
+    background: HfxTheme.surface;
 
     // ---- 纵向堆叠的操作块（一块 = 一条传输任务）----
     // Rust 每帧按任务组装，块在窗口里的上下顺序就是任务在这个数组里的顺序；
@@ -1665,7 +2832,7 @@ export component TransferWindow inherits Window {
                 // 从客户区顶到窗底只有 y=250 这一行是 #E3E3E3，位置正好在「∧ 简略信息」上面
                 // （y=250 线 → 文字墨迹 266..278）。收起态那条线（y=122）在这个位置之外，
                 // 所以这里是展开态独有的 1px。content-h / transfer_window_height() 里记成 +1。
-                if root.details : Rectangle { height: 1px; background: #E3E3E3; }
+                if root.details : Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 10px; }
 
                 // ---- 开关行（整行可点，和资源管理器一样，不用非得点到字上）----
@@ -1679,7 +2846,7 @@ export component TransferWindow inherits Window {
 
                     // ---- 箭头：V 形，用 Path 画（不再用 ▼/▲ 字形）----
                     // 量测（native-paused.png）：箭头墨迹 x=31..41（11px 宽）、y=141..147（7px 高），
-                    // 最暗 #1F1F1F（12px 细笔画抗锯齿后还是黑），像 1px 圆头的两笔斜线；
+                    // 最暗 HfxTheme.text-deep（12px 细笔画抗锯齿后还是黑），像 1px 圆头的两笔斜线；
                     // 行框是 y=133..155（22px），墨迹上下各留 8px → 7px 高摆在 y=7 正好居中。
                     // 左边：26px 内边距 + 4px = 30，ink 从 31 起（形状自己留 1px）；
                     // 文字 ink 从 51 起 → 文字框 x=24（26+24=50，字形自带 1px 左留白）。
@@ -1703,7 +2870,7 @@ export component TransferWindow inherits Window {
                         commands: root.details
                             ? "M 1 5 L 6 0.5 L 11 5"
                             : "M 1 0.5 L 6 5 L 11 0.5";
-                        stroke: #1F1F1F;
+                        stroke: HfxTheme.text-deep;
                         stroke-width: 1px;
                         stroke-line-cap: round;
                         stroke-line-join: round;
@@ -1715,7 +2882,7 @@ export component TransferWindow inherits Window {
                         x: 24px;
                         text: root.details ? "简略信息" : "详细信息";
                         font-size: 12px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         height: 100%;
                         vertical-alignment: center;
                     }
@@ -1775,7 +2942,7 @@ export struct PushDevice {
     selected: bool,
 }
 
-// 小窗里的「文字按钮」：无底无边，hover 才出浅灰 #F0F0F0（Win11 内容对话框里的链接按钮）
+// 小窗里的「文字按钮」：无底无边，hover 才出浅灰 HfxTheme.hover-2（Win11 内容对话框里的链接按钮）
 component PushTextButton inherits Rectangle {
     in property <string> label;
     callback clicked;
@@ -1783,13 +2950,13 @@ component PushTextButton inherits Rectangle {
     width: 60px;
     height: 32px;
     border-radius: 4px;
-    background: ta.has-hover ? #F0F0F0 : transparent;
+    background: ta.has-hover ? HfxTheme.hover-2 : transparent;
 
     Text {
         width: 100%;
         height: 100%;
         text: root.label;
-        color: #000000;
+        color: HfxTheme.text;
         font-size: 13px;
         horizontal-alignment: center;
         vertical-alignment: center;
@@ -1805,7 +2972,7 @@ component PushTextButton inherits Rectangle {
 
 // 手机图标：竖长圆角框 + 底部一条听筒线，Path 画（不用 emoji / 字体符号）
 component PhoneGlyph inherits Rectangle {
-    in property <color> tint: #1F1F1F;
+    in property <color> tint: HfxTheme.text-deep;
 
     width: 20px;
     height: 26px;
@@ -1828,7 +2995,7 @@ component PhoneGlyph inherits Rectangle {
 
 // 成功那个勾：Path 画（✓ U+2713 在 YaHei 里没有，会变豆腐块）
 component CheckGlyph inherits Rectangle {
-    in property <color> tint: #0F7B0F;
+    in property <color> tint: HfxTheme.success;
 
     width: 20px;
     height: 20px;
@@ -1855,7 +3022,7 @@ export component PushWindow inherits Window {
     default-font-family: "Segoe UI, Microsoft YaHei UI";
     default-font-size: 13px;
     preferred-width: 420px;
-    background: #FFFFFF;
+    background: HfxTheme.surface;
 
     // 0 = 选设备 / 1 = 发送中 / 2 = 已发送（failed 时为失败）
     in-out property <int> step: 0;
@@ -1914,7 +3081,7 @@ export component PushWindow inherits Window {
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #FFFFFF;
+        background: HfxTheme.surface;
 
         VerticalLayout {
             spacing: 0px;
@@ -1941,7 +3108,7 @@ export component PushWindow inherits Window {
                         text: "发送到手机";
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -1952,21 +3119,21 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 6px; }
 
                 // ---- 设备列表：每台一行 56px ----
                 for d[i] in root.devices : Rectangle {
                     height: 56px;
                     // hover 时整行浅灰；点「发送」那颗也算在整行里（同一块高亮）
-                    background: (row-ta.has-hover || send-ta.has-hover) ? #F5F5F5 : transparent;
+                    background: (row-ta.has-hover || send-ta.has-hover) ? HfxTheme.hover-surface : transparent;
 
                     // 勾选框（18x18，圆角 3）：Path 画勾，不用 ✓ 字形
                     Rectangle {
@@ -1976,15 +3143,15 @@ export component PushWindow inherits Window {
                         height: 18px;
                         border-radius: 3px;
                         border-width: 1px;
-                        border-color: d.selected ? #0F7B0F : #C6C6C6;
-                        background: d.selected ? #0F7B0F : #FFFFFF;
+                        border-color: d.selected ? HfxTheme.success : HfxTheme.border-strong-5;
+                        background: d.selected ? HfxTheme.success : HfxTheme.surface;
 
                         if d.selected : CheckGlyph {
                             x: 3px;
                             y: 3px;
                             width: 12px;
                             height: 12px;
-                            tint: #FFFFFF;
+                            tint: HfxTheme.on-accent;
                         }
                     }
 
@@ -1995,7 +3162,7 @@ export component PushWindow inherits Window {
                         width: 32px;
                         height: 32px;
                         border-radius: 16px;
-                        background: #EFEFEF;
+                        background: HfxTheme.sunken;
 
                         Text {
                             width: 100%;
@@ -2003,7 +3170,7 @@ export component PushWindow inherits Window {
                             text: d.avatar;
                             font-size: 14px;
                             font-weight: 600;
-                            color: #4A4A4A;
+                            color: HfxTheme.text-2c;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2017,7 +3184,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: d.name;
                         font-size: 14px;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2029,7 +3196,7 @@ export component PushWindow inherits Window {
                         height: 16px;
                         text: d.status;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2042,15 +3209,15 @@ export component PushWindow inherits Window {
                         height: 30px;
                         border-radius: 4px;
                         border-width: 1px;
-                        border-color: #D7D7D7;
-                        background: send-ta.has-hover ? #F0F0F0 : #FFFFFF;
+                        border-color: HfxTheme.border-strong-3;
+                        background: send-ta.has-hover ? HfxTheme.hover-2 : HfxTheme.surface;
 
                         Text {
                             width: 100%;
                             height: 100%;
                             text: "发送";
                             font-size: 12px;
-                            color: #000000;
+                            color: HfxTheme.text;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2083,7 +3250,7 @@ export component PushWindow inherits Window {
                         height: 44px;
                         text: "还没有手机连接，插上数据线或连同一个 Wi-Fi 就自动出现";
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         wrap: word-wrap;
                         vertical-alignment: center;
                     }
@@ -2110,15 +3277,15 @@ export component PushWindow inherits Window {
                         height: 32px;
                         border-radius: 4px;
                         background: root.chosen-count > 0
-                            ? (send-all-ta.has-hover ? #0E6E0E : #0F7B0F)
-                            : #EDEDED;
+                            ? (send-all-ta.has-hover ? HfxTheme.success-2 : HfxTheme.success)
+                            : HfxTheme.divider-soft;
 
                         Text {
                             width: 100%;
                             height: 100%;
                             text: root.send-label;
                             font-size: 12px;
-                            color: root.chosen-count > 0 ? #FFFFFF : #9A9A9A;
+                            color: root.chosen-count > 0 ? HfxTheme.on-accent : HfxTheme.text-3b;
                             horizontal-alignment: center;
                             vertical-alignment: center;
                         }
@@ -2165,7 +3332,7 @@ export component PushWindow inherits Window {
                         text: "正在发送到 " + root.target-name;
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2176,14 +3343,14 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 14px; }
 
                 // 当前文件名（多文件时 Rust 那边拼「xxx（第 1 / 3 个文件）」）
@@ -2191,7 +3358,7 @@ export component PushWindow inherits Window {
                     height: 20px;
                     text: root.file-name;
                     font-size: 13px;
-                    color: #000000;
+                    color: HfxTheme.text;
                     vertical-alignment: center;
                     overflow: elide;
                 }
@@ -2202,9 +3369,9 @@ export component PushWindow inherits Window {
                 // 轨道 #E6E6E6、填充 #0F7B0F、流光 100px 宽的光带（WPF 的 GlowRect 就是 100px）
                 bar := Rectangle {
                     height: 15px;
-                    background: #E6E6E6;
+                    background: HfxTheme.track;
                     border-width: 1px;
-                    border-color: #BCBCBC;
+                    border-color: HfxTheme.border-strong;
                     border-radius: 0px;
                     clip: true;
 
@@ -2215,7 +3382,7 @@ export component PushWindow inherits Window {
                         // 「进度从中间往两边涨」，传输窗口那边已经踩过一次）
                         width: Math.max(0px, (bar.width - 2px) * Math.max(0.0, Math.min(1.0, root.fill)));
                         height: bar.height - 2px;
-                        background: #0F7B0F;
+                        background: HfxTheme.success;
                         clip: true;
 
                         // 流光：亮带位置用整条坐标算，被这一段 clip 住
@@ -2238,7 +3405,7 @@ export component PushWindow inherits Window {
                         y: 1px;
                         width: bar.width - 2px;
                         height: bar.height - 2px;
-                        background: #0F7B0F;
+                        background: HfxTheme.success;
                         clip: true;
 
                         Rectangle {
@@ -2269,7 +3436,7 @@ export component PushWindow inherits Window {
                         text: root.percent-text;
                         font-size: 15px;
                         font-weight: 600;
-                        color: #000000;
+                        color: HfxTheme.text;
                         vertical-alignment: center;
                     }
                     Text {
@@ -2279,7 +3446,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.progress-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2315,8 +3482,8 @@ export component PushWindow inherits Window {
 
                     // 成功画勾（20 高，居中 y=10）；失败画个红色的手机；
                     // 取消画个灰色的手机（是"停下来了"，不是"出错了"）
-                    if root.failed : PhoneGlyph { x: 0px; y: 7px; tint: #C42B1C; }
-                    if root.cancelled : PhoneGlyph { x: 0px; y: 7px; tint: #8A8A8A; }
+                    if root.failed : PhoneGlyph { x: 0px; y: 7px; tint: HfxTheme.danger; }
+                    if root.cancelled : PhoneGlyph { x: 0px; y: 7px; tint: HfxTheme.text-3; }
                     if !root.failed && !root.cancelled : CheckGlyph { x: 0px; y: 10px; }
                     Text {
                         x: 32px;
@@ -2326,7 +3493,7 @@ export component PushWindow inherits Window {
                         text: root.failed ? "发送失败" : root.cancelled ? "已取消发送" : ("已发送到 " + root.target-name);
                         font-size: 15px;
                         font-weight: 600;
-                        color: root.failed ? #C42B1C : root.cancelled ? #616161 : #000000;
+                        color: root.failed ? HfxTheme.danger : root.cancelled ? HfxTheme.text-2 : HfxTheme.text;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2337,14 +3504,14 @@ export component PushWindow inherits Window {
                         height: 18px;
                         text: root.summary-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
                 }
 
                 Rectangle { height: 12px; }
-                Rectangle { height: 1px; background: #E3E3E3; }
+                Rectangle { height: 1px; background: HfxTheme.border; }
                 Rectangle { height: 14px; }
 
                 // 取消：说明已经发出去了多少（灰字，不是错误原因）
@@ -2357,7 +3524,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.fail-text;
                         font-size: 12px;
-                        color: #616161;
+                        color: HfxTheme.text-2;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2386,7 +3553,7 @@ export component PushWindow inherits Window {
                         height: 20px;
                         text: root.fail-text;
                         font-size: 12px;
-                        color: #C42B1C;
+                        color: HfxTheme.danger;
                         vertical-alignment: center;
                         overflow: elide;
                     }
@@ -2406,6 +3573,82 @@ export component PushWindow inherits Window {
                 }
 
                 Rectangle { height: 12px; }
+            }
+        }
+    }
+}
+
+// 扫码连接（3.9）：电脑把「我是谁、怎么连我」编成二维码，手机扫一下就报到。
+//
+// 为什么是电脑出码：电脑没有摄像头，手机有。协议里手机始终是服务端（监听 5740），
+// 所以扫到之后不是手机连电脑，而是手机带着令牌来电脑这儿报到（GET /qr），电脑再按
+// 报到的来源 IP 反向去连手机的 5740 —— 扫码只是把「找 IP」这一步交给用户的眼睛。
+export component QrWindow inherits Window {
+    // 二维码位图（Rust 里用 hfx_receiver::qr::render 画好传进来）
+    in-out property <image> code;
+    // 只留一行话（用户 12-04：扫码窗口再精简文本）。原来那行 hfx://pair?… 的
+    // 连接串已经删掉 —— 它是给开发者看的，用户照着输也输不对，纯噪声。
+    in-out property <string> status-text: "用手机扫这个码";
+    // 没有局域网地址或者码过期时置 true：码变淡，提示别的
+    in-out property <bool> expired: false;
+    // 二维码的底色 = 窗口底色（用户 12-04：二维码背景色和窗口背景色搞成同色）。
+    // 暗色主题下例外：白底的码才扫得出来，暗底上的码就是一张废图。
+    // Rust 那边按这个值画位图（qr::render_on），所以颜色改这里就够了。
+    in-out property <color> code-bg: HfxTheme.dark ? #FFFFFF : HfxTheme.dlg-bg;
+
+    title: "扫码连接";
+    width: 340px;
+    min-height: 440px;
+
+    callback close-clicked();
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: HfxTheme.dlg-bg;
+        // 不画自己的边框了（用户 12-05：「消除接缝」）：
+        // 标题栏和正文同色之后，这圈 1px 会在标题栏下面露出一道 #E4E4E4 的横线
+        // （实测窗口第 31 行）。Slint 1.18 的 Rectangle 又不支持只去掉上边，
+        // 所以整圈交给 DWM 画（DWMWA_BORDER_COLOR，见 gui_slint 的 paint_window_frame）——
+        // 那是**窗口外沿**的一圈，不会插在标题栏和正文中间。
+        border-width: 0px;
+
+        VerticalLayout {
+            padding: 16px;
+            spacing: 10px;
+
+            // 二维码本体：底色和窗口一样（静区已经画进位图了，所以这里不留边框，
+            // 让码直接贴在对话框上）
+            Rectangle {
+                horizontal-stretch: 1;
+                vertical-stretch: 1;
+                background: root.code-bg;
+                Image {
+                    source: root.code;
+                    image-fit: contain;
+                    width: 100%;
+                    height: 100%;
+                    opacity: root.expired ? 0.15 : 1.0;
+                }
+            }
+
+            Text {
+                text: root.status-text;
+                font-size: 12px;
+                color: HfxTheme.dlg-text;
+                horizontal-alignment: center;
+                overflow: elide;
+            }
+
+            HorizontalLayout {
+                height: 26px;
+                spacing: 8px;
+                Rectangle { horizontal-stretch: 1; }
+                SecondaryButton {
+                    label: "关闭";
+                    clicked => { root.close-clicked(); }
+                }
+                Rectangle { horizontal-stretch: 1; }
             }
         }
     }

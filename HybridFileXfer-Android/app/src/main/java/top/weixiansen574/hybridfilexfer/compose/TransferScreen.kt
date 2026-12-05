@@ -68,14 +68,20 @@ import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback
 import top.weixiansen574.hybridfilexfer.droidcore.HFXServer
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 /**
  * 一次「复制 / 移动」请求。
@@ -101,7 +107,7 @@ internal fun TransferScreen(
     startLocal: String,
     onClose: () -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     /** 取消提示用系统 Toast：传输页会随连接断开一起卸载，页内弹窗显示不出来 */
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -746,7 +752,7 @@ internal fun TransferScreen(
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColorsPrimary(),
                         ) {
-                            Text("文件夹", color = Color.White, fontSize = 13.sp, maxLines = 1, softWrap = false)
+                            Text("文件夹", color = HfxColors.current.onActionPrimary, fontSize = 13.sp, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -1169,7 +1175,7 @@ internal fun TransferScreen(
                             },
                             modifier = Modifier.weight(1f),
                             colors = ButtonDefaults.buttonColorsPrimary(),
-                        ) { Text("确定", color = Color.White) }
+                        ) { Text("确定", color = HfxColors.current.onActionPrimary) }
                     }
                 }
             }
@@ -1201,7 +1207,7 @@ internal fun TransferScreen(
                         onClick = { propsFile = null },
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.buttonColorsPrimary(),
-                    ) { Text("知道了", color = Color.White) }
+                    ) { Text("知道了", color = HfxColors.current.onActionPrimary) }
                 }
             }
         }
@@ -1224,7 +1230,7 @@ internal fun TransferScreen(
                     onClick = { message = "" },
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
-                ) { Text("知道了", color = Color.White) }
+                ) { Text("知道了", color = HfxColors.current.onActionPrimary) }
             }
         }
     }
@@ -1232,7 +1238,7 @@ internal fun TransferScreen(
 
 @Composable
 private fun MenuTile(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     Box(
         modifier = modifier
             .height(46.dp)
@@ -1267,7 +1273,7 @@ private fun FilePane(
     onUp: () -> Unit,
     onMenu: (RemoteFile, Int) -> Unit,
 ) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val folders = files.count { it.isDirectory }
     val fileCount = files.size - folders
     // 焦点：在这个窗格里**碰到或滑动**就切过来（不必先选中文件）。
@@ -1524,3 +1530,4 @@ private fun formatSizeText(bytes: Long): String {
 private fun formatSpeedText(bytesPerSec: Long): String {
     return formatSizeText(bytesPerSec) + "/s"
 }
+

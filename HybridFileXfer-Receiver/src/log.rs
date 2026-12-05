@@ -29,6 +29,30 @@ pub fn set_console(enabled: bool) {
 
 static CONSOLE: AtomicBool = AtomicBool::new(true);
 
+/// 控制台写失败过一次（管道被关掉：关终端、父进程退出、os error 232）就不再试。
+///
+/// 为什么必须自己接住：`println!` / `eprintln!` **在写失败时 panic**，
+/// 而日志是每条线程都可能调的 —— 一个关掉的 stdout 就能把传输线程/心跳线程打死，
+/// 用户侧看到的是「程序自己关了，日志停在上一行」。
+/// 日志写不出去不是致命错，丢掉控制台这一路就够了，文件那一路照写。
+static CONSOLE_BROKEN: AtomicBool = AtomicBool::new(false);
+
+fn console_line(to_stderr: bool, text: &str) {
+    if CONSOLE_BROKEN.load(Ordering::Relaxed) {
+        return;
+    }
+    let written = if to_stderr {
+        let mut stream = std::io::stderr();
+        writeln!(stream, "{}", text).and_then(|_| stream.flush())
+    } else {
+        let mut stream = std::io::stdout();
+        writeln!(stream, "{}", text).and_then(|_| stream.flush())
+    };
+    if written.is_err() {
+        CONSOLE_BROKEN.store(true, Ordering::Relaxed);
+    }
+}
+
 pub fn init(file: Option<PathBuf>, verbose: bool) {
     VERBOSE.store(verbose, Ordering::Relaxed);
     if let Some(path) = file {
@@ -41,7 +65,10 @@ pub fn init(file: Option<PathBuf>, verbose: bool) {
                     path.display()
                 ));
             }
-            Err(e) => eprintln!("cannot open log file {}: {}", path.display(), e),
+            Err(e) => console_line(
+                true,
+                &format!("cannot open log file {}: {}", path.display(), e),
+            ),
         }
     }
 }
@@ -61,7 +88,7 @@ pub fn error(msg: &str) {
 /// Console only progress line (not written to the log file).
 pub fn progress(msg: &str) {
     let (local_ts, _) = crate::util::timestamps();
-    println!("[{}] {}", local_ts, msg);
+    console_line(false, &format!("[{}] {}", local_ts, msg));
 }
 
 pub fn debug(msg: &str) {
@@ -138,17 +165,21 @@ fn payload_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 fn emit(level: char, msg: &str, console: bool) {
     let (local_ts, utc_ts) = crate::util::timestamps();
-    if console && CONSOLE.load(Ordering::Relaxed) {
-        match level {
-            'E' => eprintln!("[{}] {}", local_ts, msg),
-            _ => println!("[{}] {}", local_ts, msg),
-        }
-    }
+    // **先写文件，再打控制台**。顺序不是随意的：控制台写是会阻塞的 ——
+    // Windows 控制台的 QuickEdit（在窗口里选中了文字）会把 stdout 冻住，
+    // 而 `println!` 一旦冻住，**调用它的线程就停在那里**：日志、心跳、断线判断
+    // 全部一起停，进程还活着、TCP 还 Established，从外面看就是「两边都静默」。
+    // 真机上「4 分钟一条日志都没有、12 秒心跳断线也没触发」正是这个形状：
+    // 那条断线日志本身就是被冻住的打印。先落盘之后，至少文件里的事实是全的。
     if let Ok(mut guard) = LOG_FILE.lock() {
         if let Some(file) = guard.as_mut() {
             let _ = writeln!(file, "[{}] [{}] {}", utc_ts, level, msg);
             let _ = file.flush();
         }
+    }
+    if console && CONSOLE.load(Ordering::Relaxed) {
+        // 不用 println!/eprintln!：它们在写失败时 panic（关闭的管道 = os error 232）。
+        console_line(level == 'E', &format!("[{}] {}", local_ts, msg));
     }
     if let Ok(guard) = ui_sink().lock() {
         if let Some(sender) = guard.as_ref() {

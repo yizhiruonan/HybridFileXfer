@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  **只存在于 debug 包**的清单。
+
+  这里声明的是"换主题 / 换风格的调试入口"。它放在 src/debug/ 而不是主清单里，
+  是为了让 **release APK 里连这个类和这条声明都不存在** —— 不靠 if (BuildConfig.DEBUG) 挡，
+  靠"根本不存在"。代码里留的开关总有人会改错；不存在的东西不会。
+
+  android:permission="android.permission.DUMP"：只有 shell / system 能发这条广播，
+  普通应用发了会被系统直接拒掉。再加接收方对"显式组件名"的检查，就不会变成后门。
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <receiver
+            android:name=".debug.HfxDebugThemeReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="top.weixiansen574.hybridfilexfer.DEBUG_THEME" />
+                <action android:name="top.weixiansen574.hybridfilexfer.DEBUG_STYLE" />
+                <action android:name="top.weixiansen574.hybridfilexfer.DEBUG_DUMP" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>

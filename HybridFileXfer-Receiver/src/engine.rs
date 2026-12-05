@@ -9,7 +9,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,15 @@ pub enum EngineState {
     Connected(Vec<String>),
     /// 出错了，仍在重试
     Retrying(String),
+    /// 手机明确拒了（没配对 / 被吊销 / 用户拒绝 / SAS 不符）：**这一轮不再自动重试**。
+    ///
+    /// 为什么必须和 Retrying 分开：这两种失败对用户的含义完全相反 ——
+    /// Retrying 是「等它自己好」（网络暂时不通、手机还没起服务），界面上转个圈等着就行；
+    /// Blocked 是「等一万年也不会好」，得人去手机上配对。混在 Retrying 里的后果是
+    /// 每 3 秒被拒一次、日志刷屏、界面一直转，用户看不出该做什么。
+    /// 判定依据只有 io::ErrorKind::PermissionDenied（见 pairing::wire::to_io_error），
+    /// 超时/连接被拒/网络不可达都**不**属于这一类，照旧重试。
+    Blocked(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,6 +72,116 @@ pub type StateSink = Arc<dyn Fn(EngineState) + Send + Sync>;
 /// 多设备：状态回调带上设备串号
 pub type MultiStateSink = Arc<dyn Fn(&str, EngineState) + Send + Sync>;
 
+/// 「这台设备被对端明确拒过（或被用户叫停过）」的台账：**不再自动重连**。
+///
+/// 为什么必须有它（真机 2026-11-29 09:01，用户点「取消配对」之后的 10 秒）：
+/// `run_multi` 是"谁在 adb 列表里没线程就给谁起一个"的监督者，而 `run_auto` 在
+/// `Attempt::Blocked` 之后只是**退出线程**。于是 800ms 后监督者又看到这台设备，再起一个
+/// 线程、再连一次、再被拒一次 —— 那 10 秒里 `检测到手机` 10 行、建连 74 次。
+/// 代价不只是日志：手机端每收到一次连接都要走一遍配对流程，**它那边的限流计数在涨**，
+/// 用户看着是"点了取消，电脑还在敲门"。
+///
+/// 解开只有一个入口：用户主动发起配对（`pairing::wire::pairing_epoch()` 变了）。
+/// 与 wire 里那张叫停表是同一条纪律 —— 不许按次数/时间自动解除。
+///
+/// # 为什么这里按串号，而 wire 那边按对端地址（两个 key 不许硬统一）
+///
+/// 这张表跑在 `adb.forward` 之前，那时 adb 已经报出了串号 —— **按串号比按地址稳**：
+/// 同一台手机换 IP、换转发端口仍然算同一台，闩不会掉。wire 那张表跑在握手之前，
+/// 手里只有 socket 对端地址（见 `pairing::wire::preflight` 的文档），按地址是唯一选择。
+/// 两处能拿到的信息量本来就不同，合并必然有一边要编一个假 key（比如握手前拿地址冒充串号）。
+#[derive(Debug, Default)]
+struct BlockedDevices {
+    /// 串号 → 停手时的"用户发起配对次数"
+    seen: std::collections::HashMap<String, u64>,
+}
+
+impl BlockedDevices {
+    /// 记下"这台在第 `epoch` 次用户发起配对之后被拒了"。
+    fn note(&mut self, serial: &str, epoch: u64) {
+        self.seen.insert(serial.to_string(), epoch);
+    }
+
+    /// 现在能不能给这台起会话线程。用户在此期间又发起过配对（序号变了）→ 解开并放行。
+    fn may_spawn(&mut self, serial: &str, epoch: u64) -> bool {
+        match self.seen.get(serial) {
+            // 叫停之后用户没动过手：一次 TCP 都不许建
+            Some(&blocked_at) if blocked_at == epoch => false,
+            Some(_) => {
+                self.seen.remove(serial);
+                true
+            }
+            None => true,
+        }
+    }
+}
+
+/// 监督者要不要给这台设备再起一条会话线程。
+///
+/// 两个条件缺一不可：
+///   1. **没在停止接收**。「停止接收」是用户的明确意图，任何"线程掉了就补一条"的
+///      自动重拉都是错的 —— 用户点了停止，800ms 后电脑又自己连上来，他只会以为按钮坏了；
+///   2. 这台没被明确拒过，或者用户之后又发起过配对（BlockedDevices::may_spawn）。
+///
+/// 单独摘出来是因为这条判断有三个很容易写错的输入（停止 / 台账 / 用户配对序号），
+/// 而它每 800ms 就要做一次：真机上「点了取消还在敲门」和「配好一台另一台只能重启」
+/// 都是这里判错的后果。回归测试直接断言这张真值表（见下面的测试）。
+fn should_spawn(stop: bool, blocked: &mut BlockedDevices, serial: &str, epoch: u64) -> bool {
+    !stop && blocked.may_spawn(serial, epoch)
+}
+
+/// 本机转发端口的账本：会话键（设备串号 / `LAN_SESSION`）→ 本机转发端口。
+///
+/// 为什么不能再用 `5750 + running.len()`（和上面那条「线程被别人的会话占住」是同一条
+/// 路径上的毛病）：端口必须**唯一**，而 `running.len()` 只知道"有几条会话在跑"
+/// 不知道"它们占的是哪几个号"。三台并存是 5750/5751/5752；中间那台掉线、又来一台新的，
+/// 长度回到 2 —— 新来的就拿到 **5752，而 5752 还绑在第三台的 adb.forward 上**
+/// （`adb forward` 是就地改绑，不报错、也不告诉第三台）。后果是第三台的控制通道被
+/// 静默改绑到新设备：界面上看是"这台忽然连到了另一台手机"。
+///
+/// 所以端口从账本里挑"从 5750 起第一个没被别的会话占着的号"：不跳号、不越占、
+/// 线程一收掉就把号还回来（反复插拔同一台不会把端口越推越高）。
+#[derive(Debug, Default)]
+struct PortLedger {
+    used: std::collections::HashMap<String, u16>,
+}
+
+impl PortLedger {
+    /// 给 `key` 一个本机转发端口：从 `start` 起取**第一个没被别的会话占着**的号。
+    ///
+    /// 只看"有几条在跑"是不行的（见上）：必须知道它们各自占的是哪个号。
+    fn allocate(&mut self, key: &str, start: u16) -> u16 {
+        // 同一个键又来一次（上一代线程已收掉、账本却还留着）：先结清，
+        // 否则它会既占着旧号又拿新号 —— 旧号从此再也发不出去。
+        self.used.remove(key);
+        let mut taken: Vec<u16> = self.used.values().copied().collect();
+        taken.sort_unstable();
+        let mut port = start;
+        for used in taken {
+            if used == port {
+                // 这个号有人占着：往后挪一格（挪到的那格可能也被占，循环里接着判）
+                port = port.saturating_add(1);
+            } else if used > port {
+                // 后面的号只会更大，说明 `port` 这里就是空档
+                break;
+            }
+        }
+        self.used.insert(key.to_string(), port);
+        port
+    }
+
+    /// 会话线程收掉了：把它占的号还回来（复用见测试）。
+    fn release(&mut self, key: &str) {
+        self.used.remove(key);
+    }
+
+    /// 某个键现在占着的端口（测试用）。
+    #[cfg(test)]
+    fn port_of(&self, key: &str) -> Option<u16> {
+        self.used.get(key).copied()
+    }
+}
+
 /// 多设备监督者：为每台就绪设备各起一条独立会话线程（最多 max_devices 台）。
 /// 单台设备的逻辑完全复用 run_auto，避免重写已验证的路径。
 pub fn run_multi(
@@ -73,16 +192,51 @@ pub fn run_multi(
 ) {
     crate::webserve::init(&util::normalize_dir(&options.receive_dir));
     let limit = max_devices.clamp(1, 8);
-    let mut running: std::collections::HashMap<String, thread::JoinHandle<()>> =
+    // 句柄旁边存"起它时的用户配对序号"：线程结束时才知道"它是不是在用户最近一次
+    // 主动发起之后才被拒的"，从而决定要不要记进台账（见 BlockedDevices）
+    let mut running: std::collections::HashMap<String, (thread::JoinHandle<bool>, u64)> =
         std::collections::HashMap::new();
     // 这一轮里已经起过会话线程的设备：再起就只是重连，不再打 info（见下）
     let mut spawned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 网络会话被拒过一次之后就别反复重开，等新的扫码报到/配对发起
+    let mut lan_gave_up = false;
+    // 被拒过的设备：不再自动重连，直到用户主动发起配对
+    let mut blocked = BlockedDevices::default();
+    // 本机转发端口的账本（会话键 → 端口），线程收掉时把号还回来
+    let mut ports = PortLedger::default();
 
     while !stop.load(Ordering::Relaxed) {
-        // 清掉已经结束的会话
-        running.retain(|_, handle| !handle.is_finished());
+        // 收掉已经结束的会话，并**看它是怎么结束的**：
+        // 被对端明确拒绝（PE 2/1/4/7、被吊销、没配对）→ 记进台账，别再起线程。
+        let finished: Vec<String> = running
+            .iter()
+            .filter(|(_, (handle, _))| handle.is_finished())
+            .map(|(serial, _)| serial.clone())
+            .collect();
+        for serial in finished {
+            if let Some((handle, epoch)) = running.remove(&serial) {
+                // 线程没了，它占的转发端口也就空了：还给账本，下一台/下一次重连可以复用
+                ports.release(&serial);
+                if serial == LAN_SESSION {
+                    // 网络会话被对端明确拒绝时别每 800ms 重开一条线程：
+                    // 等下一次扫码报到（或用户重新发起配对）再来。
+                    lan_gave_up = handle.join().unwrap_or(false);
+                    continue;
+                }
+                if handle.join().unwrap_or(false) {
+                    log::debug(&format!(
+                        "{} {}：等用户主动发起配对后才会再连",
+                        tr("这台设备已停止重连", "stopped reconnecting to"),
+                        serial
+                    ));
+                    blocked.note(&serial, epoch);
+                }
+            }
+        }
+        let epoch = crate::pairing::wire::pairing_epoch();
 
-        if let Some(adb) = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref()) {
+        let adb_now = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref());
+        if let Some(adb) = &adb_now {
             if let Ok(devices) = adb.list_devices() {
                 let ready = adb::pick_devices(&devices, options.device.as_deref(), limit);
                 for device in ready {
@@ -90,10 +244,16 @@ pub fn run_multi(
                     if running.contains_key(&serial) {
                         continue;
                     }
+                    // 被拒过、且用户之后没再主动发起配对：这台先别连。
+                    // 注意这一步放在 adb.forward **之前** —— 端口转发本身也会惊动手机端。
+                    if !should_spawn(stop.load(Ordering::Relaxed), &mut blocked, &serial, epoch) {
+                        continue;
+                    }
                     let mut per_device = options.clone();
                     per_device.device = Some(serial.clone());
-                    // 每台手机一个独立的本机转发端口（从 5750 起），否则互相覆盖
-                    per_device.local_port = 5750 + running.len() as u16;
+                    // 每台手机一个独立的本机转发端口（从 5750 起），否则互相覆盖。
+                    // 号从账本里挑，不能按 running.len() 算 —— 见 PortLedger 的注释。
+                    per_device.local_port = ports.allocate(&serial, 5750);
                     per_device.pinned = true;
                     let stop_for_device = Arc::clone(&stop);
                     let sink = {
@@ -116,14 +276,53 @@ pub fn run_multi(
                     }
                     running.insert(
                         serial,
-                        thread::spawn(move || {
-                            let stop = stop_for_device;
-                            let on_state = sink;
-                            run_auto(&per_device, &stop, &on_state);
-                        }),
+                        (
+                            thread::spawn(move || {
+                                let stop = stop_for_device;
+                                let on_state = sink;
+                                run_auto(&per_device, &stop, &on_state)
+                            }),
+                            epoch,
+                        ),
                     );
                 }
             }
+        }
+
+        // 网络会话：adb 这条路完全用不上的时候，得有人消费「局域网发现」和
+        // 「扫码报到」进来的直连地址 —— 否则广播被掐的网络里扫码报到成功，电脑却不动。
+        // 只在**一条设备会话都没有**时起，避免和正常的 USB 会话重复连同一台手机。
+        let manual_pending = manual_peers_pending();
+        if manual_pending {
+            lan_gave_up = false;
+        }
+        if running.is_empty() && (adb_now.is_none() || manual_pending) && !lan_gave_up {
+            if !spawned.contains(LAN_SESSION) {
+                spawned.insert(LAN_SESSION.to_string());
+                log::info(tr(
+                    "没有可用的 adb 设备，改用局域网（广播 + 扫码报到）",
+                    "no adb device, using LAN (discovery + QR report)",
+                ));
+            }
+            let mut lan_options = options.clone();
+            lan_options.device = None;
+            // 网络会话手里也是 run_auto，也可能用到本机转发端口：一并记账，
+            // 免得之后起的设备会话把它正在用的号分走。只在一条设备会话都没有时才
+            // 走到这里，账本此时是空的 —— 所以它的号照旧是配置里那个，不变。
+            lan_options.local_port = ports.allocate(LAN_SESSION, lan_options.local_port);
+            let stop_for_lan = Arc::clone(&stop);
+            // run_auto 要的是单设备 sink：把多设备那份包一层，设备名用 LAN_SESSION
+            let sink = {
+                let on_state = Arc::clone(&on_state);
+                Arc::new(move |state: EngineState| on_state(LAN_SESSION, state)) as StateSink
+            };
+            running.insert(
+                LAN_SESSION.to_string(),
+                (
+                    thread::spawn(move || run_auto(&lan_options, &stop_for_lan, &sink)),
+                    epoch,
+                ),
+            );
         }
 
         // 800ms 扫一次 adb：拔插后能更快发现设备（原来 2 秒，插上要等一下才连）
@@ -132,7 +331,7 @@ pub fn run_multi(
         }
     }
 
-    for (_, handle) in running {
+    for (_, (handle, _)) in running {
         let _ = handle.join();
     }
     on_state("", EngineState::Stopped);
@@ -141,11 +340,19 @@ pub fn run_multi(
 /// 阻塞运行接收循环，直到 stop 被置为 true。
 pub fn run(options: EngineOptions, stop: Arc<AtomicBool>, on_state: StateSink) {
     crate::webserve::init(&util::normalize_dir(&options.receive_dir));
-    match options.mode {
+    // 单设备入口不需要那份"别再连"的台账：它本来就是一条线程跑到底，
+    // 由 run_auto 自己在 Blocked 之后退出（多设备才需要 run_multi 记住这件事）。
+    let _blocked = match options.mode {
         ConnectMode::Auto => run_auto(&options, &stop, &on_state),
-        ConnectMode::Discovery => run_discovery(&options, &stop, &on_state),
-        ConnectMode::Ip(ip) => run_ip(ip, &options, &stop, &on_state),
-    }
+        ConnectMode::Discovery => {
+            run_discovery(&options, &stop, &on_state);
+            false
+        }
+        ConnectMode::Ip(ip) => {
+            run_ip(ip, &options, &stop, &on_state);
+            false
+        }
+    };
     on_state(EngineState::Stopped);
 }
 
@@ -160,6 +367,112 @@ fn sleep_unless_stopped(stop: &AtomicBool, duration: Duration) -> bool {
     !stop.load(Ordering::Relaxed)
 }
 
+/// 重试退避：**1s → 2s → 4s → 8s → 15s 封顶**。
+///
+/// 以前是固定 1s 一次、无休止重试：日志被同一句话刷满，界面一直在转，用户以为程序在忙 ——
+/// 实际上对端根本没起来。退避让「等它自己好」这类失败越来越安静，同时**不放弃**重试
+/// （放弃重试是 `Attempt::Blocked` 的事，两者语义不同，见下面的注释）。
+///
+/// 纯计数实现、不读时钟：测试直接断言返回值序列，不用真等。
+#[derive(Debug, Default, Clone)]
+pub struct Backoff {
+    attempt: u32,
+}
+
+impl Backoff {
+    pub fn new() -> Self {
+        Self { attempt: 0 }
+    }
+
+    /// 取下一档延迟并推进。序列：1s, 2s, 4s, 8s, 15s, 15s, …
+    pub fn next_delay(&mut self) -> Duration {
+        let shift = self.attempt.min(4);
+        self.attempt = self.attempt.saturating_add(1);
+        let ms = 1000u64.saturating_mul(1u64 << shift).min(15_000);
+        Duration::from_millis(ms)
+    }
+
+    /// 成功了：下次失败从 1s 重新开始。
+    pub fn reset(&mut self) {
+        self.attempt = 0;
+    }
+
+    pub fn attempt(&self) -> u32 {
+        self.attempt
+    }
+}
+
+/// 这条连接失败要不要**永久停手**（`Attempt::Blocked` → 监督者记进 `BlockedDevices`，
+/// 按串号拉黑，只有用户再发起一次配对才解开）。
+///
+/// 只有 `PermissionDenied`（对端明确拒绝，再试一万次还是同一句话）算。特别排除
+/// 「这台设备现在没开配对」（`wire::is_peer_pairing_unavailable`）：那不是拒绝，是
+/// "它这个功能现在不可用"——配对窗口关掉之后它会照旧用明文连上。拉黑它等于
+/// "只能重启电脑端"（2026-12-05 真机 B1：配好 Redmi 之后小米平板被永久拦住）。
+fn is_permanent_refusal(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        && !crate::pairing::wire::is_peer_pairing_unavailable(err)
+}
+
+/// 连续几次「连上后立刻断开」就该停手（`Attempt::Blocked`）。
+///
+/// 「这台设备没开配对」不算在内：窗口开着的时候它每轮都会以同一个原因失败一次，
+/// 攒到三次就永久停手，用户看到的就是"配好一台，另一台只能重启才连得上"。
+fn gives_up_after_handshake_fails(fails: u32, err: &std::io::Error) -> bool {
+    fails >= HANDSHAKE_FAIL_LIMIT
+        && crate::pairing::enabled()
+        && !crate::pairing::wire::is_peer_pairing_unavailable(err)
+}
+
+/// 被手机明确拒绝时，日志抬头的第一句。
+///
+/// 两种 `PermissionDenied` 的含义完全不同，不能共用一句话：
+///   * **对端要求配对**（3.8.0 之前是「静默断开 1 Hz 重试」，见 PAIRING-PLAN §3.1.1）；
+///   * **PE 拒绝**（没配对/被吊销/用户拒绝/SAS 不符）。
+fn refused_headline(err: &std::io::Error) -> &'static str {
+    if crate::pairing::wire::is_pairing_required(err) {
+        tr(
+            "对端要求配对，本端未开启配对",
+            "the peer requires pairing but pairing is off here",
+        )
+    } else if crate::pairing::wire::is_unpaired_device(err) {
+        tr("本机开着配对，这台设备没配过", "pairing is on but this device is not paired")
+    } else if crate::pairing::wire::is_user_cancelled(err) {
+        tr("已取消配对", "pairing was cancelled")
+    } else if crate::pairing::wire::is_peer_not_in_pairing(err) {
+        // 电脑在配对模式、手机没进配对（开关关着是常见情况）：这不是「未配对」，
+        // 那句日志抬头会把人引到错误的方向（去点「配对手机…」，可他已经点了）。
+        tr(
+            "手机没有进入配对（它的「配对与加密」开关多半是关的）",
+            "the phone did not enter pairing (its pairing switch is probably off)",
+        )
+    } else {
+        tr(
+            "无线连接被手机拒绝（未配对）",
+            "phone refused the wireless link (not paired)",
+        )
+    }
+}
+
+/// 界面上「不会自动重试」那句话。
+///
+/// 「对端要求配对」这条的文案由 session 侧写好（含 `--pair` 与「配对与加密」两个关键词），
+/// **原样显示**：那句话本身就是给用户看的，再套一层反而把可操作信息丢了。
+fn blocked_message(err: &std::io::Error) -> String {
+    // 三种带动作句的错误原样显示：对端要求配对（教他加 --pair）、
+    // 本机开着配对但这台没配过（教他点「配对手机…」）、用户自己点了取消。
+    // 套模板会把"该点哪儿"这层信息丢掉。
+    if crate::pairing::wire::has_actionable_message(err) {
+        err.to_string()
+    } else {
+        tr(
+            "这台手机还没有和本机配对，已拒绝无线连接，不会自动重试",
+            "this phone is not paired with this computer; the wireless link was refused and will not be retried",
+        )
+        .to_string()
+    }
+}
+
 enum Attempt {
     /// 没有可用的 adb 设备（没插线 / 没授权）
     NoDevice,
@@ -169,7 +482,15 @@ enum Attempt {
     Retry,
     /// 绑定过的设备已经从 adb 列表里消失（拔线/换机）→ 结束这台设备的会话
     Gone,
+    /// 手机拒绝连接（没配对）：这一轮到此为止，别再按节拍重连
+    Blocked,
 }
+
+/// 连续几次「连上后立刻断开」就停手给结论（见 `AdbCycle::handshake_fails`）。
+///
+/// 三次配合外面的退避（1s→2s→4s）大约是 7 秒：足够排除一次网络抖动，
+/// 又不会让用户在「配对手机…」窗口前干等。
+const HANDSHAKE_FAIL_LIMIT: u32 = 3;
 
 struct AdbCycle {
     fresh_sent_for: Option<String>,
@@ -181,6 +502,9 @@ struct AdbCycle {
     last_start_ok: bool,
     /// 上一次打印「adb 连接没成功」的时间，避免每秒刷一行
     last_fail_log: Instant,
+    /// 上一次「连不上」的原因。**同一个原因只打一次**（换了原因立刻打）——
+    /// 1 Hz 重试时同一句话会把日志刷满，用户看不出「到底有没有变化」。
+    last_fail_reason: Option<String>,
     /// 这一轮「开始接收」里已经连上过手机了。连上过之后再断开（用户在手机上点「停止服务」
     /// 是最常见的情况）就不再自动拉起手机端服务 —— 否则手机上刚变「启动服务并等待连接」，
     /// 两三秒后又被电脑拉回来，用户看到的是「点了停止却停不下来」。
@@ -197,6 +521,13 @@ struct AdbCycle {
     app_launch_fails: u32,
     /// 「请在手机上打开 App」这句提示已经发给界面了吗（避免每 10 秒重刷一遍）
     app_hint_shown: bool,
+    /// 连续几次「TCP 连上了、但交换没说几句就断」。
+    ///
+    /// 为什么要单独数：`ConnectionRefused`（手机端服务还没 listen）是**建连阶段**的事，
+    /// 值得在 3 秒窗口里每 250ms 再敲一次门；而「连上了又断」敲多少次都是同一句话。
+    /// 真机 2026-12-01 22:03（电脑在配对模式、手机「配对与加密」关着）就是后者：
+    /// 21 秒建了 40 次连、一个配对码都没出，用户什么都没看到。攒到 3 次就给结论并停手。
+    handshake_fails: u32,
 }
 
 impl AdbCycle {
@@ -208,12 +539,14 @@ impl AdbCycle {
             seen: false,
             last_start_ok: true,
             last_fail_log: Instant::now() - Duration::from_secs(60),
+            last_fail_reason: None,
             connected_once: false,
             stop_notice_shown: false,
             start_fails: 0,
             last_app_launch: None,
             app_launch_fails: 0,
             app_hint_shown: false,
+            handshake_fails: 0,
         }
     }
 
@@ -392,6 +725,7 @@ impl AdbCycle {
                     self.connected_once = true;
                     self.stop_notice_shown = false;
                     self.start_fails = 0;
+                    self.handshake_fails = 0;
                     self.app_launch_fails = 0;
                     self.app_hint_shown = false;
                     report_connected(&session, on_state);
@@ -416,8 +750,47 @@ impl AdbCycle {
                     return Attempt::Ran;
                 }
                 Err(e) => {
+                    // 被手机明确拒了（没配对/被吊销）：再试一万次也是同一句话，
+                    // 3000ms 那圈重试立刻退出，把话留给界面（日志留技术版，含 PE 码）。
+                    if is_permanent_refusal(&e) {
+                        log::warn(&format!(
+                            "{} {}: {}",
+                            refused_headline(&e),
+                            device.serial,
+                            e
+                        ));
+                        on_state(EngineState::Blocked(blocked_message(&e)));
+                        return Attempt::Blocked;
+                    }
                     last_error = Some(e.to_string());
-                    if Instant::now() >= deadline
+                    // 「连不上」和「连上了、没说几句就断」是两件事，重试节奏必须分开：
+                    //   * 前者（ConnectionRefused）多半是刚插上线、手机端服务还要一两百
+                    //     毫秒才 listen，值得在这个 3 秒窗口里每 250ms 再敲一次门；
+                    //   * 后者每 250ms 重敲一次不会变好，只会把日志刷成瀑布，而且每敲一次
+                    //     手机端都要从头走一遍连接流程。真机 2026-12-01 22:03：电脑在配对
+                    //     模式、手机没开「配对与加密」，21 秒 40 条建连、0 个配对码。
+                    let connect_stage = e.kind() == std::io::ErrorKind::ConnectionRefused;
+                    if !connect_stage {
+                        // 「这台设备现在没开配对」不进这本账：它不是抖动也不是拒绝，
+                        // 窗口开着时它每轮失败一次，攒满三次就永久停手（真机 B1 正是如此）。
+                        if !crate::pairing::wire::is_peer_pairing_unavailable(&e) {
+                            self.handshake_fails += 1;
+                        }
+                        // 连续三次「连上了又断」：这已经不是抖动，是有东西一直在拒绝
+                        // （最常见的就是两端配对开关不一致）。给一句人话然后停手 ——
+                        // 和 PermissionDenied 同等处置，别再靠退避无限试探。
+                        if gives_up_after_handshake_fails(self.handshake_fails, &e) {
+                            let message = crate::pairing::wire::pairing_off_message();
+                            log::warn(&format!(
+                                "{}（连续 {} 次连上后立刻断开，最后一次：{}）",
+                                message, self.handshake_fails, e
+                            ));
+                            on_state(EngineState::Blocked(message));
+                            return Attempt::Blocked;
+                        }
+                    }
+                    if !connect_stage
+                        || Instant::now() >= deadline
                         || !sleep_unless_stopped(stop, Duration::from_millis(250))
                     {
                         break;
@@ -425,12 +798,14 @@ impl AdbCycle {
                 }
             }
         }
-        if self.last_fail_log.elapsed() >= Duration::from_secs(10) {
-            log::info(&format!(
-                "adb 连接没成功（稍后重试）：{}",
-                last_error.unwrap_or_else(|| "timeout".to_string())
-            ));
+        // 同一个原因只打一次（换了原因立刻打），另外仍然保留 10 秒节流：
+        // 退避把重试间隔拉到 15 秒之后，这一行本来也不会再刷屏。
+        let reason = last_error.unwrap_or_else(|| "timeout".to_string());
+        let changed = self.last_fail_reason.as_deref() != Some(reason.as_str());
+        if changed || self.last_fail_log.elapsed() >= Duration::from_secs(10) {
+            log::info(&format!("adb 连接没成功（稍后重试）：{}", reason));
             self.last_fail_log = Instant::now();
+            self.last_fail_reason = Some(reason);
         }
         // 一直连不上、手机上 App 也打不开：把真实原因说到界面上去。
         // 原来这里只有每 10 秒一行的日志，用户看到的是「检测到手机 … 等待中」一动不动，
@@ -451,7 +826,50 @@ impl AdbCycle {
     }
 }
 
-fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) {
+/// 「网络会话」在多设备表里的键名：不来自 adb 的那条会话（局域网发现 / 扫码报到）。
+const LAN_SESSION: &str = "__lan__";
+
+/// 一条会话线程在一轮里「局域网回退」允许走到哪一步。
+///
+/// 为什么必须分档（真机 2026-12-05 run2 09:57:31.745 → 09:57:46.818）：多设备监督者
+/// 给每台设备起的线程是 pinned 的，可 run_auto 在 adb 这一轮失败之后仍然无条件
+/// 调 try_discovery。于是平板 a6eb08a5 这一轮以 ConnectionAborted（本机
+/// secure_pairing=1、它没开「配对与加密」= transient）失败 —— 引擎照规矩退避重试，
+/// 15 秒到点后 try_discovery 在广播里发现的是**另一台**手机（Redmi
+/// 192.168.3.119:5740），这条线程就连过去、进 run_session 去服务别人的会话了。
+/// 此后到日志结束（09:57:46 → 10:00:38，173 秒）它一次都没再试过平板：监督者只收
+/// 「线程结束了没有」，线程还活着 → 不重起、不打一句日志 —— 用户看到的就是
+/// 「会话线程静默消失、监督者不再重起」，同一段时间里把 secure_pairing 从 1 改回 0
+/// 也不会触发重试，只能等另一条路径或重启。
+///
+/// 所以：**adb 这条路明明通**（设备在列表里、端口转发也建起来了）的时候，已绑定设备的
+/// 线程只服务那一台，不按「谁最近就联谁」的广播去接别的手机；只有扫码报到这种
+/// 「用户亲手把地址递过来」的直连地址照旧接收。adb 真的用不上（设备不在列表里）时
+/// 仍然整档放开 —— 那是局域网回退本来的用途。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LanFallback {
+    /// 扫码报到的直连地址 + UDP 广播发现（单设备入口、监督者的网络会话、adb 用不上时）
+    Full,
+    /// 只取扫码报到进来的直连地址（已绑定设备、且 adb 那条路是通的）
+    ManualOnly,
+}
+
+/// 这一轮允许走到哪一档（见 LanFallback 的注释）。
+///
+/// 判据只有两条：**这条线程属于某一台设备**（pinned）吗、**adb 那条路通着**吗。
+/// 两条都成立时它只服务那一台 —— 广播里那台"最近的手机"不是它的事；任何一台设备
+/// 都不该由别的设备的线程去连。
+fn lan_fallback(pinned: bool, adb_device_visible: bool) -> LanFallback {
+    if pinned && adb_device_visible {
+        LanFallback::ManualOnly
+    } else {
+        LanFallback::Full
+    }
+}
+
+/// 返回 `true` = 对端**明确拒绝**了这台设备（PE 2/1/4/7、被吊销、没配对），
+/// 调用方（多设备监督者）据此**不再自动重连**它 —— 见 `BlockedDevices`。
+fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) -> bool {
     let discovery = Discovery::shared(DISCOVERY_PORT);
     let adb = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref());
     if let Some(adb) = &adb {
@@ -466,37 +884,66 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
         ));
     }
     let mut cycle = AdbCycle::new();
+    // 失败退避：1s → 2s → 4s → 8s → 15s（连上就归零）。以前固定 1s，日志刷满还看不出变化。
+    let mut backoff = Backoff::new();
+    // 本轮是不是"被对端明确拒绝"了（不是"这次没连上"）：是的话这个函数返回 true，
+    // 多设备监督者会把这台记进 BlockedDevices，不再自己重连。
+    let mut blocked = false;
+    // adb 这条路上到底看不看得见设备（决定局域网回退开哪一档，见 LanFallback）。
+    // 起手按"有 adb 就当看得见"：pinned 线程本来就是因为看得见才被监督者起出来的，
+    // 先按窄的那一档走，第一轮 attempt 会把真实情况告诉我们。
+    let mut adb_device_visible = adb.is_some();
 
     while !stop.load(Ordering::Relaxed) {
         if let Some(adb) = &adb {
             match cycle.attempt(options, adb, stop, on_state) {
                 Attempt::Ran => {
+                    backoff.reset();
                     if !sleep_unless_stopped(stop, Duration::from_millis(500)) {
                         break;
                     }
                     continue;
                 }
                 Attempt::Retry => {
-                    if !sleep_unless_stopped(stop, Duration::from_millis(1000)) {
+                    adb_device_visible = true;
+                    if !sleep_unless_stopped(stop, backoff.next_delay()) {
                         break;
                     }
                     // adb 不通时也给局域网发现一次机会
                 }
-                Attempt::NoDevice => {}
+                Attempt::NoDevice => adb_device_visible = false,
                 Attempt::Gone => {
                     on_state(EngineState::Stopped);
+                    break;
+                }
+                Attempt::Blocked => {
+                    // 手机明确拒绝（没配对）：**结束这一轮**，别再 3 秒一次重连。
+                    // 注意不发 Stopped：那会把界面上那句「还没配对」顶掉，用户又只剩
+                    // 一个「已停止」看不懂。界面这句话由 AdbCycle::attempt 里发过。
+                    blocked = true;
                     break;
                 }
             }
         }
 
-        if !options.pinned && try_discovery(&discovery, options, stop, on_state) {
-            continue;
+        let lan = lan_fallback(options.pinned, adb_device_visible);
+        match try_discovery(&discovery, options, stop, on_state, &mut backoff, lan) {
+            DiscoveryAttempt::Ran => {
+                backoff.reset();
+                continue;
+            }
+            // 局域网那边同样可能被拒：一样不再重试，别把 800ms 的节拍当心跳
+            DiscoveryAttempt::Blocked => {
+                blocked = true;
+                break;
+            }
+            DiscoveryAttempt::NoPeer => {}
         }
         if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
             break;
         }
     }
+    blocked
 }
 
 fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) {
@@ -505,9 +952,18 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
         "using LAN discovery only (UDP broadcast)",
     ));
     let discovery = Discovery::shared(DISCOVERY_PORT);
+    let mut backoff = Backoff::new();
     while !stop.load(Ordering::Relaxed) {
-        if try_discovery(&discovery, options, stop, on_state) {
-            continue;
+        // 这条路的存在意义就是「不靠 adb 也用得上」：整档放开
+        let lan = lan_fallback(options.pinned, false);
+        match try_discovery(&discovery, options, stop, on_state, &mut backoff, lan) {
+            DiscoveryAttempt::Ran => {
+                backoff.reset();
+                continue;
+            }
+            // 被手机拒了（没配对）：广播再发现同一台也只是再被拒一次
+            DiscoveryAttempt::Blocked => break,
+            DiscoveryAttempt::NoPeer => {}
         }
         if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
             break;
@@ -515,15 +971,80 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
     }
 }
 
-/// 用发现的手机连一次，返回 true 表示跑过一轮会话。
+/// 用发现的手机连一次的结果。
+///
+/// 为什么要三种而不是 bool：被手机拒绝（没配对）和「这次没连上」对调用方的要求
+/// 完全不同 —— 前者必须停掉发现循环（再发现同一台也只会被再拒一次），
+/// 后者照旧按 800ms 节拍继续找。
+enum DiscoveryAttempt {
+    NoPeer,
+    Ran,
+    Blocked,
+}
+
+/// 扫码报到之后要直连的对端：(IP, 手机监听端口)。
+///
+/// 为什么要有这条通道：平时靠 UDP 广播发现手机，可公司/学校的无线网常常把广播
+/// 或组播掐掉（AP 隔离、多 VLAN），于是电脑永远「没发现手机」。扫码等于用户亲手
+/// 把地址递给电脑，最准；引擎每一轮先看这里，再走广播发现。
+static MANUAL_PEERS: OnceLock<Mutex<Vec<(IpAddr, u16)>>> = OnceLock::new();
+
+fn manual_peers() -> &'static Mutex<Vec<(IpAddr, u16)>> {
+    MANUAL_PEERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// GUI 在扫码报到成功时调用（webserve 的 /qr 回调里）。
+pub fn push_manual_peer(ip: IpAddr, port: u16) {
+    if let Ok(mut queue) = manual_peers().lock() {
+        if !queue.iter().any(|(qip, qport)| *qip == ip && *qport == port) {
+            // 注意这里写的是"加入队列"，不是"插到最前面"：实现是 push（FIFO）。
+            // 以前那句日志说"最前面"，和代码不一致，排查时会误以为它跳过了队首。
+            log::info(&format!("扫码配对：{}:{} 加入直连队列", ip, port));
+            queue.push((ip, port));
+        }
+    }
+}
+
+/// 队列里还有没被消费的直连地址吗。
+///
+/// 给多设备监督者用：扫码报到塞进来的地址只有"某个会话线程在跑"时才会被取走，
+/// 而监督者原本只在 adb 看得见设备时才起会话 —— 于是"adb 不可用 / 手机只走 Wi-Fi"
+/// 的时候，报到成功了却没人去连（实测：2026-12-05 04:17，电脑日志停在
+/// 「插到直连队列最前面」，之后再无下文）。
+pub fn manual_peers_pending() -> bool {
+    manual_peers().lock().map(|q| !q.is_empty()).unwrap_or(false)
+}
+
+fn take_manual_peer() -> Option<(IpAddr, u16)> {
+    manual_peers().lock().ok().and_then(|mut q| {
+        if q.is_empty() {
+            None
+        } else {
+            Some(q.remove(0))
+        }
+    })
+}
+
 fn try_discovery(
     discovery: &Discovery,
     options: &EngineOptions,
     stop: &Arc<AtomicBool>,
     on_state: &StateSink,
-) -> bool {
+    backoff: &mut Backoff,
+    lan: LanFallback,
+) -> DiscoveryAttempt {
+    // 扫码报到过的先连：它比广播更可信，也免得广播被掐时一直「没发现手机」
+    if let Some((ip, port)) = take_manual_peer() {
+        log::info(&format!("{} {}:{}（扫码）", tr("直接连接", "connecting to"), ip, port));
+        return try_connect(ip, port, options, stop, on_state, backoff);
+    }
+    // 已绑定设备、且 adb 那条路通着：这条线程不该因为「广播里谁最近」去连别的手机
+    // （那不是它负责的设备，而且会把这条线程卡进对方的会话里，见 LanFallback）。
+    if lan == LanFallback::ManualOnly {
+        return DiscoveryAttempt::NoPeer;
+    }
     let Some(peer) = discovery.best() else {
-        return false;
+        return DiscoveryAttempt::NoPeer;
     };
     let message = format!(
         "{} {}:{}（{}）",
@@ -534,7 +1055,19 @@ fn try_discovery(
     );
     log::debug(&message);
     on_state(EngineState::Waiting(message));
-    match Session::connect(peer.ip, peer.port, &home_dir(options), 0) {
+    try_connect(peer.ip, peer.port, options, stop, on_state, backoff)
+}
+
+/// 连一台已知地址的手机，连上就一直跑到会话结束（和广播发现那条路完全同一套）。
+fn try_connect(
+    ip: IpAddr,
+    port: u16,
+    options: &EngineOptions,
+    stop: &Arc<AtomicBool>,
+    on_state: &StateSink,
+    backoff: &mut Backoff,
+) -> DiscoveryAttempt {
+    match Session::connect(ip, port, &home_dir(options), 0) {
         Ok(mut session) => {
             attach_channel_sink(&mut session, on_state);
             report_connected(&session, on_state);
@@ -545,12 +1078,18 @@ fn try_discovery(
                     "the phone stopped the server; tap Start on the phone to reconnect",
                 ).to_string()));
             }
-            true
+            DiscoveryAttempt::Ran
         }
         Err(e) => {
+            if is_permanent_refusal(&e) {
+                log::warn(&format!("{} {}: {}", refused_headline(&e), ip, e));
+                on_state(EngineState::Blocked(blocked_message(&e)));
+                return DiscoveryAttempt::Blocked;
+            }
+            // 连不上：按退避等（1s → 2s → … → 15s），别 1 Hz 刷同一句话
             log::debug(&format!("connect to discovered peer: {}", e));
-            sleep_unless_stopped(stop, Duration::from_millis(1000));
-            false
+            sleep_unless_stopped(stop, backoff.next_delay());
+            DiscoveryAttempt::NoPeer
         }
     }
 }
@@ -577,6 +1116,13 @@ fn run_ip(ip: IpAddr, options: &EngineOptions, stop: &Arc<AtomicBool>, on_state:
                 }
             }
             Err(e) => {
+                // 手机明确拒绝（没配对/被吊销）：3 秒一拍的自动重连到此为止。
+                // 日志留技术版（io::Error 里带着 PE 码），界面只给人话。
+                if is_permanent_refusal(&e) {
+                    log::warn(&format!("{} {}: {}", refused_headline(&e), ip, e));
+                    on_state(EngineState::Blocked(blocked_message(&e)));
+                    break;
+                }
                 if last_warn.elapsed() >= Duration::from_secs(10) {
                     let message = format!(
                         "{} {}: {}",
@@ -741,5 +1287,451 @@ pub fn options_from_config(
         adb_search_dir: adb_search_dir.to_path_buf(),
         local_port: config.port,
         pinned: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAIR_V: i32 = crate::pairing::wire::PAIR_MIN_VERSION;
+
+    /// 直连队列：报到进来的地址要能被 `manual_peers_pending` 看见，重复报到不叠加。
+    ///
+    /// 这条判据被多设备监督者用来决定「要不要起一条网络会话」。之前没有它会出这么个 bug：
+    /// 电脑上没有 adb（或手机只走 Wi-Fi、adb 看不见它）时，扫码报到成功了却没人去连 ——
+    /// 2026-12-05 04:17 实测，日志停在「加入直连队列」之后再无下文。
+    #[test]
+    fn manual_peer_queue_reports_pending_until_taken() {
+        while take_manual_peer().is_some() {}
+        assert!(!manual_peers_pending(), "起手队列应该是空的");
+
+        let ip: IpAddr = "192.168.3.117".parse().unwrap();
+        push_manual_peer(ip, 5740);
+        assert!(manual_peers_pending());
+
+        // 同一台手机重复报到（用户又扫了一次）不该在队列里堆两条
+        push_manual_peer(ip, 5740);
+        assert_eq!(
+            manual_peers().lock().unwrap().len(),
+            1,
+            "同一地址只留一条"
+        );
+
+        assert_eq!(take_manual_peer(), Some((ip, 5740)));
+        assert!(!manual_peers_pending(), "取走之后不该还说有待处理");
+    }
+
+    /// 退避序列：1s → 2s → 4s → 8s → 15s 封顶，之后再怎么失败都是 15s。
+    ///
+    /// 断言的是 `next_delay()` 的返回值序列 —— 这个函数不读系统时钟、也不睡，
+    /// 所以「用注入时钟别真等」在这里等于「纯计数」，测试毫秒级跑完。
+    #[test]
+    fn backoff_grows_then_caps() {
+        let mut b = Backoff::new();
+        let seq: Vec<u64> = (0..7).map(|_| b.next_delay().as_millis() as u64).collect();
+        assert_eq!(seq, vec![1000, 2000, 4000, 8000, 15_000, 15_000, 15_000]);
+        assert!(
+            seq.windows(2).all(|w| w[0] <= w[1]),
+            "重试间隔必须单调不减：{:?}",
+            seq
+        );
+    }
+
+    /// 连上之后重新从 1s 开始 —— 否则一次抖动会让后面每一轮都白等 15 秒。
+    #[test]
+    fn backoff_resets_after_success() {
+        let mut b = Backoff::new();
+        assert_eq!(b.next_delay().as_millis(), 1000);
+        assert_eq!(b.next_delay().as_millis(), 2000);
+        b.reset();
+        assert_eq!(b.attempt(), 0);
+        assert_eq!(b.next_delay().as_millis(), 1000);
+    }
+
+    /// 被对端拒过的设备**不许自动重连**：这是真机 2026-11-29 09:01 那 10 秒的直接结论
+    /// （用户点了取消之后，10 秒里 `检测到手机` 10 行、建连 74 次，每次都撞在同一句
+    /// 「已取消配对」上；手机端的限流计数一直在涨）。
+    /// 解开只有一个入口：用户主动发起配对，也就是"用户配对序号"变了。
+    #[test]
+    fn blocked_device_is_not_reconnected_until_the_user_pairs_again() {
+        const PHONE: &str = "192.168.3.117:37233";
+        let mut blocked = BlockedDevices::default();
+        blocked.note(PHONE, 7);
+        // 监督者每 800ms 扫一次 adb：连着扫 25 轮都不许再给这台起线程
+        for round in 0..25 {
+            assert!(
+                !blocked.may_spawn(PHONE, 7),
+                "第 {} 轮扫描又给这台起线程了 —— 真机上就是「取消之后还在敲门」",
+                round
+            );
+        }
+        // 别的设备不受牵连（叫停按设备分）
+        assert!(blocked.may_spawn("192.168.3.118:37233", 7));
+        // 用户点了「配对手机…」→ 序号变了 → 这台重新可连
+        assert!(
+            blocked.may_spawn(PHONE, 8),
+            "用户主动发起配对之后必须能重新连上"
+        );
+        // 解开之后不许又变回"停手"（台账已经清掉）
+        assert!(blocked.may_spawn(PHONE, 8));
+        assert!(blocked.may_spawn(PHONE, 9));
+    }
+
+    /// 「对端要求配对」这条例外：必须落在「不会自动重试」那一类，且文案里
+    /// **同时**带 `--pair` 与「配对与加密」两个可操作关键词。
+    #[test]
+    fn pairing_required_message_is_actionable() {
+        let err = crate::pairing::wire::map_first_frame_error(
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ),
+            true,
+            PAIR_V,
+        );
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "必须是引擎会停下来问用户的那一类（Blocked），不能继续 1 Hz 重试"
+        );
+        let text = blocked_message(&err);
+        assert!(text.contains("--pair"), "文案里要有可操作的入口：{}", text);
+        assert!(
+            text.contains("配对与加密"),
+            "文案里要点名手机上那个开关：{}",
+            text
+        );
+        assert!(crate::pairing::wire::is_pairing_required(&err));
+        // 英文语境下也必须带同样的关键词（这条文案故意不走 tr：两句都能照做）
+        assert!(text.contains("--pair"));
+    }
+
+    /// 判据不成立时**一个字都不改**：普通断线不能被说成「你手机开了配对」。
+    #[test]
+    fn ordinary_disconnect_is_not_blamed_on_pairing() {
+        let eof = || std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof");
+        // 1) 本端开了配对（--pair / 配置里开着）：不归这条判据管
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(eof(), false, PAIR_V).kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // 2) 对端版本太老：它根本没有配对能力，别冤枉它
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(eof(), true, 309).kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        // 3) 不是断线类错误（超时）：原样返回
+        assert_eq!(
+            crate::pairing::wire::map_first_frame_error(
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
+                true,
+                PAIR_V
+            )
+            .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+
+    /// 「这台设备现在没开配对」**不是**永久拒绝：真机 2026-12-05 B1 的根因之一。
+    ///
+    /// 现场（run2 09:06:19）：配对窗口开着，平板回 `REPLY{err:4,"未开启配对"}`。wire 把它
+    /// 折成 `PermissionDenied` → 引擎 `Attempt::Blocked` → 监督者把它记进 `BlockedDevices`
+    /// 按串号拉黑；而 `BlockedDevices` 只在"用户又发起一次配对"时解开 —— 平板压根没有这个
+    /// 开关，点了也没用。用户看到的就是"配好一台，另一台只能重启电脑端"。
+    ///
+    /// 现在 wire 给这种情况的是 `ConnectionAborted` + 一句可操作的话：引擎照旧退避重试，
+    /// 窗口关掉之后同一台设备会走明文重连并连上。
+    #[test]
+    fn peer_pairing_unavailable_is_not_a_permanent_refusal() {
+        use crate::pairing::handshake::Mode;
+        for (mode, long_term) in [(Mode::RequestPairing, false), (Mode::ConnectOnly, true)] {
+            let e = crate::pairing::wire::pairing_unavailable_error(mode, long_term);
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::ConnectionAborted,
+                "不能是 PermissionDenied：BlockedDevices 只认它，一认就「只能重启」"
+            );
+            assert!(crate::pairing::wire::is_peer_pairing_unavailable(&e));
+            assert!(
+                !is_permanent_refusal(&e),
+                "「对端现在没开配对」被引擎当成了永久拒绝：{e}"
+            );
+            // 也不许被当成"退明文"的内部信号：否则配对窗口里会静默降级成明文。
+            assert!(!crate::pairing::wire::is_plaintext_fallback(&e), "{e}");
+            // 没有被记进台账 → 监督者照旧会给它起会话线程（不是"只能重启"）。
+            assert!(BlockedDevices::default().may_spawn("a6eb08a5", 7));
+            let _ = mode;
+        }
+        // 对照：真·对端拒绝（未配对/被吊销/用户取消）仍然要停手。
+        let refused = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "未完成配对");
+        assert!(is_permanent_refusal(&refused));
+    }
+
+    /// 「连撞三次就停手」这条兜底不许把上一条也算进去。
+    ///
+    /// 窗口开着的时候，那台设备每轮都会以同一个原因失败一次；要是按 3 次封禁，
+    /// 用户会在配对窗口里丢设备（真机 B1 的第二种形态）。
+    #[test]
+    fn handshake_fail_streak_does_not_block_a_device_that_cannot_pair() {
+        use crate::pairing::handshake::Mode;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::pairing::set_enabled_for_test(false);
+            }
+        }
+        let _restore = Restore;
+        // `gives_up_after_handshake_fails` 只在"本端开着配对"时才有这一说
+        crate::pairing::set_enabled_for_test(true);
+
+        let pairing_off = crate::pairing::wire::pairing_unavailable_error(Mode::RequestPairing, false);
+        for fails in [HANDSHAKE_FAIL_LIMIT, HANDSHAKE_FAIL_LIMIT + 10] {
+            assert!(
+                !gives_up_after_handshake_fails(fails, &pairing_off),
+                "连撞 {} 次就停手了：「对端没开配对」不许进这本账（只能重启）",
+                fails
+            );
+        }
+        // 别的「连上就断」照旧兜底：那是真的没人应答/被中间件掐断。
+        let unexplained = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "boom");
+        assert!(gives_up_after_handshake_fails(
+            HANDSHAKE_FAIL_LIMIT,
+            &unexplained
+        ));
+        assert!(!gives_up_after_handshake_fails(
+            HANDSHAKE_FAIL_LIMIT - 1,
+            &unexplained
+        ));
+    }
+
+    // ── 监督生命周期（真机 2026-12-05 run2 09:57:31 → 10:00:38）──────────────
+
+    /// 回归：已绑定设备的会话线程不许因为「广播里谁最近」跑去做局域网发现。
+    ///
+    /// 现场（run2 09:57:31.745 → 09:57:46.818）：平板 a6eb08a5 这一轮以
+    /// ConnectionAborted（本机 secure_pairing=1、它没开「配对与加密」）失败 ——
+    /// 这是 transient，引擎照旧退避重试；15 秒到点（09:57:46.795）之后
+    /// try_discovery 在广播里发现了**另一台**手机（Redmi 192.168.3.119:5740），
+    /// 这条线程就连了过去（09:57:46.818）并进了 run_session。
+    /// 此后到日志结束（10:00:38，173 秒）它一次都没再试过平板；监督者只收「线程
+    /// 结束了没有」，线程活着 → 不重起、不打日志 —— 用户看到的就是「会话线程静默
+    /// 消失，监督者不再重起」，同一段时间里把 secure_pairing 从 1 改回 0 也不会重试。
+    #[test]
+    fn pinned_device_thread_does_not_wander_off_to_another_phone() {
+        assert_eq!(
+            lan_fallback(true, true),
+            LanFallback::ManualOnly,
+            "已绑定设备、adb 又通着的时候还去做广播发现：这条线程会连上别的手机并卡进那场会话里，自己那台从此一次都不再试（真机 09:57:46 → 10:00:38，173 秒 0 次）"
+        );
+        // adb 真的用不上（设备不在列表里）：整档放开 —— 局域网回退本来的用途就是这个
+        assert_eq!(lan_fallback(true, false), LanFallback::Full);
+        // 单设备入口 / 监督者的网络会话：adb 用不上时这是唯一的路
+        assert_eq!(lan_fallback(false, true), LanFallback::Full);
+        assert_eq!(lan_fallback(false, false), LanFallback::Full);
+    }
+
+    /// 线程结束之后监督者要不要重新拉起：这张真值表就是这一轮的验收条件。
+    ///
+    ///   * transient（对端现在没开配对 = ConnectionAborted、连接被掐、超时）→ **重起**，
+    ///     重起的那条线程用自己的 Backoff 从 1s 重新走 1s→2s→4s→8s→15s；
+    ///   * 永久拒绝（未配对 / 被吊销 / 用户取消 / SAS 不符 / 对端要求配对）→ 记进台账，
+    ///     不重起，直到用户再点一次「配对手机…」（配对序号 +1）；
+    ///   * 用户点了「停止接收」→ 谁都不重起，transient 也不行。
+    #[test]
+    fn respawn_truth_table_after_a_session_thread_ends() {
+        use crate::pairing::handshake::Mode;
+        use std::io::ErrorKind;
+
+        const PAD: &str = "a6eb08a5";
+
+        // 把「线程是怎么结束的」喂给监督者，和 run_multi 里那三行一致：
+        // 只有 run_auto 说「被明确拒绝」（Attempt::Blocked → 返回 true）才记台账。
+        fn finish(
+            ledger: &mut BlockedDevices,
+            serial: &str,
+            epoch: u64,
+            err: &std::io::Error,
+        ) -> bool {
+            let refused = is_permanent_refusal(err);
+            if refused {
+                ledger.note(serial, epoch);
+            }
+            refused
+        }
+
+        // ① transient：退避到点之后必须还能重起（这正是本轮的 bug：线程没了就再也不起）
+        let transient = crate::pairing::wire::pairing_unavailable_error(Mode::ConnectOnly, true);
+        assert_eq!(
+            transient.kind(),
+            ErrorKind::ConnectionAborted,
+            "这条必须落在可重试的那一类"
+        );
+        let mut ledger = BlockedDevices::default();
+        for round in 0..25 {
+            assert!(!finish(&mut ledger, PAD, 7, &transient), "transient 被当成了永久拒绝");
+            assert!(
+                should_spawn(false, &mut ledger, PAD, 7),
+                "第 {} 轮扫描没给这台起线程：transient 失败之后监督者必须照既有退避重新拉起",
+                round
+            );
+        }
+        assert_eq!(
+            Backoff::new().next_delay().as_millis() as u64,
+            1000,
+            "重起的那条线程退避要从 1s 重来（既有退避序列不变）"
+        );
+
+        // ② 永久拒绝：五种都进台账；只有「用户再发起配对」能解开 —— 修复不许把这几类
+        //    （用户取消 / 吊销 / 未知设备 / SAS 不符 / 对端要求配对）一起复活。
+        let eof = || std::io::Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer");
+        let permanent: [(&str, std::io::Error); 5] = [
+            (
+                "本机开着配对、这台没配过",
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    crate::pairing::wire::unpaired_device_message(),
+                ),
+            ),
+            (
+                "用户在本机点了取消",
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "已取消配对（已通知手机端，PE 2）",
+                ),
+            ),
+            (
+                "手机把它从信任表里删了",
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "安全配对未通过：设备已被移出信任表（PE 7）",
+                ),
+            ),
+            (
+                "SAS 不符",
+                std::io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "安全配对未通过：配对码不一致（PE 5）",
+                ),
+            ),
+            (
+                "对端要求配对、本端没开",
+                crate::pairing::wire::map_first_frame_error(eof(), true, PAIR_V),
+            ),
+        ];
+        for (why, err) in &permanent {
+            let mut ledger = BlockedDevices::default();
+            assert!(finish(&mut ledger, PAD, 7, err), "{}：必须算永久拒绝", why);
+            assert_eq!(
+                err.kind(),
+                ErrorKind::PermissionDenied,
+                "{}：这类失败必须停在 Blocked，不能退化成重试",
+                why
+            );
+            for round in 0..25 {
+                assert!(
+                    !should_spawn(false, &mut ledger, PAD, 7),
+                    "{}：第 {} 轮又自动重连了（用户没再发起配对）",
+                    why,
+                    round
+                );
+            }
+            // 用户点了「配对手机…」→ 配对序号变了 → 这台重新可连（唯一的解开口）
+            assert!(
+                should_spawn(false, &mut ledger, PAD, 8),
+                "{}：用户主动发起配对之后必须能重新连上",
+                why
+            );
+        }
+
+        // ③ 正常停止接收：谁都不许被自动拉起来（transient 也不行）
+        let mut ledger = BlockedDevices::default();
+        assert!(!should_spawn(true, &mut ledger, PAD, 7), "停止接收之后还在自动重拉");
+        assert!(
+            !should_spawn(true, &mut ledger, PAD, 8),
+            "停止接收之后还在自动重拉（配对序号变了也一样）"
+        );
+        let stop = AtomicBool::new(true);
+        let t0 = Instant::now();
+        assert!(
+            !sleep_unless_stopped(&stop, Duration::from_secs(5)),
+            "stop 置位时必须立刻返回 false"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "stop 置位之后不该再睡满退避"
+        );
+    }
+
+    // ── 本机转发端口账本（run_multi 分号）────────────────────────────────────
+
+    /// 中间那台掉线之后，新起的会话不许拿到**另一条在跑的**会话占着的号。
+    ///
+    /// 老写法 `5750 + running.len()` 的现场：三台并存 = 5750/5751/5752；
+    /// 中间那台（5751）掉线，长度回到 2，新来的拿到 5750+2 = **5752**，
+    /// 而 5752 正绑在第三台的 adb.forward 上（就地改绑、不报错）——
+    /// 第三台的控制通道就被这次转发静默抢走了。
+    #[test]
+    fn local_ports_never_collide_when_a_middle_session_ends() {
+        let mut ledger = PortLedger::default();
+        let a = ledger.allocate("a6eb08a5", 5750);
+        let b = ledger.allocate("192.168.3.119:41531", 5750);
+        let c = ledger.allocate("R5CT30XXXX", 5750);
+        assert_eq!((a, b, c), (5750, 5751, 5752), "起始端口与分配顺序不许变");
+        // 中间那台掉线（线程收掉 → 账本还号）
+        ledger.release("192.168.3.119:41531");
+        let d = ledger.allocate("a-new-phone", 5750);
+        assert_eq!(
+            d, 5751,
+            "中间空出来的槽位该被复用；拿到 5752 就是把第三台正在用的号发给了新设备"
+        );
+        // 在跑的那两条绝不能被别人的号盖掉
+        assert_eq!(ledger.port_of("a6eb08a5"), Some(5750));
+        assert_eq!(ledger.port_of("R5CT30XXXX"), Some(5752));
+    }
+
+    /// 多台并存：每台一个号、互不相同，并且从 5750 起连续（不跳号）。
+    #[test]
+    fn local_ports_are_unique_and_dense_for_a_full_house() {
+        let mut ledger = PortLedger::default();
+        let mut got: Vec<u16> = Vec::new();
+        for i in 0..8 {
+            got.push(ledger.allocate(&format!("dev{i}"), 5750));
+        }
+        let expect: Vec<u16> = (5750..5758).collect();
+        assert_eq!(got, expect, "八台并存的号不是 5750 起连续的");
+        let mut sorted = got.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), got.len(), "有两条会话拿到了同一个转发端口");
+    }
+
+    /// 线程收掉之后号要还回来：反复起停同一台不会把端口越推越高。
+    #[test]
+    fn local_ports_are_reused_after_a_session_ends() {
+        let mut ledger = PortLedger::default();
+        for round in 0..50 {
+            assert_eq!(ledger.allocate("a6eb08a5", 5750), 5750, "第 {} 轮", round);
+            assert_eq!(ledger.allocate("other", 5750), 5751, "第 {} 轮", round);
+            ledger.release("other");
+            ledger.release("a6eb08a5");
+        }
+        // 空账本从头再来：还是 5750，不长成 5800
+        assert_eq!(ledger.allocate("a6eb08a5", 5750), 5750);
+    }
+
+    /// 旧号被别人接手之后，同一台设备重连不许把号抢回去（避开"本线程旧占用"）。
+    #[test]
+    fn a_respawned_device_does_not_take_back_a_port_someone_else_now_holds() {
+        let mut ledger = PortLedger::default();
+        assert_eq!(ledger.allocate("pad", 5750), 5750);
+        ledger.release("pad");
+        assert_eq!(ledger.allocate("phone", 5750), 5750, "空出来的号该给下一台");
+        assert_eq!(
+            ledger.allocate("pad", 5750),
+            5751,
+            "平板重连时 5750 已经归手机了，不能把它抢回来"
+        );
+        assert_eq!(ledger.port_of("phone"), Some(5750));
     }
 }

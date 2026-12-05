@@ -2,6 +2,8 @@ package top.weixiansen574.hybridfilexfer.compose
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -71,22 +76,22 @@ import top.weixiansen574.hybridfilexfer.R
 import top.weixiansen574.hybridfilexfer.SendTasks
 import top.weixiansen574.hybridfilexfer.ServerService
 import top.weixiansen574.hybridfilexfer.ShareActivity
-import top.yukonga.miuix.kmp.basic.Button
-import top.yukonga.miuix.kmp.basic.ButtonDefaults
-import top.yukonga.miuix.kmp.basic.Card
-import top.yukonga.miuix.kmp.basic.HorizontalDivider
-import top.yukonga.miuix.kmp.basic.Icon
-import top.yukonga.miuix.kmp.basic.NavigationBar
-import top.yukonga.miuix.kmp.basic.NavigationBarItem
-import top.yukonga.miuix.kmp.basic.Scaffold
-import top.yukonga.miuix.kmp.basic.Text
-import top.yukonga.miuix.kmp.basic.TextButton
-import top.yukonga.miuix.kmp.basic.TopAppBar
-import top.yukonga.miuix.kmp.preference.ArrowPreference
-import top.yukonga.miuix.kmp.preference.OverlayDropdownPreference
-import top.yukonga.miuix.kmp.preference.SliderPreference
-import top.yukonga.miuix.kmp.preference.SwitchPreference
-import top.yukonga.miuix.kmp.theme.MiuixTheme
+import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Button
+import top.weixiansen574.hybridfilexfer.compose.design.ButtonDefaults
+import top.weixiansen574.hybridfilexfer.compose.design.Card
+import top.weixiansen574.hybridfilexfer.compose.design.HfxColors
+import top.weixiansen574.hybridfilexfer.compose.design.HfxStyle
+import top.weixiansen574.hybridfilexfer.compose.design.Icon
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBar
+import top.weixiansen574.hybridfilexfer.compose.design.NavigationBarItem
+import top.weixiansen574.hybridfilexfer.compose.design.OverlayDropdownPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Scaffold
+import top.weixiansen574.hybridfilexfer.compose.design.SliderPreference
+import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
+import top.weixiansen574.hybridfilexfer.compose.design.Text
+import top.weixiansen574.hybridfilexfer.compose.design.TextButton
+import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
 
 private const val TAB_HOME = 0
 private const val TAB_CONNECTIONS = 1
@@ -332,6 +337,10 @@ fun HfxApp(
     activity: ComponentActivity,
     themeMode: Int = 0,
     onThemeModeChange: (Int) -> Unit = {},
+    uiStyle: Int = 0,
+    onUiStyleChange: (Int) -> Unit = {},
+    dynamicColor: Boolean = false,
+    onDynamicColorChange: (Boolean) -> Unit = {},
 ) {
     var state by remember { mutableStateOf(readState(activity)) }
     var interfaces by remember { mutableStateOf(listOf<NetInterfaceInfo>()) }
@@ -351,6 +360,83 @@ fun HfxApp(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
+    // ---- 扫码连接电脑（3.9）----
+    // 电脑出码、手机扫；扫到之后由**电脑**反向连手机的 5740（协议里手机始终是服务端）。
+    // 扫到的内容 → 报到。两条入口（应用内扫码 / 系统相机唤起 App）都走这里，
+    // 免得两条路各写一套、日后改一处漏一处。
+    val handlePairPayload: (String) -> Unit = { raw ->
+        val target = parseQrPayload(raw)
+        if (target == null) {
+            Toast.makeText(activity, "这不是配对码", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(activity, "正在告诉电脑…", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                // 阻塞的 HTTP 调用，必须在 IO 线程
+                val report = withContext(Dispatchers.IO) {
+                    reportToPc(target, Config.getInstance(activity).serverPort)
+                }
+                val text = if (report.ok) "电脑收到了，正在连接…" else "没连上：" + report.error
+                Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    val qrScan = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents.isNullOrBlank()) return@rememberLauncherForActivityResult // 用户按了返回
+        handlePairPayload(contents)
+    }
+    // 系统相机扫到 hfx://pair 会唤起本 App（见 AndroidManifest 的 hfx scheme）：
+    // 那边由 Activity 塞进 QrIntents.pending，这里轮询取走 —— 平凡但可靠，
+    // 不用为「界面已经画好了才来的 intent」再搭一套事件总线。
+    LaunchedEffect(Unit) {
+        while (true) {
+            QrIntents.pending?.let { raw ->
+                QrIntents.pending = null
+                handlePairPayload(raw)
+            }
+            delay(400)
+        }
+    }
+    val launchQrScanner = {
+        qrScan.launch(
+            ScanOptions().apply {
+                // 用 App 自己的扫码宿主（只多了"把底部提示挪出导航条"这一件事），
+                // 不再直接用库里的 CaptureActivity —— 库的提示被系统导航条盖掉半行。
+                setCaptureActivity(HfxScanActivity::class.java)
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("对准电脑上的二维码")
+                setBeepEnabled(false)
+                // 锁住"进入那一刻"的方向：竖屏点进来扫就是竖屏，横屏点进来还是横屏。
+                // 横竖由谁决定：AndroidManifest 里对 CaptureActivity 的覆盖（库自带那份写死
+                // sensorLandscape，已覆盖成 unspecified）。这行只是把当前方向钉住，
+                // 别改成 false —— 那会跟着传感器自由旋转（12-04 真机踩过：退出后设备留在横屏）。
+                setOrientationLocked(true)
+            },
+        )
+    }
+    // 相机权限自己先问一遍，不交给扫码库去撞。
+    // 实测（12-04）：直接让它去开相机会弹「抱歉，Android 相机出现问题。您可能需要重启设备」
+    // —— 用户只是点了「拒绝」，却被告知设备要重启，这是错的提示。这里先查权限，
+    // 没给就说清楚「没给相机权限」，而且不跳进扫码界面。
+    val qrPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchQrScanner()
+        } else {
+            Toast.makeText(activity, "没给相机权限就扫不了码；要去设置里打开才能用", Toast.LENGTH_LONG).show()
+        }
+    }
+    val startQrScan = {
+        if (ContextCompat.checkSelfPermission(activity, android.Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            launchQrScanner()
+        } else {
+            qrPermission.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
     // 手动输入保存路径：SAF 不让选的目录（存储根、Android/data 等）用这个绕过去
     var pathDialog by remember { mutableStateOf(false) }
 
@@ -359,8 +445,9 @@ fun HfxApp(
     // 设置页的「榨干 IO」点了也弹它。放在这里而不是 HomePage 里，是因为
     // Pager 切到设置页时主页不再处于前台，弹窗挂在主页里会跟着一起"藏起来"。
     var boostVisible by remember { mutableStateOf(false) }
-    // 这次是怎么打开的：设置里特意点进来（true）→ 有 ROOT/Shizuku 就直接开，
-    // 主页自己冒出来（false）→ 只在弹窗里给一颗「一键开启」，不擅自动系统开关
+    // 这次是怎么打开的：设置里特意点进来（true）/ 主页自己冒出来（false）。
+    // 只影响弹窗里那句提示的措辞：两个入口都要用户点「确定」才动系统开关
+    // （判据在 BoostOpenGate 里，见 app/src/test 的 BoostOpenGateTest）
     var boostExplicit by remember { mutableStateOf(false) }
 
     // 选一个目录作为“电脑推送到手机”的保存位置
@@ -770,6 +857,7 @@ fun HfxApp(
                         onToggleChannel = ::toggleChannel,
                         onOpenNumber = { spec -> numberDialog = spec },
                         onSpeedLimit = ::applySpeedLimit,
+                        onScanQr = startQrScan,
                     )
                     else -> SettingsPage(
                         activity = activity,
@@ -777,6 +865,10 @@ fun HfxApp(
                         uiScale = uiScale,
                         themeMode = themeMode,
                         onThemeModeChange = onThemeModeChange,
+                        uiStyle = uiStyle,
+                        onUiStyleChange = onUiStyleChange,
+                        dynamicColor = dynamicColor,
+                        onDynamicColorChange = onDynamicColorChange,
                         onScaleChange = ::applyScale,
                         onSliderActiveChange = { sliderActive = it },
                         onAutoConnect = ::setAutoConnect,
@@ -926,7 +1018,7 @@ private fun HomePage(
                     enabled = false,
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("正在启动…", color = Color.White)
+                    Text("正在启动…", color = HfxColors.current.onActionPrimary)
                 }
                 serviceBusy == 2 -> Button(
                     onClick = {},
@@ -934,21 +1026,21 @@ private fun HomePage(
                     enabled = false,
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("正在停止…", color = Color.White)
+                    Text("正在停止…", color = HfxColors.current.onActionPrimary)
                 }
                 state.state != ServerService.STATE_STOPPED -> Button(
                     onClick = onStop,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("停止服务", color = Color.White)
+                    Text("停止服务", color = HfxColors.current.onActionPrimary)
                 }
                 else -> Button(
                     onClick = onStart,
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColorsPrimary(),
                 ) {
-                    Text("启动服务并等待连接", color = Color.White)
+                    Text("启动服务并等待连接", color = HfxColors.current.onActionPrimary)
                 }
             }
         }
@@ -960,7 +1052,7 @@ private fun HomePage(
                 Text(
                     "接收文件夹：" + state.homeDir,
                     fontSize = 12.sp,
-                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    color = HfxColors.current.onSurfaceVariantSummary,
                     modifier = Modifier.padding(horizontal = 4.dp),
                 )
             }
@@ -990,6 +1082,7 @@ private fun ConnectionsPage(
     onToggleChannel: (String, Boolean) -> Unit,
     onOpenNumber: (NumberDialogSpec) -> Unit,
     onSpeedLimit: (Int) -> Unit,
+    onScanQr: () -> Unit,
 ) {
     val usb = interfaces.filter { it.name.startsWith("USB_ADB") }
     val wlan = interfaces.filter { !it.name.startsWith("USB_ADB") }
@@ -1002,6 +1095,18 @@ private fun ConnectionsPage(
     ) {
         item {
             ConnectedComputersCard(state)
+        }
+        // 扫码连接电脑：广播被掐的局域网（公司/学校常见的 AP 隔离、多 VLAN）靠它，
+        // 家庭网也能省掉「在电脑上猜哪台手机」这一步。
+        item {
+            Card {
+                ArrowPreference(
+                    title = "扫码连接电脑",
+                    summary = "电脑上点「扫码连接」出码，用这里扫它",
+                    endActions = { ActionText("扫一扫") },
+                    onClick = onScanQr,
+                )
+            }
         }
         item {
             Card {
@@ -1035,7 +1140,7 @@ private fun ConnectionsPage(
                         title,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                        color = HfxColors.current.onSurfaceVariantSummary,
                         modifier = Modifier.padding(start = 6.dp, top = 6.dp),
                     )
                 }
@@ -1075,7 +1180,7 @@ private fun ConnectionsPage(
 /** 「连接」页顶部：现在连着哪几台电脑、各自用了几条通道、正在接收什么 */
 @Composable
 private fun ConnectedComputersCard(state: UiState) {
-    val colorScheme = MiuixTheme.colorScheme
+    val colorScheme = HfxColors.current
     val connected = state.connected
     Card {
         Column(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
@@ -1204,6 +1309,10 @@ private fun SettingsPage(
     uiScale: Float,
     themeMode: Int,
     onThemeModeChange: (Int) -> Unit,
+    uiStyle: Int,
+    onUiStyleChange: (Int) -> Unit,
+    dynamicColor: Boolean,
+    onDynamicColorChange: (Boolean) -> Unit,
     onScaleChange: (Float) -> Unit,
     onSliderActiveChange: (Boolean) -> Unit,
     onAutoConnect: (Boolean) -> Unit,
@@ -1223,13 +1332,39 @@ private fun SettingsPage(
     ) {
         item {
             Card {
+                // 两个独立维度：风格（长什么样）+ 明暗（跟随系统/浅/深）。
+                // 文案和下标的唯一来源是 HfxTheme / HfxStyle，别在别处再复制一份。
+                OverlayDropdownPreference(
+                    title = "界面风格",
+                    summary = "MIUIX / Material 3",
+                    items = HfxStyle.entries.map { it.label },
+                    selectedIndex = uiStyle.coerceIn(0, HfxStyle.entries.size - 1),
+                    onSelectedIndexChange = onUiStyleChange,
+                )
                 OverlayDropdownPreference(
                     title = "主题",
-                    summary = "选择应用的主题模式",
-                    items = themeModeLabels,
-                    selectedIndex = themeMode.coerceIn(0, themeModeLabels.size - 1),
+                    summary = "跟随系统 / 浅色 / 深色",
+                    items = HfxTheme.modeLabels,
+                    selectedIndex = themeMode.coerceIn(0, HfxTheme.modeLabels.size - 1),
                     onSelectedIndexChange = onThemeModeChange,
                 )
+                // 动态取色（Material You）：只在 Material 3 风格下出现。
+                // MIUIX 分支必须逐像素保持现状 —— 多一行都不行，所以整块是 if 掉的。
+                if (uiStyle == 1) {
+                    val canDynamic = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S
+                    SwitchPreference(
+                        checked = dynamicColor,
+                        onCheckedChange = onDynamicColorChange,
+                        title = "动态取色",
+                        // 不支持就别装支持：没这个系统能力就写清楚，不伪造一套取色
+                        summary = if (canDynamic) {
+                            "取系统壁纸的主色（回到本应用时更新，换壁纸后不会立刻变）"
+                        } else {
+                            "Android 12（API 31）起支持，本机系统版本不支持"
+                        },
+                        enabled = canDynamic,
+                    )
+                }
                 SwitchPreference(
                     checked = state.autoConnect,
                     onCheckedChange = onAutoConnect,
@@ -1374,17 +1509,17 @@ private fun SettingsPage(
                     verticalAlignment = Alignment.Top,
                 ) {
                     Box(
-                        modifier = Modifier.size(44.dp).clip(CircleShape).background(MiuixTheme.colorScheme.primary.copy(alpha = 0.15f)),
+                        modifier = Modifier.size(44.dp).clip(CircleShape).background(HfxColors.current.primary.copy(alpha = 0.15f)),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Rounded.PhonelinkRing, contentDescription = null, tint = MiuixTheme.colorScheme.primary, modifier = Modifier.size(26.dp))
+                        Icon(Icons.Rounded.PhonelinkRing, contentDescription = null, tint = HfxColors.current.primary, modifier = Modifier.size(26.dp))
                     }
                     Spacer(Modifier.width(12.dp))
                     Column {
                         Text("多轨快传", fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        Text("版本 " + versionName(activity), fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 2.dp))
-                        Text("原项目作者：weixiansen574", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 10.dp))
-                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017", fontSize = 12.sp, color = MiuixTheme.colorScheme.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
+                        Text("版本 " + versionName(activity), fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 2.dp))
+                        Text("原项目作者：weixiansen574", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 10.dp))
+                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
                     }
                 }
             }
