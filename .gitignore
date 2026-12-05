@@ -59,9 +59,12 @@ tools/wgc-capture/wgc_capture.exe
 /NEXT-TODO.md
 /TRANSFER-WINDOW.md
 /HANDOFF*.md
-# 开发期的截图证据：README 只用到 windows-receiver.png 这一张
+# 开发期的截图证据：只有 README 正文用到的那几张进仓库（其余 /docs/*.png 依旧忽略）
 /docs/*.md
 /docs/*.png
 !/docs/windows-receiver.png
+!/docs/settings-general.png
+!/docs/settings-connection.png
+!/docs/qr-connect.png
 # 调试用的 WGC 截屏小工具
 /tools/
