@@ -1,8 +1,8 @@
 # 多轨快传
 
-当前版本 **3.9.0** · 电脑接收器 **1.8.0** · 协议 **319** · 安卓界面基于 **Miuix 0.9** · 许可 **GPL-3.0**
+当前版本 **3.9.1** · 电脑接收器 **1.8.1** · 协议 **319** · 安卓界面基于 **Miuix 0.9** · 许可 **GPL-3.0**
 
-📥 [下载 3.9.0](https://github.com/yizhiruonan/HybridFileXfer/releases/tag/v3.9.0) ｜ 安卓 **8.0（API 26）及以上** ｜ 电脑端 **Windows 10 及以上**（x64 / ARM64，**不需要 Java**）
+📥 [下载 3.9.1](https://github.com/yizhiruonan/HybridFileXfer/releases/tag/v3.9.1) ｜ 安卓 **8.0（API 26）及以上** ｜ 电脑端 **Windows**（x64 / x86 32 位 / ARM64 各一份，**不需要 Java**）
 
 > ### ⚠️ 协议 319：升这一版要看清兼容性
 >
@@ -21,20 +21,24 @@
 
 ## 下载
 
-全部文件在 [Releases v3.9.0](https://github.com/yizhiruonan/HybridFileXfer/releases/tag/v3.9.0)；完整 SHA-256 与构建工具链见 [RELEASE-3.9.0.md](RELEASE-3.9.0.md)。
+全部文件在 [Releases v3.9.1](https://github.com/yizhiruonan/HybridFileXfer/releases/tag/v3.9.1)；完整 SHA-256 与构建工具链见 [RELEASE-3.9.1.md](RELEASE-3.9.1.md)。
 
 | 文件 | 平台 / 入口 | 版本 | 大小 | SHA-256（前 16 位） |
 | --- | --- | --- | --- | --- |
-| [`HybridFileXfer-Receiver.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/HybridFileXfer-Receiver.exe) | Windows **x64** · 图形界面 | 1.8.0 | 19,367,424 B | `022CCDD62316D4B7` |
-| [`HybridFileXfer-Receiver-cli.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/HybridFileXfer-Receiver-cli.exe) | Windows **x64** · 命令行 | 1.8.0 | 1,554,944 B | `5D01F0354DCB0088` |
-| [`HybridFileXfer-Receiver-arm64.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/HybridFileXfer-Receiver-arm64.exe) | Windows **ARM64** · 图形界面 | 1.8.0 | 14,605,824 B | `B23392AD998C9676` |
-| [`HybridFileXfer-Receiver-cli-arm64.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/HybridFileXfer-Receiver-cli-arm64.exe) | Windows **ARM64** · 命令行 | 1.8.0 | 1,224,192 B | `F6CC8AD00AC5F150` |
-| [`app-release.apk`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/app-release.apk) | Android（arm64-v8a / armeabi-v7a / x86 / x86_64） | 3.9.0（372） | 3,354,683 B | `D3275B29B3ED4E04` |
-| [`receiver.version`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.0/receiver.version) | 内置更新器读取的版本号，**不用手动下载** | 1.8.0 | 5 B | — |
+| [`HybridFileXfer-Receiver.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver.exe) | Windows **x64** · 图形界面 | 1.8.1 | 19,370,496 B | `26928937B6F6EC84` |
+| [`HybridFileXfer-Receiver-cli.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver-cli.exe) | Windows **x64** · 命令行 | 1.8.1 | 1,559,040 B | `2CC436770067D4D8` |
+| [`HybridFileXfer-Receiver-x86.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver-x86.exe) | Windows **x86（32 位）** · 图形界面 | 1.8.1 | 16,291,328 B | `C2E28CB4EBBC7570` |
+| [`HybridFileXfer-Receiver-cli-x86.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver-cli-x86.exe) | Windows **x86（32 位）** · 命令行 | 1.8.1 | 1,161,216 B | `3F8F86E1944D3F03` |
+| [`HybridFileXfer-Receiver-arm64.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver-arm64.exe) | Windows **ARM64** · 图形界面 | 1.8.1 | 14,606,848 B | `32C15C502AD5223B` |
+| [`HybridFileXfer-Receiver-cli-arm64.exe`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/HybridFileXfer-Receiver-cli-arm64.exe) | Windows **ARM64** · 命令行 | 1.8.1 | 1,227,264 B | `81436A6AB1CC0AC1` |
+| [`app-release.apk`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/app-release.apk) | Android（arm64-v8a / armeabi-v7a / x86 / x86_64） | 3.9.1（373） | 3,371,067 B | `0C59495501585D8C` |
+| [`receiver.version`](https://github.com/yizhiruonan/HybridFileXfer/releases/download/v3.9.1/receiver.version) | 内置更新器读取的版本号，**不用手动下载** | 1.8.1 | 5 B | — |
 
-> - 电脑端两个 `exe` 都不需要 Java，双击即用；CLI 版给脚本/开机自启用。
-> - ARM64 版必须叫这个名字：内置更新器在 ARM64 机器上先找它，找不到才回退 x64 版。
-> - 旧版客户端（1.8.0 之前）启动后，「设置」标签上会出现一个小圆点，设置页顶部多一条「发现新版本 v1.8.0」+「去下载」，点了直接打开本页对应 Release。
+> - 电脑端各 `exe` 都不需要 Java，双击即用；CLI 版给脚本/开机自启用。
+> - **怎么选**：64 位 Windows 用不带后缀的 `HybridFileXfer-Receiver.exe`；**32 位 Windows（含很老的机器）用 `-x86` 那一份**；ARM64（骁龙本一类）用 `-arm64`。
+> - 文件名必须保持原样：内置更新器按架构挑资产——x64 → 无后缀、x86 → `-x86`（不会回退成 x64，32 位系统跑不了）、ARM64 → `-arm64`（找不到才回退 x64，走系统仿真）。
+> - 旧版客户端（1.8.1 之前）启动后，「设置」标签上会出现一个小圆点，设置页顶部多一条「发现新版本 v1.8.1」+「去下载」，点了直接打开本页对应 Release。
+> - **从 3.9.0 上来建议直接换 3.9.1**：3.9.0 相对 3.7.1 漏掉了三个修复（通道等待预算、发送面板误报、越界路径日志），3.9.1 已补回，见 [RELEASE-3.9.1.md](RELEASE-3.9.1.md)。3.9.0 的包保留在原 Release，不再改动。
 
 ## 项目结构
 
@@ -106,6 +110,32 @@
 
 ![扫码连接窗口](docs/qr-connect.png)
 
+电脑端的传输窗口默认只留一条进度条，点「详细信息」才摊开名称、剩余时间、每条通道的速度与进度：
+
+| 收起 | 展开详情 |
+| --- | --- |
+| ![电脑 · 进度窗口（收起）](docs/pc-progress-collapsed.png) | ![电脑 · 进度窗口（展开详情）](docs/pc-progress-expanded.png) |
+
+### 手机端界面
+
+浅色 / 深色两套主题，「设置 → 主题」可以选跟随系统 / 浅色 / 深色：
+
+| 浅色 | 深色 |
+| --- | --- |
+| ![安卓 · 浅色主页](docs/android-theme-light.png) | ![安卓 · 深色主页](docs/android-theme-dark.png) |
+
+「传输文件」是左右双窗口：左边手机、右边电脑，两边各自浏览，长按文件可以直接「复制 →」到对面：
+
+![安卓 · 传输文件双窗口](docs/android-dual-window.png)
+
+「榨干 IO」点「试试」会先弹一张清单式确认框——缺哪条通道、打开后能多几条、需要动哪些系统开关都写清楚，点「确定」才会动手：
+
+![安卓 · 榨干 IO 确认框](docs/android-boost-dialog.png)
+
+传输过程中能同时看到总进度、实时速度与每条通道各自的速度：
+
+![安卓 · 传输中](docs/android-progress.png)
+
 ## 快速开始
 
 ### 手机端
@@ -118,7 +148,7 @@
 
 ### 电脑端
 
-1. 下载运行 `HybridFileXfer-Receiver.exe`（Windows x64 图形界面版；ARM64 机器用 `HybridFileXfer-Receiver-arm64.exe`，命令行版是 `-cli.exe` / `-cli-arm64.exe`）
+1. 下载运行 `HybridFileXfer-Receiver.exe`（Windows x64 图形界面版；32 位 Windows 用 `HybridFileXfer-Receiver-x86.exe`，ARM64 机器用 `HybridFileXfer-Receiver-arm64.exe`；命令行版对应 `-cli.exe` / `-cli-x86.exe` / `-cli-arm64.exe`）
 2. 点「浏览…」选接收文件夹，点 **开始接收**
 3. 手机端显示「已连接电脑」后，直接分享文件即可
 4. 需要扫码或配对：底栏左侧 **「配对手机…」「扫码连接」** 两颗按钮，随时可用
@@ -148,6 +178,16 @@
 - **电脑端窗口**：主窗口最小宽 470、扫码窗口 340 宽，拖拽有下限；设置页的「连接」在窗口里是第二层标签，不是独立窗口
 
 ## 更新日志
+
+### 3.9.1
+
+安卓 `versionCode 373` / `versionName 3.9.1`；接收器 **1.8.0 → 1.8.1**。
+协议仍是 **319**：与 3.9.0 / 3.8.0 互通、两端可分别升级，**与 3.7.x（309）不通**。
+
+- **补回 3.9.0 漏掉的三个修复**：3.9.0 是从功能分支构建的，没并上 `main` 上 3.7.1 已有的提交——传输通道共用等待预算（一条通道首次失败会拖累同批其它通道）、发送面板误报（把「电脑连上了但通道没建起来」说成「没连电脑」）、越界路径可观测（被静默规范化时记一行原始路径 + 落点）。**从 3.9.0 上来建议直接换这一版**
+- **新增 Windows 32 位（x86）**：`HybridFileXfer-Receiver-x86.exe` / `-cli-x86.exe`，还在用 32 位 Windows 的旧机器也能跑；顺带修了 32 位下窗口过程 `LONG_PTR` 的可移植性问题（原代码硬编码 `isize`，32 位编不过）
+- **内置更新器按架构挑资产**：x64 → 无后缀、x86 → `-x86`（不再回退 x64，32 位系统跑不了）、ARM64 → `-arm64`（找不到才回退 x64）
+- **安卓「榨干 IO」按钮闪现**：旧实现按「权限结论到了吗」渲染，探测落地前会先用旧结论画一次，点「榨干 IO」时会闪一下「用 ROOT 一键开启」。现在这按钮只在点「确定」之后的子窗口里出现；确定 = 主色蓝按钮，稍后 / 不再提示 = 灰色次级
 
 ### 3.9.0
 

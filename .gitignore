@@ -66,5 +66,12 @@ tools/wgc-capture/wgc_capture.exe
 !/docs/settings-general.png
 !/docs/settings-connection.png
 !/docs/qr-connect.png
+!/docs/pc-progress-collapsed.png
+!/docs/pc-progress-expanded.png
+!/docs/android-theme-light.png
+!/docs/android-theme-dark.png
+!/docs/android-dual-window.png
+!/docs/android-boost-dialog.png
+!/docs/android-progress.png
 # 调试用的 WGC 截屏小工具
 /tools/
