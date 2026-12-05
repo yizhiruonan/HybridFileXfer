@@ -202,6 +202,16 @@ static ACCENT_CHANGED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 
+/// Win32 的 `LONG_PTR`：64 位是 isize，32 位是 i32。
+///
+/// windows-sys 的 `SetWindowLongPtrW` 在 32 位下把 `LONG_PTR` 定义成 i32（映射到
+/// `SetWindowLongW`），而 `WNDPROC`/`LPARAM`/`LRESULT` 仍是 isize —— 二者宽度相同，
+/// 但类型不同，所以要在这里显式按指针宽度取别名，32 位才编得过。
+#[cfg(all(windows, target_pointer_width = "64"))]
+type LongPtr = isize;
+#[cfg(all(windows, target_pointer_width = "32"))]
+type LongPtr = i32;
+
 /// DWM 颜色变化消息
 pub const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
@@ -300,11 +310,11 @@ pub fn install(hwnd: isize) {
         SetWindowLongPtrW(
             hwnd as windows_sys::Win32::Foundation::HWND,
             GWLP_WNDPROC,
-            hook as *const () as usize as isize,
+            hook as *const () as usize as LongPtr,
         )
     };
     if prev != 0 {
-        ORIG_WNDPROC.store(prev, Ordering::SeqCst);
+        ORIG_WNDPROC.store(prev as isize, Ordering::SeqCst);
     }
 }
 

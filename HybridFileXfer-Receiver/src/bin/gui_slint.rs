@@ -5511,22 +5511,24 @@ fn post_ui(
 const REPO: &str = "yizhiruonan/HybridFileXfer";
 /// Release 里单独放一个接收器版本号文件，避免和整个项目的 tag（v3.1.0）混在一起
 const VERSION_ASSET: &str = "receiver.version";
-/// 本机架构对应的接收器附件名。
+/// 按**目标架构**选接收器附件名（返回 (主资产, 兜底资产)）。
 ///
-/// x64 沿用老名字 —— 1.5.0 及更早的更新器只认这个字符串，改名会让那些用户
-/// 收到「更新信息不完整」。ARM64 单独一个名字，免得两边互相覆盖。
-const EXE_ASSET: &str = if cfg!(target_arch = "aarch64") {
-    "HybridFileXfer-Receiver-arm64.exe"
-} else {
-    "HybridFileXfer-Receiver.exe"
-};
-/// 兜底：ARM64 版万一没传上去，ARM 机器也还能拿 x64 版（Windows 会自己用
-/// 仿真跑起来，慢一点但能用）。x64 机器这边是空串，等于没有兜底。
-const EXE_ASSET_FALLBACK: &str = if cfg!(target_arch = "aarch64") {
-    "HybridFileXfer-Receiver.exe"
-} else {
-    ""
-};
+/// 为什么抽成纯函数：架构判断一旦写错方向（比如 32 位机器去下 64 位包），用户更新后
+/// 程序直接起不来，而且这种 bug 只有真机才知道 —— 必须能单测覆盖三种架构。
+///
+/// - x86_64：老名字 `HybridFileXfer-Receiver.exe`（1.5.0 及更早的更新器只认这个，不能改名），无兜底。
+/// - aarch64：`-arm64.exe`，兜底 x64 版（Windows on ARM 能用仿真跑 x64）。
+/// - x86（32 位）：`-x86.exe`，**没有兜底** —— 32 位 Windows 跑不了 x64 exe，
+///   宁可报「更新信息不完整」也不能把 x64 塞给它（那会更新完直接打不开）。
+/// - 其它未知架构：按 x64 处理（历史上只发过 x64，保守）。
+fn asset_names_for_arch(arch: &str) -> (&'static str, &'static str) {
+    match arch {
+        "aarch64" => ("HybridFileXfer-Receiver-arm64.exe", "HybridFileXfer-Receiver.exe"),
+        "x86" => ("HybridFileXfer-Receiver-x86.exe", ""),
+        _ => ("HybridFileXfer-Receiver.exe", ""),
+    }
+}
+
 
 fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     let t = text.trim();
@@ -5556,6 +5558,9 @@ fn start_update_check(ui_weak: slint::Weak<AppWindow>) {
             });
         };
 
+        // 按本机目标架构决定下载哪个附件（x86 绝不下 x64，见 asset_names_for_arch）。
+        let (exe_asset, exe_asset_fallback) = asset_names_for_arch(std::env::consts::ARCH);
+
         let api = format!("https://api.github.com/repos/{REPO}/releases/latest");
         let release: serde_json::Value = match ureq::get(&api)
             .set("User-Agent", "HybridFileXfer-Receiver")
@@ -5577,9 +5582,9 @@ fn start_update_check(ui_weak: slint::Weak<AppWindow>) {
                 let url = asset["browser_download_url"].as_str().unwrap_or_default();
                 if name == VERSION_ASSET {
                     version_url = url.to_string();
-                } else if name == EXE_ASSET {
+                } else if name == exe_asset {
                     exe_url = url.to_string();
-                } else if !EXE_ASSET_FALLBACK.is_empty() && name == EXE_ASSET_FALLBACK {
+                } else if !exe_asset_fallback.is_empty() && name == exe_asset_fallback {
                     exe_fallback = url.to_string();
                 }
             }
@@ -6357,5 +6362,46 @@ mod keyboard_guard {
         ui.set_settings_tab(0);
         press(&ui, Key::Space);
         assert_eq!(ui.get_settings_tab(), 1, "空格没有确认焦点所在的标签");
+    }
+}
+
+#[cfg(test)]
+mod updater_assets {
+    //! 更新器「按架构选资产」的钉子（3.9.1 补 x86）。
+    //!
+    //! 选错方向的后果是：32 位机器下到 64 位 exe，更新完直接打不开，只有真机才发现。
+    //! 所以把 arch → (主资产, 兜底) 抽成纯函数，在这里把三种架构钉死。
+    use super::asset_names_for_arch;
+
+    #[test]
+    fn x64_uses_legacy_name_without_fallback() {
+        assert_eq!(
+            asset_names_for_arch("x86_64"),
+            ("HybridFileXfer-Receiver.exe", "")
+        );
+    }
+
+    #[test]
+    fn aarch64_uses_arm64_with_x64_fallback() {
+        assert_eq!(
+            asset_names_for_arch("aarch64"),
+            ("HybridFileXfer-Receiver-arm64.exe", "HybridFileXfer-Receiver.exe")
+        );
+    }
+
+    #[test]
+    fn x86_uses_x86_asset_and_never_falls_back_to_x64() {
+        let (primary, fallback) = asset_names_for_arch("x86");
+        assert_eq!(primary, "HybridFileXfer-Receiver-x86.exe");
+        // 32 位系统跑不了 x64 exe —— 兜底必须为空，不能把 x64 塞给它。
+        assert_eq!(fallback, "");
+    }
+
+    #[test]
+    fn unknown_arch_defaults_to_x64() {
+        assert_eq!(
+            asset_names_for_arch("riscv64"),
+            ("HybridFileXfer-Receiver.exe", "")
+        );
     }
 }
