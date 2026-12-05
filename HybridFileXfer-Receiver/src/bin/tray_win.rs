@@ -78,6 +78,20 @@ pub fn set_caption_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
     }
 }
 
+/// 只给窗口**外沿**上色（DWMWA_BORDER_COLOR = 34，Win11 22000+）。
+///
+/// 为什么要单独一条：用户 12-05 要求「标题栏和窗口背景同色 + 消除接缝」。
+/// Slint 的 Rectangle 只能四边同宽（1.18 没有 border-top-width），自己画就必然
+/// 在标题栏和正文之间留一道 1px；于是正文那圈边框整个去掉，改由 DWM 画窗口外沿 ——
+/// 外沿在窗口最外侧，不会插在标题栏和正文中间。
+pub fn set_border_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
+    let color: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
+    let ptr = &color as *const u32 as *const std::ffi::c_void;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+    }
+}
+
 // windows-sys 0.59 没有导出 RegisterClassW，自己声明
 #[link(name = "user32")]
 extern "system" {

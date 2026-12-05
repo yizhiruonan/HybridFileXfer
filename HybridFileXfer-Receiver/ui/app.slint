@@ -450,10 +450,9 @@ export component CancelAskWindow inherits Window {
         // 那次取的是**传输窗口**的参考图；2026-12-01 用户拿原生「删除多个项目」框
         // 重新对了一遍，实测主体是 #F0F0F0，标题栏 #F1F3F9（不同色，原生就这样）。
         background: HfxTheme.dlg-bg;
-        border-width: 1px;
-        // #D0D0D0 = Windows 11 控件的细描边（用户给的 ContentDialog 值），原来是 #C8C8C8；
-        // 压淡一档是为了和「浅灰底按钮」同一套灰度，别让边框抢眼
-        border-color: HfxTheme.border-strong-2;
+        // 边框交给 DWM 画（见下面 CancelAskWindow / QrWindow 里的说明），
+        // 自己画会在标题栏和正文之间露出一道 1px 的接缝
+        border-width: 0px;
 
         VerticalLayout {
             padding: 16px;
@@ -556,8 +555,12 @@ export component PairWindow inherits Window {
         // 标题栏**不是**这个色（原生是 #F1F3F9），由 Rust 用 DWMWA_CAPTION_COLOR 单独画，
         // 见 gui_slint.rs 的 window_frames。
         background: HfxTheme.dlg-bg;
-        border-width: 1px;
-        border-color: HfxTheme.border-strong-2;
+        // 不画自己的边框了（用户 12-05：「消除接缝」）：
+        // 标题栏和正文同色之后，这圈 1px 会在标题栏下面露出一道 #E4E4E4 的横线
+        // （实测窗口第 31 行）。Slint 1.18 的 Rectangle 又不支持只去掉上边，
+        // 所以整圈交给 DWM 画（DWMWA_BORDER_COLOR，见 gui_slint 的 paint_window_frame）——
+        // 那是**窗口外沿**的一圈，不会插在标题栏和正文中间。
+        border-width: 0px;
 
         VerticalLayout {
             padding: 16px;
@@ -707,6 +710,11 @@ export component AppWindow inherits Window {
     // 滚动条。别再按 preferred 去算，也别把这里当「下限」随便写小。
     in-out property <length> page-h: 146px;
     min-height: 247px;
+    // 只给了 min-*，winit 就把"布局最大尺寸"当成窗口的可拖拽上限（实测：
+    // 往外拖一点反应都没有，往里拖才缩）。显式给一个够大的上限，
+    // 窗口才真的能拉大；内容怎么排由上面的 ScrollView + min-height 负责。
+    max-width: 1600px;
+    max-height: 1200px;
     background: HfxTheme.sunken-3;
 
     in-out property <string> status-title: "未开始接收";
@@ -1045,7 +1053,17 @@ export component AppWindow inherits Window {
                 spacing: 0px;
 
                 Rectangle {
-                    height: root.page-h;
+                    // 页体的**下限**是 page-h，不再锁死成它（用户 12-05：
+                    // 「手动拉伸窗口时元素被截断，要做自动排列」）。
+                    // 锁死高度时，整个根布局的最大高度 = 内容高度，winit 就按这个
+                    // 上限设了窗口的 ptMaxTrackSize —— 于是用户拖边框**根本拉不大**，
+                    // 只能往里缩，缩到内容以下就开始裁。改成"下限 + 拉伸"之后：
+                    // 窗口拉大 → 这块跟着长（卡片留在顶上，下方是空白）；
+                    // 窗口缩小 → 到 page-h 就不再缩，再小就由外面的 ScrollView 滚动。
+                    // 只给下限、不拉伸：拉大窗口时内容保持自然高度、贴着顶部，
+                    // 多余的高度留给外面的 ScrollView（拉大 = 下方多一块空白，
+                    // 而不是把「接收文件夹」那张卡撑成一大片空卡片 —— 试过，很难看）。
+                    min-height: root.page-h;
                     background: transparent;
                     // 切页淡入（值由 Rust 每 16ms 推一格，见 page-fade 的注释）。
                     // 只影响不透明度，不影响任何布局数值。
@@ -1053,6 +1071,10 @@ export component AppWindow inherits Window {
 
                     // ============ 第 1 页：接收（默认打开） ============
                     if (root.tab == 0) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
                         spacing: 9px;
 
                         // ---- 状态卡：只剩一行 ----
@@ -1060,7 +1082,11 @@ export component AppWindow inherits Window {
                         // 设备已经独占一页，再要一次「展开」就是多一次点击。
                         // 右侧那颗「未启动 / 等待中 / 已连接」状态字也删了 ——
                         // 它和左边的主标题是同义重复，颜色意义由图标承担。
+                        // vertical-stretch: 0 —— 窗口被拉高时卡片保持自然高度，
+                        // 别把「接收文件夹」那张卡撑成一大片空卡片（用户 12-05 要的
+                        // 是"重新排列"，不是"拉长"）。
                         Card {
+                            vertical-stretch: 0;
                             VerticalLayout {
                                 HorizontalLayout {
                                     padding-left: 14px;
@@ -1141,6 +1167,7 @@ export component AppWindow inherits Window {
 
                         // ---- 接收文件夹 ----
                         Card {
+                            vertical-stretch: 0;
                             VerticalLayout {
                                 padding-left: 14px;
                                 padding-right: 14px;
@@ -1170,6 +1197,10 @@ export component AppWindow inherits Window {
 
                     // ============ 第 2 页：设备 ============
                     if (root.tab == 1) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
                         spacing: 9px;
 
                         Card {
@@ -1460,6 +1491,10 @@ export component AppWindow inherits Window {
 
                     // ============ 第 3 页：设置 ============
                     if (root.tab == 2) : VerticalLayout {
+                        // alignment: start —— 窗口被拉高时内容贴着顶部排，
+                        // 多出来的高度留在下面（而不是把卡片拉长）。
+                        // 用户 12-05：「手动缩放窗口时的自动排列」。
+                        alignment: start;
                         spacing: 9px;
 
                         Card {
@@ -3441,8 +3476,12 @@ export component QrWindow inherits Window {
         width: 100%;
         height: 100%;
         background: HfxTheme.dlg-bg;
-        border-width: 1px;
-        border-color: HfxTheme.border-strong-2;
+        // 不画自己的边框了（用户 12-05：「消除接缝」）：
+        // 标题栏和正文同色之后，这圈 1px 会在标题栏下面露出一道 #E4E4E4 的横线
+        // （实测窗口第 31 行）。Slint 1.18 的 Rectangle 又不支持只去掉上边，
+        // 所以整圈交给 DWM 画（DWMWA_BORDER_COLOR，见 gui_slint 的 paint_window_frame）——
+        // 那是**窗口外沿**的一圈，不会插在标题栏和正文中间。
+        border-width: 0px;
 
         VerticalLayout {
             padding: 16px;

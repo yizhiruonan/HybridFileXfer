@@ -205,6 +205,39 @@ static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 /// DWM 颜色变化消息
 pub const WM_DWMCOLORIZATIONCOLORCHANGED: u32 = 0x0320;
 
+/// 窗口尺寸限制消息（ptMinTrackSize / ptMaxTrackSize）
+const WM_GETMINMAXINFO: u32 = 0x0024;
+
+#[repr(C)]
+struct MinMaxPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct MINMAXINFO {
+    pt_reserved: MinMaxPoint,
+    pt_max_size: MinMaxPoint,
+    pt_max_position: MinMaxPoint,
+    pt_min_track_size: MinMaxPoint,
+    pt_max_track_size: MinMaxPoint,
+}
+
+/// 窗口所在显示器的 DPI（拿不到就返回 96，按 100% 缩放算）。
+#[cfg(windows)]
+unsafe fn dpi_of(hwnd: windows_sys::Win32::Foundation::HWND) -> u32 {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForWindow(hwnd: *mut core::ffi::c_void) -> u32;
+    }
+    let d = unsafe { GetDpiForWindow(hwnd as *mut core::ffi::c_void) };
+    if d == 0 {
+        96
+    } else {
+        d
+    }
+}
+
 /// 装上窗口过程（包一层，只为了截 0x0320）。参数是 tray_win 那边统一的 isize 句柄。
 #[cfg(windows)]
 pub fn install(hwnd: isize) {
@@ -223,14 +256,45 @@ pub fn install(hwnd: isize) {
             ACCENT_CHANGED.store(true, Ordering::SeqCst);
         }
         let prev = ORIG_WNDPROC.load(Ordering::SeqCst);
-        if prev != 0 {
+        let out = if prev != 0 {
             let f: windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC =
                 unsafe { std::mem::transmute::<isize, windows_sys::Win32::UI::WindowsAndMessaging::WNDPROC>(prev) };
             if let Some(f) = f {
-                return unsafe { CallWindowProcW(Some(f), hwnd, msg, wp, lp) };
+                unsafe { CallWindowProcW(Some(f), hwnd, msg, wp, lp) }
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+            }
+        } else {
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        };
+        // 窗口的最小尺寸：winit 会按 Slint 布局的约束填 ptMinTrackSize，
+        // 但布局里到处是 100%（没有明确的最小宽），于是能一直拖到内容全被裁掉
+        // （用户 12-05 的截图：326 宽时「设置」页右边整列文字被切）。
+        // 这里补一个"能看清"的下限。
+        //
+        // **必须放在原过程之后**：winit 自己也会写 ptMinTrackSize，
+        // 之前写在前面的版本实测无效 —— 往里拖还是能缩到 356 宽（= 布局最小宽）。
+        if msg == WM_GETMINMAXINFO && lp != 0 {
+            const MIN_W: i32 = 470;
+            let dpi = unsafe { dpi_of(hwnd) } as f32;
+            let s = if dpi > 0.0 { dpi / 96.0 } else { 1.0 };
+            let mmi = lp as *mut MINMAXINFO;
+            unsafe {
+                let min_w = (MIN_W as f32 * s) as i32;
+                if (*mmi).pt_min_track_size.x < min_w {
+                    (*mmi).pt_min_track_size.x = min_w;
+                }
+                let max_w = (1600.0 * s) as i32;
+                let max_h = (1200.0 * s) as i32;
+                if (*mmi).pt_max_track_size.x < max_w {
+                    (*mmi).pt_max_track_size.x = max_w;
+                }
+                if (*mmi).pt_max_track_size.y < max_h {
+                    (*mmi).pt_max_track_size.y = max_h;
+                }
             }
         }
-        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        out
     }
     let prev = unsafe {
         SetWindowLongPtrW(

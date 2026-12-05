@@ -2374,9 +2374,13 @@ fn group_sas(code: &str) -> String {
 fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 6] {
     // 主窗口正文是 sunken-3（#F3F3F3 / #202020）→ 标题栏用同一个值。
     let sunken = if dark { (0x20, 0x20, 0x20) } else { (0xF3, 0xF3, 0xF3) };
-    // 原生对话框：标题栏 #F1F3F9，比主体 #F0F0F0 略偏蓝一档 —— **原生就是这样**，
-    // 别"顺手统一"成同色（lead 照原生「删除多个项目」框逐像素量的）。
-    let dlg = if dark { (0x2B, 0x2B, 0x2B) } else { (0xF1, 0xF3, 0xF9) };
+    // 三个对话框（配对 / 取消接收 / 取消发送）的正文本色是 HfxTheme.dlg-bg。
+    //
+    // 12-01 曾经故意用原生对话框的 #F1F3F9（比正文 #F0F0F0 浅一档，原生确实如此）；
+    // 12-05 用户看扫码窗口时明确要求「统一同色，然后消除接缝」，于是这三扇也改成正文色，
+    // 并且把正文框的**上边框**去掉（见 app.slint 里那三个 Rectangle 的 border-top-width: 0）
+    // —— 上边框就是那道 1px 的 #E4E4E4 接缝，实测在标题栏下面第 31 行。
+    let dlg = if dark { (0x20, 0x20, 0x20) } else { (0xF0, 0xF0, 0xF0) };
     // 发送到手机小窗没跟着改原生风格，正文还是 surface（#FFFFFF / 2C2C2C）。
     let surface = if dark { (0x2C, 0x2C, 0x2C) } else { (0xFF, 0xFF, 0xFF) };
     // 扫码窗口（用户 12-05：「窗口标题颜色和窗口背景色弄成同色」）：
@@ -2417,6 +2421,11 @@ fn paint_window_frame(title: &str, dark: bool, color: (u8, u8, u8)) {
     };
     tray_win::set_titlebar_dark(hwnd, dark);
     tray_win::set_caption_color(hwnd, color.0, color.1, color.2);
+    // 外沿单独上色（= HfxTheme.border-strong-2）：Slint 那边不再画自己的边框，
+    // 否则会在标题栏下面露出一道 1px 接缝（用户 12-05 要求消除）。
+    // set_caption_color 里已经把 34 号属性设成了标题栏色，所以这行必须在它之后。
+    let border = if dark { (0x3A, 0x3A, 0x3A) } else { (0xE4, 0xE4, 0xE4) };
+    tray_win::set_border_color(hwnd, border.0, border.1, border.2);
 }
 
 fn main() -> Result<(), slint::PlatformError> {
