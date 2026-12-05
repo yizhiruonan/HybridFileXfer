@@ -2,6 +2,18 @@
 
 > 3.8.0 的说明见 [RELEASE-3.8.0.md](RELEASE-3.8.0.md)。这一版只加一件事：不用再等电脑"自己发现"手机。
 
+## 版本与协议兼容（先看这一段）
+
+| 项 | 值 |
+|---|---|
+| 项目 / 安卓版本 | **3.9.0**（versionCode **372**） |
+| 电脑接收器版本 | **1.8.0**（`receiver.version`，供内置更新器判定升级） |
+| 协议版本 | **319** |
+
+- **3.9 与 3.8 同为协议 319，两端可分别升级**（3.8 电脑 ↔ 3.9 手机照常连、照常传，12-05 实测）。
+- **与 3.7.x（协议 309）不通**：跨这条线会直接报版本不一致，必须两端一起换成 3.9。
+- 「扫码连接」需要**两端都是 3.9**（3.8 电脑没有 `/qr` 端点、3.8 手机没有扫码入口），但这不影响普通连接/传文件。
+
 ## 为什么要有它
 
 平时电脑是靠 **UDP 广播**在局域网里找手机的。公司、学校这类网络经常把广播掐掉（AP 隔离、
@@ -94,12 +106,28 @@
 宽度没有下限（→ 窗口过程里拦 `WM_GETMINMAXINFO`，ptMinTrackSize.x = 470，**必须写在原过程之后**）；
 布局子项默认会被拉长（→ 页面布局 `alignment: start` + 卡片 `vertical-stretch: 0`）。
 
-## 被测包
+## 发布文件（Release 资产）
 
-| 件 | 大小 | 版本 | SHA-256（前 16 位） |
-|---|---|---|---|
-| `hfx-gui-align.exe`（电脑） | 19,227,648 B | 1.7.0（代码提交 `be00fb2`：没有 adb 也能扫码连 + 标题栏同色/无接缝 + 窗口可拉伸且不裁内容） | `617C7C0CF95BB787` |
-| `app-release-3.9.0-372-final.apk` | 3,388,015 B | versionCode 372 / versionName 3.9.0 | `8C14794E64EC1F94` |
+| 文件 | 平台 / 入口 | 版本 | 大小 | SHA-256（完整） |
+|---|---|---|---|---|
+| `HybridFileXfer-Receiver.exe` | Windows x64 · GUI | 1.8.0 | 19,367,424 B | `022CCDD62316D4B71967A83BE29B06F6B2DFCD3B1463ED1E05A59D0B7C1DCE72` |
+| `HybridFileXfer-Receiver-cli.exe` | Windows x64 · 命令行 | 1.8.0 | 1,554,944 B | `5D01F0354DCB00886A6C11E552F68744474EE69053600A374B69A36FDBE4D854` |
+| `HybridFileXfer-Receiver-arm64.exe` | Windows ARM64 · GUI | 1.8.0 | 14,605,824 B | `B23392AD998C9676EB1A5433281942CFD4C7721F1BE0C813FB7A7596E0DB87C8` |
+| `HybridFileXfer-Receiver-cli-arm64.exe` | Windows ARM64 · 命令行 | 1.8.0 | 1,224,192 B | `F6CC8AD00AC5F15068C77B4D201C399562C5F92E10998D8DE9D50132EABCA651` |
+| `app-release.apk` | Android（arm64-v8a / armeabi-v7a / x86 / x86_64） | 3.9.0（372） | 3,354,683 B | `D3275B29B3ED4E04D28FF732CD5C23EDCE3B88FFB9CA4ECF9617F8C3CB27272C` |
+| `receiver.version` | 内置更新器版本号 | `1.8.0` | 5 B | — |
+
+> 说明：`HybridFileXfer-Receiver-arm64.exe` 与 x64 版同名约定，内置更新器在 ARM64 机器上首先找它、找不到才回退 x64 版，所以 ARM64 版必须叫这个名字。
+
+### 构建工具链
+
+| 平台 | 工具链 / target | 说明 |
+|---|---|---|
+| Windows x64 | Rust **1.95.0** stable-msvc，target `x86_64-pc-windows-msvc` | `cargo build --release` |
+| Windows ARM64 | rustup stable（rustc **1.100.0**），target `aarch64-pc-windows-gnullvm`，链接器 llvm-mingw | 交叉编译，`cargo build --release --target aarch64-pc-windows-gnullvm` |
+| Android | JDK 17 + Android SDK build-tools 37.0.0，compileSdk 37 / targetSdk 36 | `gradlew :app:assembleRelease` |
+
+验证：x64 两个 exe 已在本机启动/`--help` 通过；ARM64 两个 exe 已用 PE 头确认为 `0xAA64`（ARM64）架构、版本信息 1.8.0，**但当前本机是 x64，无法运行 ARM64 版做真机执行验收**（标 ⬜）。
 
 平板：a6eb08a5（24091RPADC），4 条通道 `wlan0, wlan0#2, wlan0#3, wlan0#4`；
 电脑：192.168.3.54，手机 192.168.3.117:5740。
