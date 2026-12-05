@@ -5289,8 +5289,12 @@ fn main() -> Result<(), slint::PlatformError> {
             //   · 设备页：一行两台 46 高的卡片，行距 6；
             //     卡片 = 上下内边距 20 + 标题行 22 + 间距 6 + 分隔线 1 + 间距 6 = 55，
             //     列表 = rows*46 + (rows-1)*6 + 间距 6 + 通道行 15 = rows*46 + (rows-1)*6 + 21。
-            //   · 设置页折叠：间距 6 + 端口行 32 + 间距 6 + [IP 行 32 + 间距 6]
-            //     + 勾选 20 + 间距 6 + 勾选 20 = 90（指定 IP 模式再 +38）。
+            //   · 设置页第二层标签（12-05 起）：卡片内边距 20 + 标签栏 26 + 间距 4
+            //     + 内容 94 = 144，<= PAGE_H 146（余 2px 给取整误差）。94 是「连接」
+            //     那一栏的上限：限速行 32 + 间距 5 + 端口行 32 + 间距 5 + 开机启动 20；
+            //     「常规」只有 82（32 + 5 + 20 + 5 + 20），余下的空白被卡片末尾
+            //     可拉伸的空块吸收 —— 两栏都 <= 94，所以切第二层标签窗口高度不跳。
+            //     「连接」里切到「指定 IP」时另加 37（IP 行 32 + 间距 5）。
             //   · 状态卡里的两行提示（校验失败 / 取消结果）：下边距 10 + 文字 16 = 26。
             //   · 顶部「选接收设备」横幅：60。
             //   · 更新提示：有新版 36（30 行 + 间距 6），其它三态 22（文字 + 间距 6）。
@@ -5365,12 +5369,12 @@ fn main() -> Result<(), slint::PlatformError> {
                 + if ui.get_message().is_empty() { 0.0 } else { 26.0 }
                 + if ui.get_notice_text().is_empty() { 0.0 } else { 26.0 }
                 + dev_grow
-                // 「更多设置」只在**设置页自己**身上长这 90：
-                // 折叠状态是全局的，但页面不是 —— 摊开折叠后切到「接收」页，
-                // 那 90 就变成正文底下一条空白（2026-11-29 真机 337 高的接收页，
-                // 卡片只到 190，底栏在 293）。宁可切页时跳一下，也不留那块空白。
-                + if ui.get_more_open() && ui.get_tab() == 2 {
-                    90.0 + if ui.get_mode_index() == 1 { 38.0 } else { 0.0 }
+                // 「指定 IP」那一行只长在设置页的「连接」标签里：
+                // 页面是 if 切的、标签也是 if 切的，所以「常规」页和「自动发现」模式下
+                // 它根本不在布局里 —— 高度也只在那一种组合下加 32 + 5 = 37。
+                // （第二层标签之间切换本身不改窗口高度，两栏内容都 <= 94。）
+                + if ui.get_tab() == 2 && ui.get_settings_tab() == 1 && ui.get_mode_index() == 1 {
+                    37.0
                 } else {
                     0.0
                 }
@@ -6126,4 +6130,232 @@ fn pick_folder() -> Option<PathBuf> {
 #[cfg(not(windows))]
 fn pick_folder() -> Option<PathBuf> {
     None
+}
+
+#[cfg(test)]
+mod ui_guard {
+    //! 设置页第二层标签的结构钉子（2026-12-05）。
+    //!
+    //! 这轮把「更多设置」折叠行删了，换成卡片内的第二层标签「常规 / 连接」。
+    //! 最容易被后人改回去的有两处：
+    //!   ① 有人觉得「折叠也行」把按钮 / 状态加回来（窗口高度也会跟着抖动）；
+    //!   ② 重排分类时漏掉某个设置项 —— 控件没了，配置读写就跟着静默失效，
+    //!      编译和跑测试都发现不了（config.ini 里那几项还在，只是没人改它）。
+    //! 所以这里钉住「源码文本里存在 / 不存在哪些东西」，不启动 GUI、不碰 5740、
+    //! 不依赖 DPI / 截图。像素级的视觉验收不在这里 —— 那要真窗口截图。
+    const UI: &str = include_str!("../../ui/app.slint");
+
+    fn idx(needle: &str) -> usize {
+        UI.find(needle)
+            .unwrap_or_else(|| panic!("ui/app.slint 里找不到 {needle:?}"))
+    }
+
+    #[test]
+    fn settings_second_level_tabs_exist() {
+        // 状态属性 + 两颗标签 + 两栏内容
+        assert!(UI.contains("in-out property <int> settings-tab: 0;"));
+        assert!(UI.contains("label: \"常规\""));
+        assert!(UI.contains("label: \"连接\""));
+        assert!(UI.contains("if (root.settings-tab == 0) : VerticalLayout"));
+        assert!(UI.contains("if (root.settings-tab == 1) : VerticalLayout"));
+        // 默认页是「常规」（0），和 Rust 里算高度时的 0 判断同一个值
+        assert!(UI.contains("active: root.settings-tab == 0;"));
+        // 键盘可达：整排一个 FocusScope（0 宽，Tab 落进来），←/→ 换页，空格/回车确认。
+        // 「0 尺寸进不了 Tab 焦点链」是错的（keyboard_guard 里实测第 2 次 Tab 就落到了），
+        // 保留整排一个停靠点是为了读屏语义（tab-list + delegate-focus），不是因为不可达。
+        assert!(UI.contains("tab-focus := FocusScope {"));
+        assert!(UI.contains("property <int> focused-tab: 0;"));
+        assert!(UI.contains("event.text == Key.LeftArrow"));
+        assert!(UI.contains("event.text == Key.RightArrow"));
+        assert!(UI.contains("accessible-role: tab-list;"));
+        assert!(UI.contains("accessible-delegate-focus:"));
+        // 鼠标点标签必须把焦点收进那一排：少了这两行，点完再按 ←/→ 没反应
+        // （2026-12-05 报的就是这个）。两颗标签各一处，所以数一遍出现次数。
+        assert_eq!(UI.matches("tab-focus.focus();").count(), 2, "两颗标签的 clicked 里都要 focus()");
+        assert!(UI.contains("tab-focus.focused-tab = 0;"));
+        assert!(UI.contains("tab-focus.focused-tab = 1;"));
+    }
+
+    #[test]
+    fn more_settings_fold_is_gone() {
+        // 折叠按钮 / 折叠状态 / 展开容器的 id 都不该再出现（Rust 侧也不再有
+        // get_more_open）。注意：源码注释里仍然会提到「更多设置」这个词 ——
+        // 那是解释「这轮删了什么」，不是入口，所以这里钉的是控件本身。
+        assert!(!UI.contains("更多设置（端口、连接方式、开机启动）"), "折叠按钮又被加回来了");
+        assert!(!UI.contains("收起更多设置"));
+        assert!(!UI.contains("root.more-open"), "more-open 状态又回来了");
+        assert!(!UI.contains("more_open"));
+        assert!(!UI.contains("fold-body"));
+    }
+
+    /// 八个设置项 + 它们的绑定，一个都不能少。
+    fn assert_has(needle: &str) {
+        assert!(UI.contains(needle), "设置项丢了：{needle:?}");
+    }
+
+    #[test]
+    fn every_settings_control_is_still_present() {
+        // 常规页：主题 / 系统强调色 / 托盘 / 发送到菜单
+        assert_has("model: [\"跟随系统\", \"浅色\", \"深色\"]");
+        assert_has("current-index: HfxTheme.mode");
+        assert_has("text: \"使用系统强调色\"");
+        assert_has("checked: HfxTheme.use-accent");
+        assert_has("text: \"关闭窗口后最小化到托盘（后台继续等待连接）\"");
+        assert_has("checked <=> root.tray");
+        assert_has("text: \"在右键「发送到」菜单里显示「发送到手机」\"");
+        assert_has("checked <=> root.sendto");
+        // 连接页：限速 / 端口 / 连接方式 / 指定 IP / 开机启动
+        assert_has("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"");
+        assert_has("text <=> root.speed-limit-text");
+        assert_has("text: \"端口\"");
+        assert_has("text <=> root.port-text");
+        assert_has("text: \"连接方式\"");
+        assert_has("current-index <=> root.mode-index");
+        assert_has("text: \"IP 地址\"");
+        assert_has("text <=> root.ip-text");
+        assert_has("text: \"开机自动启动（登录后最小化运行）\"");
+        assert_has("checked <=> root.autostart");
+        // 回调一个都不能少（少了就等于那个开关点了没反应）
+        for cb in [
+            "root.speed-limit-changed(root.speed-limit-text)",
+            "root.tray-toggled(root.tray)",
+            "root.autostart-toggled(root.autostart)",
+            "root.sendto-toggled(root.sendto)",
+            "HfxTheme.appearance-changed(HfxTheme.mode)",
+            "HfxTheme.use-accent-toggled(use-accent-check.checked)",
+        ] {
+            assert_has(cb);
+        }
+    }
+
+    #[test]
+    fn controls_sit_in_the_right_group() {
+        // 分类本身也钉一下：托盘 / 发送到在「常规」，端口 / 开机启动在「连接」。
+        // 顺序变了不要紧（下面用的是位置比较），跨组搬家才是要人看一眼的事。
+        let common_start = idx("// ---- 常规（默认页）----");
+        let conn_start = idx("// ---- 连接 ----");
+        assert!(common_start < conn_start);
+        assert!(idx("text: \"关闭窗口后最小化到托盘（后台继续等待连接）\"") < conn_start);
+        assert!(idx("text: \"在右键「发送到」菜单里显示「发送到手机」\"") < conn_start);
+        assert!(idx("text: \"端口\"") > conn_start);
+        assert!(idx("text: \"开机自动启动（登录后最小化运行）\"") > conn_start);
+        assert!(idx("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"") > conn_start);
+        // 限速框切标签时的那次补提交还在（不然用户打完字切页就丢值）
+        assert!(UI.contains("changed settings-tab => {"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 键盘守卫：设置页第二层标签真的能用键盘切吗（2026-12-05）
+//
+// 真窗口里「点一下标签 → 按 ←/→ 不换页」有四个可能的断点，必须分开验，
+// 不然很容易改错地方：
+//   ① .slint 里的 key-pressed 逻辑本身不成立（条件写反 / Key 名字不对）；
+//   ② 焦点压根进不到那排标签的 FocusScope（Tab 遍历不到 / 0 宽的项被跳过）；
+//   ③ 焦点进了，但事件被别的控件吃了（焦点其实在 ComboBox / LineEdit 上）；
+//   ④ 消息没进 winit（PostMessage 这类注入方式的问题，不是代码问题）。
+//
+// 这个用例负责 ①②③：不启动真窗口、不依赖 DPI / 截图 / 5740 端口，用 Slint 自己的
+// 最小软件窗口（MinimalSoftwareWindow + 自建 Platform）把 KeyPressed 事件直接喂给
+// **同一份 app.slint 编出来的组件**。它绿了，就说明 .slint 侧的逻辑和可达性都没问题。
+//
+// 2026-12-05 实测结论（这条注释就是当时的判决书）：
+//   · ①②③ 全绿 —— 第 2 次 Tab 落到那排标签上，←/→ 换页、边界不回绕、
+//     回车/空格确认，全部通过。所以 .slint 侧没毛病。
+//   · ④ 也不是 —— 在真窗口里对进程 PostMessage(WM_KEYDOWN, VK_TAB) 两次，
+//     焦点照样落到「限速」输入框上（截图对比过），说明注入的键**确实**进了
+//     winit → Slint，PostMessage 这条路能用。
+//   · 真凶是「鼠标点击不挪焦点」：SettingTab 的 clicked 只改 settings-tab，
+//     焦点还停在上一个控件（或已经没焦点），键盘事件到不了那排标签的
+//     key-pressed。所以两颗标签的 clicked 里都补了 focus()。
+//     真正修的就是那个交互缺口，不是 .slint 的键盘逻辑，也不是注入方式。
+#[cfg(test)]
+mod keyboard_guard {
+    use super::AppWindow;
+
+    use std::rc::Rc;
+
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+    use slint::ComponentHandle;
+
+    /// 一个只有窗口、没有屏幕的 Platform：create_window_adapter 永远返回同一个
+    /// MinimalSoftwareWindow。Slint 的焦点引擎、键事件派发、布局都在 core 里，
+    /// 与具体后端无关，所以这里跑出来的结论对真窗口同样成立。
+    struct HeadlessPlatform(Rc<MinimalSoftwareWindow>);
+
+    impl Platform for HeadlessPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, PlatformError> {
+            Ok(self.0.clone())
+        }
+    }
+
+    fn new_ui() -> AppWindow {
+        let window = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+        // set_platform 每个进程只能成功一次；再调用会返回 Err，
+        // 但窗口适配器还是上面那个，不影响结论，所以忽略返回值。
+        let _ = slint::platform::set_platform(Box::new(HeadlessPlatform(window.clone())));
+        let ui = AppWindow::new().expect("app.slint 组件实例化失败");
+        // 先给窗口尺寸再 show：Tab 遍历要求候选元素「可见」，
+        // 可见性是按绝对几何算的，没有尺寸时所有元素都算不可见。
+        window.set_size(slint::PhysicalSize::new(560, 420));
+        ui.show().expect("最小窗口 show() 失败");
+        ui
+    }
+
+    fn press(ui: &AppWindow, key: Key) {
+        ui.window().dispatch_event(WindowEvent::KeyPressed { text: key.into() });
+    }
+
+    /// 一路 Tab，直到某一步按 → 真的把 settings-tab 翻成 1（= 焦点已经落到那排标签上）。
+    /// 返回按了几次 Tab；None = 走遍一整圈焦点链都没落到那排标签上，即「不可达」。
+    fn tab_until_settings_bar_has_focus(ui: &AppWindow) -> Option<usize> {
+        for step in 0..60 {
+            ui.set_settings_tab(0);
+            press(ui, Key::Tab);
+            press(ui, Key::RightArrow);
+            if ui.get_settings_tab() == 1 {
+                return Some(step);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn arrow_keys_switch_settings_tabs_when_the_tab_bar_has_focus() {
+        let ui = new_ui();
+        ui.set_tab(2);
+
+        let step = tab_until_settings_bar_has_focus(&ui);
+        println!(
+            "[keyboard] 焦点在第 {} 次 Tab 之后落到「常规/连接」这排标签上",
+            step.map_or(-1, |s| s as i32) + 1
+        );
+        assert!(
+            step.is_some(),
+            "Tab 走了 60 次都没落到设置页的第二层标签上 —— FocusScope 不可达（真 bug）"
+        );
+
+        // 到这里焦点确实在这排标签上，settings-tab = 1（上面那次 → 翻过来的）。
+        // 用 ←/→ 来回走，顺带验边界不循环、不越界。
+        press(&ui, Key::LeftArrow);
+        assert_eq!(ui.get_settings_tab(), 0, "← 没有换回「常规」");
+        press(&ui, Key::LeftArrow);
+        assert_eq!(ui.get_settings_tab(), 0, "最左边再按 ← 不该越界");
+        press(&ui, Key::RightArrow);
+        assert_eq!(ui.get_settings_tab(), 1, "→ 没有换到「连接」");
+        press(&ui, Key::RightArrow);
+        assert_eq!(ui.get_settings_tab(), 1, "最右边再按 → 不该越界");
+
+        // 回车 / 空格：确认「焦点停在第几颗」=「切到第几页」。
+        // 先把 settings-tab 从外面改回 0（模拟鼠标点了「常规」），焦点仍停在「连接」上，
+        // 回车应该把它切回「连接」。
+        ui.set_settings_tab(0);
+        press(&ui, Key::Return);
+        assert_eq!(ui.get_settings_tab(), 1, "回车没有确认焦点所在的标签");
+
+        ui.set_settings_tab(0);
+        press(&ui, Key::Space);
+        assert_eq!(ui.get_settings_tab(), 1, "空格没有确认焦点所在的标签");
+    }
 }

@@ -684,6 +684,87 @@ component TabItem inherits Rectangle {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 设置页里的第二层标签（常规 / 连接）。
+//
+// 和主标签栏的 TabItem 是**两套尺寸**，不是复用：主标签是窗口级导航（88x32、
+// 13px 字、整条下划线滑动），这里是卡片内的分组（72x26、12px 字、每颗自己
+// 一条 24px 短下划线）。共用一颗会把 88 宽 / 32 高带进卡片，把「连接」的
+// 内容顶出 146 高的页体（146 是量出来的，见 gui_slint.rs 的 PAGE_H）。
+//
+// 键盘：这是整排**一个**焦点停靠点，不是每颗一个 —— 照抄 Slint 自带
+// fluent TabWidget 的做法（widgets/fluent/tabwidget.slint:118 那个 0 宽的
+// FocusScope 就是干这个的）：Tab 键落到这一排，←/→ 在组内移动，回车 / 空格
+// 确认。
+//
+// 「0 尺寸的元素进不了 Tab 焦点链」这句原结论是**错的**，已经实测推翻：
+// Slint 1.18 拉 Tab 候选只按可见性过滤（i-slint-core window.rs 里
+// is_visible_or_clipped_by_flickable），0 宽照样算可见，所以整排这个停靠点在
+// 真窗口里按两次 Tab 就落到了（gui_slint.rs 的 keyboard_guard 测试钉的就是
+// 这件事）。每颗标签各带一个 FocusScope 也能落焦，只是 Tab 会在组内停两次，
+// 和这里 tab-list + delegate-focus 的读屏语义对不上，所以仍然用整排一个。
+//
+// 读屏：外层报 tab-list（这是一组标签），每颗报 tab + accessible-checked
+// 报选中态；名字直接用可见文字，读屏念出来的和看到的同一个词。
+// ---------------------------------------------------------------------------
+component SettingTab inherits Rectangle {
+    in property <string> label;
+    in property <bool> active: false;
+    // 键盘焦点停在这一颗上。鼠标点标签也会把焦点收进整排的 FocusScope（见下面的
+    // clicked），所以点完立刻就能按 ←/→；只有 Tab 落下和鼠标点过才会亮这圈。
+    in property <bool> focused: false;
+    callback clicked;
+
+    width: 72px;
+    height: 26px;
+    border-radius: 4px;
+    // 悬停底色取 Win11 的 Secondary 档（和 TabItem 同一套 token）。
+    // 选中不靠色块，只靠字色 + 下划线 —— 色块要额外管「块上的字用黑还是白」，
+    // 下划线不用，浅色 / 深色 / 跟随系统 / 系统强调色 四种组合都取现成 token。
+    background: ta.has-hover ? HfxTheme.hover-surface : transparent;
+    animate background { duration: 100ms; easing: linear; }
+
+    Text {
+        width: parent.width;
+        height: parent.height;
+        text: root.label;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? HfxTheme.accent : HfxTheme.text-2;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // 选中下划线：每颗自己画一条 24px（比主标签的 28px 短一点，
+    // 免得两颗标签的下划线在视觉上连成一条）。
+    if (root.active) : Rectangle {
+        x: (parent.width - 24px) / 2;
+        y: parent.height - 2px;
+        width: 24px;
+        height: 2px;
+        border-radius: 1px;
+        background: HfxTheme.accent;
+    }
+
+    ta := TouchArea {
+        clicked => { root.clicked(); }
+    }
+
+    // 焦点圈：has-focus 在整排那个 FocusScope 上，哪个标签算「焦点停在这一颗」由外面
+    // 传进来（focused）。鼠标点标签也会把焦点收进那一排，所以点完这一圈同样会亮 ——
+    // 这是对的：亮着就说明现在按 ←/→ 能切页。
+    if (root.focused) : Rectangle {
+        border-width: 1px;
+        border-color: HfxTheme.accent;
+        border-radius: 4px;
+        background: transparent;
+    }
+
+    accessible-role: tab;
+    accessible-label: root.label;
+    accessible-checked: root.active;
+}
+
 export component AppWindow inherits Window {
     title: "多轨快传";
     icon: @image-url("logo-accent.png");
@@ -768,6 +849,16 @@ export component AppWindow inherits Window {
         // 所以这里归零 = 新页从透明开始淡入，不会先把新页闪一帧再淡。
         root.page-fade = 0.0;
     }
+
+    // 第二层标签页之间切换时也要补一次提交：限速框住在「连接」页里，切到「常规」
+    // 时它被 if 销毁，销毁不会再发一次 has-focus 变化 —— 不补这一刀，用户打完字
+    // 直接切「常规」就把那个值丢了（和上面主标签页那条同一个理由）。
+    changed settings-tab => {
+        if (root.limit-typed) {
+            root.limit-typed = false;
+            root.speed-limit-changed(root.speed-limit-text);
+        }
+    }
     in-out property <string> message: "";
     // 状态卡下面的一行结果提示（取消接收后那句「已保留进度」/「已删除未完成文件」）
     in-out property <string> notice-text: "";
@@ -800,9 +891,10 @@ export component AppWindow inherits Window {
     // 放在这里而不是用 Slint 的 animate：animate 只能从「旧值」过渡到「新值」，
     // 而切页是一次 0→1 的复位，Slint 侧没有「先归零再动」的时机。
     in-out property <float> page-fade: 1;
-    // 设置页「更多设置」折叠行展开了没有（端口 / 连接方式 / 启动项）。
-    // Rust 要读它算窗口高度（折叠展开后内容会长高）。
-    in-out property <bool> more-open: false;
+    // 设置页里的第二层标签页：0 = 常规 / 1 = 连接。
+    // 界面状态（不落盘，每次启动都停在「常规」），Rust 要读它算窗口高度 ——
+    // 「连接」里切到「指定 IP」时会多一行 IP 地址（+38），「常规」没有这一行。
+    in-out property <int> settings-tab: 0;
 
     // 多设备列表（「设备」页 + 「选接收设备」横幅都用它）
     in-out property <[DeviceRow]> devices: [];
@@ -875,13 +967,14 @@ export component AppWindow inherits Window {
     //
     //   接收页（默认）：状态卡一行 + 接收文件夹
     //   设备页        ：设备列表独占一页（原来是状态卡里点「展开」才露出来）
-    //   设置页        ：外观 / 限速 / 关窗行为 /「更多设置」折叠（端口、连接方式、启动项）
+    //   设置页        ：第二层标签「常规」（主题、强调色、托盘、发送到菜单）
+    //                   /「连接」（限速、端口、连接方式、开机启动）
     //
     // 三条硬规矩：
     //  1. 底栏（配对手机… / 右侧主位：开始接收 或 停止接收）在 ScrollView **外面**，结构上不可能被裁。
     //     老注释里「设置卡每多一行，主按钮就被顶到可视区外」的问题到此为止。
     //  2. 三页的页体高度都等于 page-h，**切标签页窗口高度不变**（不会跳）。
-    //     只有内容真的变多（设备增加、折叠展开、有新版、有提示）才长高，
+    //     只有内容真的变多（设备增加、切到指定 IP、有新版、有提示）才长高，
     //     长高量的算式在 src/bin/gui_slint.rs 的 TAB_BASE_H 那一块，两边必须同步。
     //  3. 页体用 if 切，不用 visible：visible:false 的元素照样在布局里占位，
     //     用它切页会把另外两页的高度白留出来（端口 / IP 那一行踩过这个坑）。
@@ -1505,271 +1598,308 @@ export component AppWindow inherits Window {
                                 padding-right: 14px;
                                 padding-top: 10px;
                                 padding-bottom: 10px;
-                                spacing: 6px;
+                                // 4 而不是 6：卡片里多了一行 26px 的第二层标签栏。
+                                // 146（PAGE_H）= 20 内边距 + 26 标签栏 + 4 间距 + 94 内容。
+                                // 94 是「连接」的上限（限速 32 + 5 + 端口 32 + 5 + 开机启动 20），
+                                // 底下还余 2px 给字号 / DPI 的取整误差。这个数是倒推出来的，
+                                // 和 gui_slint.rs 的 PAGE_H 一起改，别单改一边。
+                                spacing: 4px;
 
-                                // ---- 外观 ----
-                                // 明暗：跟随系统 / 浅色 / 深色。用户要的是 WinUI 3 的浅色/暗色主题，
-                                // 电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
-                                // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的
-                                // 底色和描边，自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
-                                HorizontalLayout {
-                                    height: 32px;
-                                    spacing: 10px;
-                                    vertical-stretch: 0;
-
-                                    Text {
-                                        text: "主题";
-                                        font-size: 12px;
-                                        color: HfxTheme.text-2b;
-                                        vertical-alignment: center;
-                                    }
-                                    ComboBox {
-                                        width: 150px;
-                                        model: ["跟随系统", "浅色", "深色"];
-                                        // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
-                                        // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0
-                                        // 写回全局，把 Rust 刚设好的 2（深色）覆盖掉。
-                                        current-index: HfxTheme.mode;
-                                        // selected 回传的是**文字**不是下标（Slint 1.18：
-                                        // common/combobox-base.slint:16 callback selected(current-value: string)），
-                                        // 所以在这一处把文字对回 0/1/2。
-                                        //
-                                        // 为什么这里要把焦点挪走：fluent 的 ComboBox 一有焦点就画一圈 2px 焦点环
-                                        // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
-                                        // 而选完一项后焦点**留在控件上** —— 那条边就一直亮着。实测（浅色，右边框里侧两列）：
-                                        // 未操作 #EFEFEF（就是描边本身），选完变 #191919/#171717；深色下同样两列变 #FFFFFF。
-                                        // 用户说的「选完黑边不消失」就是它。
-                                        //
-                                        // 用 selected 而不是 changed current-index：后者在启动时（Rust 设 mode）和
-                                        // 程序改值时也会空响一次，撤焦点就会误伤；selected 只在**用户选中**那一刻发。
-                                        // （注意 selected 发得比 popup 关掉还早，所以不能在这里同步抢焦点 —— 见下面那行。）
-                                        //
-                                        // 覆盖不到的情形（写在这里，免得下一个人以为已经全覆盖）：
-                                        // 打开下拉 → 一项都不选 → 按 Esc 或点空白处关掉。这条路径没有 selected，
-                                        // 焦点环会留在控件上。做不到的原因不是「没想到」：Slint 1.18 的 fluent ComboBox
-                                        // 只重新导出了 model / enabled / has-focus / current-index / current-value / selected，
-                                        // 下拉开合状态在私有的 ComboBoxBase.popup-has-focus 里
-                                        // （common/combobox-base.slint:14），外部拿不到「下拉关了」这个信号，
-                                        // 也就没有地方挂 clear-focus()。它也不属于本次要修的 bug（用户报的是「选了之后」）。
-                                        selected(text) => {
-                                            HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
-                                            HfxTheme.appearance-changed(HfxTheme.mode);
-                                            // 别在这里**同步**撤焦点：self.clear-focus() 实测撤不掉，
-                                            // 而挪到别的元素上又会把 popup 卡在屏幕上（popup 还没关）。
-                                            // 交给窗口里那个一次性 Timer + 0 尺寸落脚点：
-                                            // 理由与实测数据都写在窗口最外层的 focus-anchor / blur-timer 上。
-                                            blur-timer.running = true;
-                                        }
-                                    }
-
-                                    // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
-                                    // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力。
-                                    // checked 用单向绑定 + toggled 回写（双向绑定会让控件在初始化时
-                                    // 把自己的默认值写回全局，覆盖刚读出来的配置）。
-                                    use-accent-check := CheckBox {
-                                        text: "使用系统强调色";
-                                        checked: HfxTheme.use-accent;
-                                        toggled => {
-                                            HfxTheme.use-accent = use-accent-check.checked;
-                                            HfxTheme.use-accent-toggled(use-accent-check.checked);
-                                        }
-                                    }
-
-                                    Rectangle { horizontal-stretch: 1; }
-                                }
-
-                                // ---- 限速 ----
-                                // 和手机端的同一个设置互相协商，取非零里较小的一个。
-                                // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
-                                // 这是本协议里唯一一个「0 有特殊含义」的字段。
-                                HorizontalLayout {
-                                    height: 32px;
-                                    spacing: 10px;
-                                    vertical-stretch: 0;
-                                    Text {
-                                        text: "限速";
-                                        font-size: 12px;
-                                        color: HfxTheme.text-2b;
-                                        vertical-alignment: center;
-                                    }
-                                    // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
-                                    // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次，
-                                    // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：
-                                    // 配置被写两次、界面上的值在打字途中来回跳。
-                                    limit-edit := LineEdit {
-                                        width: 64px;
-                                        text <=> root.speed-limit-text;
-                                        placeholder-text: "0";
-                                        // 焦点变化写回根属性：失焦提交靠上面那段 changed limit-focus。
-                                        changed has-focus => { root.limit-focus = self.has-focus; }
-                                        // edited 只在用户敲键时发（程序里改 text 不会触发），
-                                        // 正好用来记「用户现在手里有没提交的输入」。
-                                        edited => { root.limit-typed = true; }
-                                        accepted => {
-                                            root.limit-typed = false;
-                                            root.speed-limit-changed(root.speed-limit-text);
-                                            // 回车 = 提交**并结束编辑**：焦点得撤走，
-                                            // 否则框里那条蓝色下划线一直亮着，像还在编辑。
-                                            limit-edit.clear-focus();
-                                        }
-                                    }
-                                    Text {
-                                        text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
-                                        font-size: 11px;
-                                        color: HfxTheme.text-3;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 1;
-                                        overflow: elide;
-                                    }
-                                }
-
-                                // ---- 关窗行为（常驻，不进折叠）----
-                                // 这是唯一一个会改变用户对「我点了 ✕ 之后程序还在吗」预期的开关，
-                                // 藏进折叠里会变成投诉。
-                                CheckBox {
-                                    text: "关闭窗口后最小化到托盘（后台继续等待连接）";
-                                    checked <=> root.tray;
-                                    toggled => { root.tray-toggled(root.tray); }
-                                }
-
-                                // ---- 更多设置（折叠，默认收起）----
-                                // 端口 / 连接方式 / 启动项是「装完就不碰」的那一类，
-                                // 常驻只是白占三行高度，收进这里。
+                                // ---- 第二层标签页：常规 / 连接 ----
+                                // 用户 12-05：「设置窗口的更多设置展开按钮删除，对设置项做分类做
+                                // 第二层标签页」。原来「端口 / 连接方式 / 开机启动」收在「更多设置」
+                                // 折叠里：折叠本身要多一次点击，展开还要把窗口撑高 90px（Rust 那边
+                                // 记着 want_h），而且它是全局状态 —— 展开后切走再回来还是高的。
+                                // 现在按语义分两组，两组都一键直达，窗口高度不随展开变。
+                                //
+                                // 「常规」在前、且是默认页：主题 / 强调色 / 托盘 / 发送到菜单是装完
+                                // 第一次就会碰的那一类；端口 / 连接方式是一次性配置，进来再切。
+                                //
+                                // 高度 26、标签 72 宽的来历见上面 spacing 那段和 SettingTab 的注释。
+                                // 外层是 Rectangle 而不是直接把标签放进卡片布局里：键盘那个 0 宽的 FocusScope
+                                // 必须绝对定位（在 HorizontalLayout 里 x 由布局决定，写 x: 0 会编译失败 ——
+                                // Slint 1.18 报「The property x cannot be set for elements placed in this layout」）。
                                 Rectangle {
-                                    height: 24px;
-                                    border-radius: 4px;
-                                    background: more-row.has-hover ? HfxTheme.hover-surface : transparent;
+                                    height: 26px;
+                                    // 读屏：这是一组标签页（不是一排按钮），delegate-focus 报键盘焦点停在第几颗。
+                                    accessible-role: tab-list;
+                                    accessible-delegate-focus: tab-focus.has-focus ? tab-focus.focused-tab : root.settings-tab;
 
                                     HorizontalLayout {
-                                        padding-left: 2px;
-                                        padding-right: 4px;
-                                        spacing: 6px;
-                                        // 文字和箭头**挨着**：早先把 Text 设成 horizontal-stretch: 1，
-                                        // 箭头就被推到卡片最右缘，孤零零挂在那儿像个装饰物，
-                                        // 看不出这行能点。改成「文字 + 箭头一组，后面塞吸收余量的空块」。
-                                        Text {
-                                            text: root.more-open ? "收起更多设置" : "更多设置（端口、连接方式、开机启动）";
-                                            font-size: 12px;
-                                            color: HfxTheme.accent;
-                                            vertical-alignment: center;
-                                        }
-                                        // 箭头用 Path 画：字体里没有 ▾ / ▴（Segoe UI + 微软雅黑都没有），
-                                        // 直接写字符会画成一个空心小方块，和本仓库「勾选框用 Path 不用 ✓」是同一条理由。
-                                        // 只画 ▼，展开时把它转 180°（就是 ▲）—— 两条 if 换成一条带旋转的
-                                        // Path，才能有 150ms 的转动过程（WIN11-THEME.md：箭头 150ms）。
-                                        // 属性名是 transform-rotation（1.18 里 rotation-angle 是废弃别名，
-                                        // 写在 Rectangle 上会报 Unknown property —— 试过）。
-                                        // 旋转挂在外面这层空 Rectangle 上：Path 本身不支持 transform。
-                                        // 中心旋转，10x6 的框转 180° 正好把 ▼ 变成 ▲，
-                                        // 这就是 Slint 自带 ChevronExpander 的做法（internal-components.slint:165）。
-                                        arrow-box := Rectangle {
-                                            width: 10px;
-                                            height: 6px;
-                                            background: transparent;
-                                            transform-rotation: root.more-open ? 180deg : 0deg;
-                                            animate transform-rotation { duration: 150ms; easing: cubic-bezier(0, 0, 0, 1); }
+                                        spacing: 4px;
 
-                                            Path {
-                                                width: parent.width;
-                                                height: parent.height;
-                                                commands: "M 0 0 L 10 0 L 5 6 Z";
-                                                fill: HfxTheme.text-3;
+                                        tab-common := SettingTab {
+                                            label: "常规";
+                                            active: root.settings-tab == 0;
+                                            focused: tab-focus.has-focus && tab-focus.focused-tab == 0;
+                                            // 鼠标点完也要能接着按 ←/→：把焦点收进这排标签的 FocusScope。不这么做，
+                                            // 焦点还停在上一个控件上（甚至已经没有焦点），键盘事件根本走不到下面那个
+                                            // key-pressed —— 实测（2026-12-05）：点「连接」之后再按 ←，页面一动不动，
+                                            // 要按两次 Tab 才生效。
+                                            // focused-tab 还要在这里显式同步：焦点已经在这一排时再 focus() 是空操作，
+                                            // changed has-focus 不会重发，只靠它会把 focused-tab 留在上一颗上。
+                                            clicked => {
+                                                root.settings-tab = 0;
+                                                tab-focus.focused-tab = 0;
+                                                tab-focus.focus();
+                                            }
+                                        }
+                                        tab-conn := SettingTab {
+                                            label: "连接";
+                                            active: root.settings-tab == 1;
+                                            focused: tab-focus.has-focus && tab-focus.focused-tab == 1;
+                                            clicked => {
+                                                root.settings-tab = 1;
+                                                tab-focus.focused-tab = 1;
+                                                tab-focus.focus();
                                             }
                                         }
                                         Rectangle { horizontal-stretch: 1; }
                                     }
 
-                                    more-row := TouchArea {
-                                        clicked => { root.more-open = !root.more-open; }
+                                    // 键盘入口：整排一个焦点停靠点（0 宽，Tab 落进来，←/→ 在组内走）。
+                                    // 换页和焦点一起动，不做「先移焦点再按回车确认」—— 两颗标签的组里
+                                    // 多一步确认只会让人以为没反应。边界不循环（最左按 ← 不动），和 Win11 一致。
+                                    //
+                                    // 谁来点亮它：① Tab 走焦点链落进来；② 鼠标点上面那颗 SettingTab
+                                    // （它的 clicked 里 focus() 到这里，见上面的注释）。少了 ②，用户
+                                    // 点完标签再按 ←/→ 是没反应的 —— 那是 2026-12-05 报上来的现象。
+                                    tab-focus := FocusScope {
+                                        x: 0;
+                                        width: 0px;
+                                        height: parent.height;
+                                        property <int> focused-tab: 0;
+                                        // Tab 刚落到这一排时，焦点圈先盖在当前选中的那颗上（而不是永远从 0 开始）。
+                                        changed has-focus => {
+                                            if (self.has-focus) {
+                                                self.focused-tab = root.settings-tab;
+                                            }
+                                        }
+                                        key-pressed(event) => {
+                                            if (event.text == Key.LeftArrow && self.focused-tab > 0) {
+                                                self.focused-tab -= 1;
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            if (event.text == Key.RightArrow && self.focused-tab < 1) {
+                                                self.focused-tab += 1;
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            if (event.text == Key.Return || event.text == Key.Space) {
+                                                root.settings-tab = self.focused-tab;
+                                                return accept;
+                                            }
+                                            return reject;
+                                        }
                                     }
                                 }
 
-                                // 展开 / 收起动效：容器高度 200ms（decelerate）+ 箭头 150ms。
-                                //
-                                // 为什么不是 if：if 是元素被销毁 / 新建，没有「从 0 长到 N」的过程；
-                                // 为什么不写死 90px：高度绑内部布局的 preferred-height，
-                                // 以后再往里加一行，这里不用同步改数字。
-                                // 窗口高度（gui_slint.rs 的 want_h）仍然是「展开就 +90」，
-                                // 那是窗口尺寸，**不参与动画** —— 红线：min-height 是初始尺寸，
-                                // 拿去动它会像 2026-11-29 那次把窗口锁死在 286。
-                                fold := Rectangle {
-                                    clip: true;
-                                    height: root.more-open ? fold-body.preferred-height : 0px;
-                                    animate height { duration: 200ms; easing: cubic-bezier(0, 0, 0, 1); }
+                                // ---- 常规（默认页）----
+                                if (root.settings-tab == 0) : VerticalLayout {
+                                    spacing: 5px;
 
-                                    fold-body := VerticalLayout {
-                                        spacing: 6px;
+                                    // ---- 外观 ----
+                                    // 明暗：跟随系统 / 浅色 / 深色。用户要的是 WinUI 3 的浅色/暗色主题，
+                                    // 电脑端不做风格维度（安卓那边才有 MIUIX / Material 3）。
+                                    // 用 ComboBox 而不是自绘三颗按钮：fluent 样式的下拉在深色下自带正确的
+                                    // 底色和描边，自绘还得把 hover / 按下态、深色描边各调一遍，反而更容易出错。
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
 
-                                        HorizontalLayout {
-                                            height: 32px;
-                                            spacing: 10px;
-                                            vertical-stretch: 0;
-                                            Text {
-                                                text: "端口";
-                                                font-size: 12px;
-                                                color: HfxTheme.text-2b;
-                                                vertical-alignment: center;
-                                            }
-                                            // fluent 样式的 LineEdit 自带 min-width: 160px，
-                                            // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
-                                            // 端口号就四位数，110px 足够，底板才不会外溢。
-                                            LineEdit {
-                                                min-width: 110px;
-                                                max-width: 110px;
-                                                text <=> root.port-text;
-                                            }
-                                            Text {
-                                                text: "连接方式";
-                                                font-size: 12px;
-                                                color: HfxTheme.text-2b;
-                                                vertical-alignment: center;
-                                            }
-                                            ComboBox {
-                                                width: 200px;
-                                                model: ["自动发现（USB / 局域网）", "指定 IP"];
-                                                current-index <=> root.mode-index;
-                                                // 选完撤焦点，别留焦点环 —— 和上面「主题」那颗同一个毛病
-                                                // （实测浅色 #191919/#171717、深色 #FFFFFF 两列边），理由和 Esc 那条
-                                                // 覆盖不到的说明都写在「主题」那颗上，不再抄一遍。
-                                                // 这里既然已经用 <=> 双向绑定，就只加 selected，绝不加
-                                                // changed current-index —— 那条会和绑定互相触发。
-                                                selected(v) => { blur-timer.running = true; }
-                                            }
-                                            Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: "主题";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
                                         }
-
-                                        // 指定 IP（仅在指定 IP 模式显示）。
-                                        // 用 if 而不是 visible：visible:false 的元素照样占位。
-                                        if (root.mode-index == 1) : HorizontalLayout {
-                                            height: 32px;
-                                            spacing: 10px;
-                                            vertical-stretch: 0;
-                                            Text {
-                                                text: "IP 地址";
-                                                font-size: 12px;
-                                                color: HfxTheme.text-2b;
-                                                vertical-alignment: center;
-                                            }
-                                            LineEdit {
-                                                horizontal-stretch: 1;
-                                                text <=> root.ip-text;
-                                                placeholder-text: "192.168.1.5";
+                                        ComboBox {
+                                            width: 150px;
+                                            model: ["跟随系统", "浅色", "深色"];
+                                            // 单向：显示值跟着全局走（Rust 启动前就把 mode 设好了，第一帧就是对的）。
+                                            // 这里不能用 <=>：ComboBox 初始化时会把它自己的 current-index 默认值 0
+                                            // 写回全局，把 Rust 刚设好的 2（深色）覆盖掉。
+                                            current-index: HfxTheme.mode;
+                                            // selected 回传的是**文字**不是下标（Slint 1.18：
+                                            // common/combobox-base.slint:16 callback selected(current-value: string)），
+                                            // 所以在这一处把文字对回 0/1/2。
+                                            //
+                                            // 为什么这里要把焦点挪走：fluent 的 ComboBox 一有焦点就画一圈 2px 焦点环
+                                            // （fluent/combobox.slint:101 `if root.has-focus && root.enabled : FocusBorder`），
+                                            // 而选完一项后焦点**留在控件上** —— 那条边就一直亮着。实测（浅色，右边框里侧两列）：
+                                            // 未操作 #EFEFEF（就是描边本身），选完变 #191919/#171717；深色下同样两列变 #FFFFFF。
+                                            // 用户说的「选完黑边不消失」就是它。
+                                            //
+                                            // 用 selected 而不是 changed current-index：后者在启动时（Rust 设 mode）和
+                                            // 程序改值时也会空响一次，撤焦点就会误伤；selected 只在**用户选中**那一刻发。
+                                            // （注意 selected 发得比 popup 关掉还早，所以不能在这里同步抢焦点 —— 见下面那行。）
+                                            //
+                                            // 覆盖不到的情形（写在这里，免得下一个人以为已经全覆盖）：
+                                            // 打开下拉 → 一项都不选 → 按 Esc 或点空白处关掉。这条路径没有 selected，
+                                            // 焦点环会留在控件上。做不到的原因不是「没想到」：Slint 1.18 的 fluent ComboBox
+                                            // 只重新导出了 model / enabled / has-focus / current-index / current-value / selected，
+                                            // 下拉开合状态在私有的 ComboBoxBase.popup-has-focus 里
+                                            // （common/combobox-base.slint:14），外部拿不到「下拉关了」这个信号，
+                                            // 也就没有地方挂 clear-focus()。它也不属于本次要修的 bug（用户报的是「选了之后」）。
+                                            selected(text) => {
+                                                HfxTheme.mode = text == "浅色" ? 1 : (text == "深色" ? 2 : 0);
+                                                HfxTheme.appearance-changed(HfxTheme.mode);
+                                                // 别在这里**同步**撤焦点：self.clear-focus() 实测撤不掉，
+                                                // 而挪到别的元素上又会把 popup 卡在屏幕上（popup 还没关）。
+                                                // 交给窗口里那个一次性 Timer + 0 尺寸落脚点：
+                                                // 理由与实测数据都写在窗口最外层的 focus-anchor / blur-timer 上。
+                                                blur-timer.running = true;
                                             }
                                         }
 
-                                        CheckBox {
-                                            text: "开机自动启动（登录后最小化运行）";
-                                            checked <=> root.autostart;
-                                            toggled => { root.autostart-toggled(root.autostart); }
+                                        // 使用系统强调色：主色跟随 Windows「个性化 → 颜色」里的强调色。
+                                        // 文案故意不写「动态取色」：桌面没有"取壁纸主色"这个能力。
+                                        // checked 用单向绑定 + toggled 回写（双向绑定会让控件在初始化时
+                                        // 把自己的默认值写回全局，覆盖刚读出来的配置）。
+                                        use-accent-check := CheckBox {
+                                            text: "使用系统强调色";
+                                            checked: HfxTheme.use-accent;
+                                            toggled => {
+                                                HfxTheme.use-accent = use-accent-check.checked;
+                                                HfxTheme.use-accent-toggled(use-accent-check.checked);
+                                            }
                                         }
 
-                                        CheckBox {
-                                            text: "在右键「发送到」菜单里显示「发送到手机」";
-                                            checked <=> root.sendto;
-                                            toggled => { root.sendto-toggled(root.sendto); }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    // ---- 关窗行为（常驻，归「常规」页）----
+                                    // 这是唯一一个会改变用户对「我点了 ✕ 之后程序还在吗」预期的开关，
+                                    // 要藏进第二层标签里会变成投诉 —— 所以它留在默认的「常规」页第一屏。
+                                    CheckBox {
+                                        text: "关闭窗口后最小化到托盘（后台继续等待连接）";
+                                        checked <=> root.tray;
+                                        toggled => { root.tray-toggled(root.tray); }
+                                    }
+
+                                    // ---- 发送到菜单 ----
+                                    CheckBox {
+                                        text: "在右键「发送到」菜单里显示「发送到手机」";
+                                        checked <=> root.sendto;
+                                        toggled => { root.sendto-toggled(root.sendto); }
+                                    }
+                                }
+
+                                // ---- 连接 ----
+                                if (root.settings-tab == 1) : VerticalLayout {
+                                    spacing: 5px;
+
+                                    // ---- 限速 ----
+                                    // 和手机端的同一个设置互相协商，取非零里较小的一个。
+                                    // 「0 = 不限速」必须写在标签上：填 0 不等于限到 0，
+                                    // 这是本协议里唯一一个「0 有特殊含义」的字段。
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "限速";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        // 提交时机：**回车** 或 **点到框外失焦**，不是边打边存。
+                                        // 原来接的是 edited —— LineEdit 的 edited 每敲一个键就发一次，
+                                        // 于是输入「25」会先按「2」存一遍配置再按「25」存一遍：
+                                        // 配置被写两次、界面上的值在打字途中来回跳。
+                                        limit-edit := LineEdit {
+                                            width: 64px;
+                                            text <=> root.speed-limit-text;
+                                            placeholder-text: "0";
+                                            // 焦点变化写回根属性：失焦提交靠上面那段 changed limit-focus。
+                                            changed has-focus => { root.limit-focus = self.has-focus; }
+                                            // edited 只在用户敲键时发（程序里改 text 不会触发），
+                                            // 正好用来记「用户现在手里有没提交的输入」。
+                                            edited => { root.limit-typed = true; }
+                                            accepted => {
+                                                root.limit-typed = false;
+                                                root.speed-limit-changed(root.speed-limit-text);
+                                                // 回车 = 提交**并结束编辑**：焦点得撤走，
+                                                // 否则框里那条蓝色下划线一直亮着，像还在编辑。
+                                                limit-edit.clear-focus();
+                                            }
+                                        }
+                                        Text {
+                                            text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
+                                            font-size: 11px;
+                                            color: HfxTheme.text-3;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
                                         }
                                     }
-                                }   // = fold（高度动画 + 裁剪的容器，见上面的注释）
+
+                                    // ---- 端口 / 连接方式 ----
+                                    HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "端口";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        // fluent 样式的 LineEdit 自带 min-width: 160px，
+                                        // 放进窄栏里它不会缩而是往右溢出，压住后面的下拉框。
+                                        // 端口号就四位数，110px 足够，底板才不会外溢。
+                                        LineEdit {
+                                            min-width: 110px;
+                                            max-width: 110px;
+                                            text <=> root.port-text;
+                                        }
+                                        Text {
+                                            text: "连接方式";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        ComboBox {
+                                            width: 200px;
+                                            model: ["自动发现（USB / 局域网）", "指定 IP"];
+                                            current-index <=> root.mode-index;
+                                            // 选完撤焦点，别留焦点环 —— 和上面「主题」那颗同一个毛病
+                                            // （实测浅色 #191919/#171717、深色 #FFFFFF 两列边），理由和 Esc 那条
+                                            // 覆盖不到的说明都写在「主题」那颗上，不再抄一遍。
+                                            // 这里既然已经用 <=> 双向绑定，就只加 selected，绝不加
+                                            // changed current-index —— 那条会和绑定互相触发。
+                                            selected(v) => { blur-timer.running = true; }
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                    }
+
+                                    // 指定 IP（仅在指定 IP 模式显示）。
+                                    // 用 if 而不是 visible：visible:false 的元素照样占位。
+                                    if (root.mode-index == 1) : HorizontalLayout {
+                                        height: 32px;
+                                        spacing: 10px;
+                                        vertical-stretch: 0;
+                                        Text {
+                                            text: "IP 地址";
+                                            font-size: 12px;
+                                            color: HfxTheme.text-2b;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text <=> root.ip-text;
+                                            placeholder-text: "192.168.1.5";
+                                        }
+                                    }
+
+                                    CheckBox {
+                                        text: "开机自动启动（登录后最小化运行）";
+                                        checked <=> root.autostart;
+                                        toggled => { root.autostart-toggled(root.autostart); }
+                                    }
+                                }
 
                                 // ---- 更新提示（有才出现）----
                                 // 高度 32 = 里面那颗「去下载」自带 Button 的高度（原来是 30，被压 2px）
@@ -3523,4 +3653,3 @@ export component QrWindow inherits Window {
         }
     }
 }
-

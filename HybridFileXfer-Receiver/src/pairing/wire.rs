@@ -340,11 +340,14 @@ impl Gate {
     };
 
     /// 从配置映射；默认只做认证（自动重连最常见，也最不该等人工确认）。
+    /// **纯函数**：不改进程里任何全局标志。
+    ///
+    /// 以前这里在"配置开着配对"时会顺手调 `request_user_pairing()` —— 一个 getter 改进程级状态，
+    /// 后果有两个：① 那个标志只影响 `--pair` 的**强制**分支（配置模式下 `enabled()` 本来就是 false），
+    /// 于是它只留下谁也不看的脏状态；② 并行跑的单测里任何一次 `gate()` 都会把全局标志打开，
+    /// 别的用例就莫名其妙带上"用户要配对"，红得跟它测的东西毫无关系（`TEST_SERIAL` 也挡不住，
+    /// 因为它是在别的用例里被改的）。
     pub fn from_config(cfg: &crate::config::Config) -> Gate {
-        if cfg.secure_pairing {
-            // 配置里开着 = 用户要长期加密，这也是一次明确的"我要配对"。
-            request_user_pairing();
-        }
         Gate {
             enabled: cfg.secure_pairing,
             mode: Mode::ConnectOnly,
@@ -387,6 +390,86 @@ pub fn reset_user_pairing_for_test() {
     PAIRING_REQUESTED.store(false, Ordering::SeqCst);
 }
 
+/// 用户是不是要求「长期加密」（`config.secure_pairing = 1`）。
+///
+/// 和"配对窗口"是两件事：窗口是"这次要配一台新手机"，这个是"以后每次连接都要加密"。
+/// **长期模式下一律不许降级成明文** —— 那会让用户以为加密生效了
+/// （PAIRING-PLAN §3.1.1.1 "没有降级"）。所以明文重试只在"自动重连 + 配置没开长期加密"时发生。
+fn long_term_pairing() -> bool {
+    crate::config::Config::load(&config_path()).secure_pairing
+}
+
+/// 这次配对失败该不该**改明文重连一次**（而不是报错 + 把这台设备拉黑）。
+///
+/// 三个条件缺一不可：
+///   1. 失败原因是「对端没进配对」（`PeerClosed`：老固件把 `PAIR_HELLO` 的头 4 字节当限速值读、
+///      抛异常关连接；新固件回 `REPLY { err: 4 }`）。别的失败（未配对 `UnknownDevice`、
+///      用户取消、超时、码不一致、被吊销、次数过多）各有各的话要说、各有各的手要停 ——
+///      一律不重试明文；
+///   2. 这是一次**自动重连**（`Mode::ConnectOnly`）。用户正在配对（`RequestPairing`）时绝不
+///      降级：他要的是配对，退回明文会变成"界面说成功了，其实一个字节都没加密"；
+///   3. 配置没开长期加密（见 `long_term_pairing`）。
+pub(crate) fn should_fall_back_to_plaintext(err: PairError, mode: Mode, long_term: bool) -> bool {
+    err == PairError::PeerClosed && mode == Mode::ConnectOnly && !long_term
+}
+
+/// 「对端不认配对，改明文重连一次」——**内部信号**，不给用户看。
+///
+/// 为什么不能就地返回 `Ok(None)` 直接走明文：这个判断在 S1 缝隙里，`PAIR_HELLO` **已经写出去**，
+/// 对端也正是据此关的连接 —— 同一根 socket 的字节流已经错位（它把 HELLO 的头 4 字节当限速值
+/// 读了），没法在半截连接上退回明文。所以"改明文"只能是**下一条连接**的事，由
+/// `session::connect_with_local_port` 看到这个信号后重开一条。
+///
+/// 判据用 `ConnectionAborted` + 那句话两重，而且**故意不是** `PermissionDenied`：
+/// `PermissionDenied` 是"对端拒绝了你"的终局态，engine 会据此把这台设备记进
+/// `BlockedDevices`（"只能重启"就是这么来的）。这一次失败不是对端的决定，是"它压根不会"。
+fn plaintext_fallback_error() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, pairing_off_message())
+}
+
+/// 刚才那条失败是不是上面那个内部信号（`session` 据此立刻重连一次）。
+pub fn is_plaintext_fallback(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionAborted && err.to_string() == pairing_off_message()
+}
+
+/// 「这台设备现在没有开配对」：**本次连不上**，但绝不是终局。
+///
+/// 和 `plaintext_fallback_error()` 是同一个事实（对端 `PeerClosed`）的两个出口，
+/// 区别只在"这一次能不能降级成明文"：
+///   * 自动重连 + 没开长期加密 → 退明文（`plaintext_fallback_error`）；
+///   * 配对窗口（`RequestPairing`）/ 长期加密 → 就是这条：本次连不上，回一句可操作的话。
+///
+/// 为什么单列一条，而不是复用另外两种现成的写法定：
+///   * 复用退明文的内部信号 → 配对窗口里静默降级成明文（安全死线，禁止）；
+///   * `PermissionDenied` → 引擎 `Attempt::Blocked` + `BlockedDevices` 按串号拉黑，
+///     只有用户再点一次配对才解开。而平板根本没有这个开关，点了也没用 ——
+///     2026-12-05 真机 B1 就是这么"只能重启电脑端"的。
+///
+/// 现在的形状：`ConnectionAborted` + 一句中文。引擎把它当"稍后重试"（退避 1s→15s，
+/// 不会 250ms 敲门）；配对窗口关掉之后，同一台设备会走明文重连并连上。
+pub(crate) fn pairing_unavailable_error(mode: Mode, long_term: bool) -> io::Error {
+    let text = if long_term && mode == Mode::ConnectOnly {
+        "这台设备没有开启「配对与加密」，而本机要求长期加密（secure_pairing=1）：这次连不上。\
+         请要么在手机上打开这个开关，要么关掉配置里的「安全配对」"
+            .to_string()
+    } else {
+        "这台设备没有开启「配对与加密」：本次配对窗口里配不上它。\
+         关掉配对窗口（或结束 --pair）之后，它会照旧按明文老协议连上，不用重启电脑端"
+            .to_string()
+    };
+    io::Error::new(io::ErrorKind::ConnectionAborted, text)
+}
+
+/// 这条失败是不是上面那句「这台设备现在没开配对」。
+///
+/// 引擎用它把这种情况从"永久停手"里摘出来（见 `engine::is_permanent_refusal`、
+/// `engine::gives_up_after_handshake_fails`）。判据认 kind + 开头那句话，两者缺一不可：
+/// 光看文案会被 `pairing_off_message()` 那句（"手机没有开启…"）误伤。
+pub fn is_peer_pairing_unavailable(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::ConnectionAborted
+        && err.to_string().starts_with("这台设备没有开启「配对与加密」")
+}
+
 /// 读一次配置决定这次连接要不要配对。
 ///
 /// 不缓存：用户可能在界面上刚打开开关，下一次连接就该生效。配置文件很小，
@@ -408,8 +491,18 @@ pub fn gate() -> Gate {
     };
     // 先看粘住的模式，再消费一次性请求：短路的顺序不能反 —— 开关关着的时候
     // 一次性的 `--pair` 请求不该被悄悄吃掉（下次开开关才发现「请求不见了」）。
-    if gate.enabled && (pairing_mode() || take_pairing_request()) {
-        gate.mode = Mode::RequestPairing;
+    // 开关关着的时候，一次性的 `--pair` 请求不许被悄悄吃掉（下次开开关才发现「请求不见了」），
+    // 所以取请求这一步压在 `gate.enabled` 里面。
+    if gate.enabled {
+        // **两个条件都要判、而且都要消费**。以前写成 `pairing_mode() || take_pairing_request()`：
+        // 短路会让那条一次性请求活到配对模式关掉之后 —— 于是**配对成功后的下一条连接**
+        // （2026-12-05 真机上正是那台没接配对协议的老设备）被当成一次配对轮：
+        // pair_pending 那一档预算 + "手机没有进入配对"，用户看到的是"配完一台，另一台
+        // 只能重启电脑端才连得上"。一次请求被"这一次连接"用掉了，就不该再留给下一次。
+        let one_shot = take_pairing_request();
+        if pairing_mode() || one_shot {
+            gate.mode = Mode::RequestPairing;
+        }
     }
     gate
 }
@@ -437,6 +530,29 @@ pub fn intercept_control_handshake<H: Handshaker>(
     restore: Duration,
 ) -> io::Result<Option<DerivedKeys>> {
     intercept_at(io, device, gate(), peer_version, restore, &pairing_dir())
+}
+
+/// 这一次连接**跳过配对、直接明文**（配对开关开着也照样跳过）。
+///
+/// 只给一个场景用：`session::connect_with_local_port` 在上一条连接判定「对端没进配对」
+/// （`should_fall_back_to_plaintext`）之后**立刻重开的那一条**。它不是"这台设备以后都明文"，
+/// 只是"这一次明文" —— 这里没有、也不许有任何跨连接记忆（记忆只能按 socket 对端地址存，
+/// 而 ADB 转发的 `127.0.0.1:{local_port}` 会复用，那会把"这台不认配对"错套到另一台、
+/// 可能是已配对的设备上，变成静默明文）。
+///
+/// 用 `Gate::OFF` 实现而不是另写一条路：`Gate::OFF` 就是**纪律 1**（一个字节都不发、
+/// 不建目录、不读身份/信任表），与"开关关着"的明文老协议逐字节一致，不用再维护第二份。
+///
+/// 代价（写在这里免得以后当成 bug）：对端不认配对时，**每个连接周期**都会先白撞一次
+/// `PAIR_HELLO`（那一次连接作废）；能主动切断首条连接的一方，也可以把连接逼成这一次
+/// 明文重试 —— **这不是"无降级"方案**，要长期加密请用 `secure_pairing=1`。
+pub(crate) fn intercept_control_handshake_skipping_pairing<H: Handshaker>(
+    io: &mut H,
+    device: &str,
+    peer_version: i32,
+    restore: Duration,
+) -> io::Result<Option<DerivedKeys>> {
+    intercept_at(io, device, Gate::OFF, peer_version, restore, &pairing_dir())
 }
 
 fn intercept_at<H: Handshaker>(
@@ -496,6 +612,41 @@ fn intercept_at<H: Handshaker>(
                 err.code(),
                 err.msg_zh()
             ));
+            // ---- 「对端没进配对」：这是**能力事实**，永远不是终局（2026-12-05 真机 B1）----
+            //
+            // 两种现象都归到 `PeerClosed`（见 `handshake::run`）：老固件把 `PAIR_HELLO` 当垃圾
+            // 直接关连接；319 手机回 `REPLY { err: 4, name: "未开启配对" }`。共同含义只是
+            // 「这台设备现在没有开配对」—— 不是用户取消，也不是对端拒绝了这套协议。
+            // 所以两条老玩法都必须收手：
+            //   * **不写叫停表**（`PAIRING_STOPPED`）：写了之后 `preflight` 会在版本交换前就
+            //     零字节拦死这台设备，只能重启电脑端（真机 run2 的 09:10:20 就是这一条）；
+            //   * **不折成 `PermissionDenied`**：引擎据此 `Attempt::Blocked` → `BlockedDevices`
+            //     按串号拉黑，而配对成功不会解开它（只认"用户又点了一次配对"）。
+            //
+            // 之后怎么走只看"这一次能不能降级"：
+            //   * 自动重连 + 没开长期加密 → 让 session 立刻改明文重连一次；
+            //   * 配对窗口 / 长期加密 → 本次就是连不上，回一句可操作的话；窗口关掉之后
+            //     同一台设备的下一次连接会自动走上一条（真机上即"不用重启"）。
+            if err == PairError::PeerClosed {
+                let long_term = long_term_pairing();
+                if should_fall_back_to_plaintext(err, gate.mode, long_term) {
+                    crate::log::info(&format!(
+                        "配对门禁：{} 没有进入配对（它不认 PAIR 帧），本条连接作废，改明文重连一次（不加密）",
+                        device
+                    ));
+                    return Err(plaintext_fallback_error());
+                }
+                crate::log::warn(&format!(
+                    "配对门禁：{} 没有开启配对（{}）—— 本次配不上它；不叫停、不拉黑，窗口关掉后它会照旧按明文连上",
+                    device,
+                    if long_term {
+                        "本机要求长期加密"
+                    } else {
+                        "配对窗口还开着"
+                    }
+                ));
+                return Err(pairing_unavailable_error(gate.mode, long_term));
+            }
             let io_err = to_io_error(err);
             // 配对类失败 / 用户取消：存住这句话（**按设备**），让这台设备后续的自动重连
             // 不再发起新的配对。PE 1（配对超时）同样叫停：真机上"对端在等用户点、
@@ -653,8 +804,10 @@ fn to_io_error(err: PairError) -> io::Error {
         | PairError::UserDeclined
         | PairError::TooManyAttempts
         | PairError::SasMismatch
-        // 手机没进配对（它把 PAIR_HELLO 当垃圾直接关了连接）：重试一万次也是同一件事，
-        // 和未配对/被吊销同属「对端的明确决定」，引擎据此当次停手。
+        // 手机没进配对：**现在由 `intercept_at` 提前分流**（自动重连 → 退明文；配对窗口 →
+        // `pairing_unavailable_error`，都不是 PermissionDenied，见那里的注释）。
+        // 这里保留旧的映射只作兜底，防止将来有人绕开那条分流直接 map 一把 ——
+        // 但请注意：一旦走到这里，引擎会把它当永久拒绝（BlockedDevices）。
         | PairError::PeerClosed => io::ErrorKind::PermissionDenied,
         _ => io::ErrorKind::InvalidData,
     };
@@ -1307,6 +1460,197 @@ mod tests {
         // 用户真点了「配对手机…」：这时才该拦
         request_user_pairing();
         assert!(gate().enabled, "用户显式要求配对之后必须拦住没配对的设备");
+    }
+
+    /// `from_config` 必须是个**纯函数**：不能改进程里的全局标志。
+    ///
+    /// 以前它在"配置开着配对"时顺手 `request_user_pairing()`，于是一个 getter 改全局状态：
+    /// 谁在某处读一次配置，整个进程就永久带上"用户要配对"。并行跑的单测因此互相污染
+    /// （`TEST_SERIAL` 也挡不住：动手的是**别的**用例）。
+    #[test]
+    fn config_gate_does_not_touch_global_pairing_intent() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                reset_user_pairing_for_test();
+            }
+        }
+        let _restore = Restore;
+        let _serial = pair_serial();
+        reset_user_pairing_for_test();
+
+        let cfg = crate::config::Config {
+            secure_pairing: true,
+            ..crate::config::Config::default()
+        };
+        let g = Gate::from_config(&cfg);
+        assert!(g.enabled, "配置开着配对，门禁必须是开的");
+        assert_eq!(g.mode, Mode::ConnectOnly, "配置模式只认证，不弹确认");
+        assert!(
+            !user_requested_pairing(),
+            "from_config 不该把「用户要配对」写进全局状态"
+        );
+        // 关掉的配置同理：什么也不该留下。
+        let off = crate::config::Config::default();
+        assert!(!Gate::from_config(&off).enabled);
+        assert!(!user_requested_pairing());
+    }
+
+    /// 「改明文重连一次」的判定表：只有【自动重连 + 对端明确没进配对 + 没开长期加密】这一格。
+    ///
+    /// 每一行都对应一条安全约束，改判据之前先看这张表：
+    ///   * 配对轮（`RequestPairing`）里降级 = 「界面说配对成功，其实一个字节都没加密」；
+    ///   * 长期加密（`secure_pairing=1`）下降级 = 用户以为加密了、实际明文
+    ///     （PAIRING-PLAN §3.1.1.1「没有降级」）；
+    ///   * 其它失败（未配对 / 用户取消 / 超时 / 码不一致 / 被吊销 / 次数过多）各有各的话要说、
+    ///     各有各的手要停，一条都不许重试明文。
+    #[test]
+    fn plaintext_fallback_is_only_for_auth_rounds_without_long_term_encryption() {
+        assert!(should_fall_back_to_plaintext(
+            PairError::PeerClosed,
+            Mode::ConnectOnly,
+            false
+        ));
+        assert!(!should_fall_back_to_plaintext(
+            PairError::PeerClosed,
+            Mode::RequestPairing,
+            false
+        ));
+        assert!(!should_fall_back_to_plaintext(
+            PairError::PeerClosed,
+            Mode::ConnectOnly,
+            true
+        ));
+        for other in [
+            PairError::UnknownDevice,
+            PairError::UserDeclined,
+            PairError::Timeout,
+            PairError::SasMismatch,
+            PairError::BadSignature,
+            PairError::Revoked,
+            PairError::TooManyAttempts,
+            PairError::Version,
+            PairError::BadRecord,
+            PairError::Io,
+        ] {
+            assert!(
+                !should_fall_back_to_plaintext(other, Mode::ConnectOnly, false),
+                "{:?} 不许改明文重试",
+                other
+            );
+        }
+
+        // 这个信号的两条硬性要求：
+        let signal = plaintext_fallback_error();
+        assert!(is_plaintext_fallback(&signal), "信号必须能被识别出来");
+        assert_ne!(
+            signal.kind(),
+            io::ErrorKind::PermissionDenied,
+            "不许被当成「对端拒绝」：engine 据此把这台设备记进 BlockedDevices（只能重启）"
+        );
+        assert!(
+            !is_peer_not_in_pairing(&signal),
+            "内部信号不该被界面当成给用户看的终局结论"
+        );
+    }
+
+    /// `intercept_control_handshake_skipping_pairing`：配对窗口正开着也**一个字节都不发**。
+    ///
+    /// 这个入口只给"上一次已判定对端不认配对"的那一次重连用；它读的是 `Gate::OFF`，
+    /// 与开关关着时的明文老协议完全一样。
+    #[test]
+    fn skipping_pairing_writes_nothing_even_inside_a_pairing_window() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_pairing_mode(false);
+                take_pairing_request();
+                crate::pairing::set_enabled_for_test(false);
+                reset_user_pairing_for_test();
+            }
+        }
+        let _restore = Restore;
+        let _serial = pair_serial();
+        // 最"想配对"的状态：--pair 粘着 + 窗口开着
+        crate::pairing::set_enabled_for_test(true);
+        request_user_pairing();
+        set_pairing_mode(true);
+        assert!(gate().enabled, "前提：这时候普通连接会走进配对");
+
+        let mut io = Recorder::default();
+        let keys = intercept_control_handshake_skipping_pairing(
+            &mut io,
+            "192.168.3.131:5740",
+            PAIR_MIN_VERSION,
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        assert!(keys.is_none(), "跳过的连接不该有密钥");
+        assert!(io.written.is_empty(), "跳过的连接发了字节：{:?}", io.written);
+        assert!(io.timeouts.is_empty(), "跳过的连接改了预算：{:?}", io.timeouts);
+        assert!(!io.drained, "跳过的连接不该有关连接的动作");
+    }
+
+    /// **配对窗口关掉之后，已配对的设备仍然走 PAIR 认证 + 加密**。
+    ///
+    /// 安全死线（改 gate 之前先看这条）：GUI 在配对成功那一刻只调 `set_pairing_mode(false)`
+    /// （窗口关了），而协议层开关和"用户要过配对"都是进程级的、不还原。此时已配对的手机
+    /// 回来连，必须还是 PAIR 认证（HELLO 不带 `FLAG_REQUEST_PAIRING`）+ 记录层密钥。
+    /// **绝不**能因为"窗口关了"就悄悄退回明文：那会让这次配对白配，也让「移除信任设备」失效
+    /// （手机端还在等 PAIR_HELLO，电脑这边已经明文了）。
+    #[test]
+    fn trusted_phone_still_gets_pairing_and_keys_after_the_window_closed() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_pairing_mode(false);
+                take_pairing_request();
+                crate::pairing::set_enabled_for_test(false);
+                reset_user_pairing_for_test();
+            }
+        }
+        let _restore = Restore;
+        let _serial = pair_serial();
+
+        // 窗口刚关掉的样子：协议层开着、用户意图粘着、配对模式已关、一次性请求已用掉。
+        crate::pairing::set_enabled_for_test(true);
+        request_user_pairing();
+        set_pairing_mode(false);
+        take_pairing_request();
+
+        let dir = pairing_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let rng = SystemRandom::new();
+        let (phone, _) = Identity::generate(&rng).unwrap();
+        let mut trust = TrustStore::empty().with_path(dir.join(TRUST_FILE));
+        trust.add(*phone.fingerprint(), "Pixel-319", 1);
+        trust.save().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let device = listener.local_addr().unwrap().to_string();
+        let handle = phone_auth(listener, phone, None);
+
+        let mut sock = TcpStream::connect(device.as_str()).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        // 走**生产入口**（配置 + 全局开关 + 门禁都在里面）
+        let keys =
+            intercept_control_handshake(&mut sock, &device, PAIR_MIN_VERSION, Duration::from_secs(5))
+                .expect("窗口关掉之后，已配对设备不该被拒");
+        assert!(
+            keys.is_some(),
+            "窗口关掉之后已配对设备必须仍然走 PAIR（否则就是静默明文）"
+        );
+
+        let (received, abort) = handle.join().unwrap();
+        assert!(abort.is_none(), "手机侧收到了 ABORT：{:?}", abort);
+        let mut cursor = io::Cursor::new(received.as_slice());
+        match message::read_message(&mut cursor).unwrap() {
+            super::super::message::Incoming::Hello(raw) => assert_eq!(
+                raw.value.flags, 0,
+                "认证路径的 HELLO 不许带 FLAG_REQUEST_PAIRING（那是配对轮才有的）"
+            ),
+            other => panic!("手机侧收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+        }
     }
 
     /// 手机的"等待用户确认版"：回 REPLY、**不发 CONFIRM**（用户还在手机上比对 6 位数），
@@ -1975,11 +2319,18 @@ mod tests {
         })
     }
 
-    /// 两侧互信 + 电脑点「配对手机…」，而手机没开「配对与加密」—— 今天两次撞到的现场。
+    /// 两侧互信 + 电脑点「配对手机…」，而手机没开「配对与加密」—— 老固件只会关连接，
+    /// 电脑这边看到 `failed to fill whole buffer`。
     ///
-    /// 老固件只会关连接，电脑这边看到 `failed to fill whole buffer`；它以前被折成
-    /// `Io（码 0）`，引擎当「可以再试」，于是每 250ms 建一次连（21 秒 40 条、0 个码）。
-    /// 要求：这必须是一条**结论** —— `PermissionDenied`（引擎据此当次停手）+ 一句人话。
+    /// 两条要求同时成立（2026-12-05 修正后的口径，见下）：
+    ///   1. **不能**是 `PermissionDenied`：引擎那 250ms 的敲门只在"TCP 阶段"失败时重试
+    ///      （`connect_stage`），`ConnectionAborted` 一次就跳出循环，不会刷屏；而
+    ///      `PermissionDenied` 会被 `Attempt::Blocked` → `BlockedDevices` 按串号永久拉黑。
+    ///   2. **不许写叫停表**：写了之后 `preflight` 会在版本交换前零字节拦死这台设备。
+    ///
+    /// 为什么口径变了（旧注释说"必须 PermissionDenied + 叫停"）：真机 2026-12-05 B1 ——
+    /// 平板（App 里根本没有配对开关）只要在配对窗口期间被扫到一次，就永久出局，
+    /// 连后来那次真实配对成功也救不回来，用户只能重启电脑端。现在它只表示"这次配不上"。
     #[test]
     fn peer_hanging_up_on_hello_is_a_conclusion_not_a_retry() {
         let _serial = pair_serial();
@@ -2013,24 +2364,37 @@ mod tests {
 
         assert_eq!(
             err.kind(),
-            io::ErrorKind::PermissionDenied,
-            "对端已经把门关上了，引擎必须据此停手，不能再按 250ms 去敲门：{}",
+            io::ErrorKind::ConnectionAborted,
+            "必须是「这次连不上」那一类（不是 PermissionDenied）：{}",
             err
         );
-        assert!(is_peer_not_in_pairing(&err), "文案要能被引擎认出来：{}", err);
-        assert_eq!(
-            err.to_string(),
-            pairing_off_message(),
-            "两端约定的那句话，一个字都不许改"
+        assert!(
+            is_peer_pairing_unavailable(&err),
+            "引擎要能把这条认成「对端现在没开配对」：{}",
+            err
         );
-        // 叫停必须落在这台设备上（后续连接一个字节都不发），别的地址不受牵连。
-        assert!(pairing_stopped_message(device).is_some(), "没有记住「这台已停」");
+        assert!(
+            err.to_string().contains("这台设备没有开启「配对与加密」"),
+            "文案要指向「它没开开关」这件事，而不是「你操作错了」：{}",
+            err
+        );
+        assert!(
+            err.to_string().contains("明文"),
+            "要告诉用户（和后来接手的人）它之后会按明文连上：{}",
+            err
+        );
+        // **不许**叫停（旧行为在这里写表 → 之后 preflight 零字节拦死，只能重启）。
+        assert!(
+            pairing_stopped_message(device).is_none(),
+            "对端没开配对不是用户的决定，不许写进叫停表"
+        );
         assert!(pairing_stopped_message("192.168.3.107:5740").is_none());
         clear_pairing_stopped();
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 新固件按约定回 `err=4` + name=「未开启配对」：同一条结论，也必须停手。
+    /// 新固件按约定回 `err=4` + name=「未开启配对」：同一个事实（对端现在没开配对），
+    /// 但**同样不许停手**（真机 2026-12-05 B1：平板回的就是这一条）。
     #[test]
     fn peer_reply_pairing_off_is_the_agreed_conclusion() {
         let _serial = pair_serial();
@@ -2054,8 +2418,17 @@ mod tests {
         )
         .unwrap_err();
         let _ = handle.join().unwrap();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(err.to_string(), pairing_off_message());
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted);
+        assert!(is_peer_pairing_unavailable(&err), "{}", err);
+        assert_ne!(
+            err.kind(),
+            io::ErrorKind::PermissionDenied,
+            "不能是 PermissionDenied：引擎据此 Attempt::Blocked → BlockedDevices 永久拉黑"
+        );
+        assert!(
+            pairing_stopped_message("192.168.3.108:5740").is_none(),
+            "err=4 是「它现在不开」，不是「用户叫停」"
+        );
         clear_pairing_stopped();
         let _ = fs::remove_dir_all(&dir);
     }
