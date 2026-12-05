@@ -106,9 +106,10 @@ private fun miuixColors(): HfxColorScheme {
  * **没有做动态取色（Monet）**：色值固定，这样同一台机器上截图、拍摄、对比都稳定。
  * 主色沿用应用一直以来的蓝（#2F7CF6 一族），换风格时用户不会觉得"变了个 App"。
  */
-// 主按钮的品牌蓝（浅色/深色两套）。深色下压暗一点，白字对比度仍然 > 4.5:1
-private val ACTION_BLUE_LIGHT = Color(0xFF2F6BF6)
-private val ACTION_BLUE_DARK = Color(0xFF3B6BF5)
+// 主按钮的品牌蓝（浅色/深色两套）。深色下压暗一点，白字对比度仍然 > 4.5:1。
+// 色值放在 HfxButtonTokens 里，单测直接算对比度（见 BoostDialogUiTest）
+private val ACTION_BLUE_LIGHT = Color(HfxButtonTokens.PRIMARY_LIGHT)
+private val ACTION_BLUE_DARK = Color(HfxButtonTokens.PRIMARY_DARK)
 
 private val M3LightColors = lightColorScheme(
     primary = Color(0xFF2F6BF6),
@@ -117,8 +118,8 @@ private val M3LightColors = lightColorScheme(
     onPrimaryContainer = Color(0xFF00164F),
     secondary = Color(0xFF5A5D72),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFDFE1F9),
-    onSecondaryContainer = Color(0xFF171A2C),
+    secondaryContainer = Color(HfxButtonTokens.SECONDARY_LIGHT),
+    onSecondaryContainer = Color(HfxButtonTokens.ON_SECONDARY_LIGHT),
     tertiary = Color(0xFF2F6BF6),
     background = Color(0xFFFBF8FD),
     onBackground = Color(0xFF1B1B1F),
@@ -144,8 +145,8 @@ private val M3DarkColors = darkColorScheme(
     onPrimaryContainer = Color(0xFFDCE1FF),
     secondary = Color(0xFFC3C5DD),
     onSecondary = Color(0xFF2C2F42),
-    secondaryContainer = Color(0xFF424659),
-    onSecondaryContainer = Color(0xFFDFE1F9),
+    secondaryContainer = Color(HfxButtonTokens.SECONDARY_DARK),
+    onSecondaryContainer = Color(HfxButtonTokens.ON_SECONDARY_DARK),
     tertiary = Color(0xFFB3C5FF),
     background = Color(0xFF131316),
     onBackground = Color(0xFFE4E1E6),

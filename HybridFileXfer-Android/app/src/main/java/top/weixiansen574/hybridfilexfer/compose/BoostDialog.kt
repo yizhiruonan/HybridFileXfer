@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -36,6 +37,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.weixiansen574.hybridfilexfer.NetInterfaces
 import top.weixiansen574.hybridfilexfer.compose.design.ArrowPreference
@@ -243,6 +245,9 @@ internal fun BoostDialog(
     var guiding by remember { mutableStateOf(false) }
     var index by remember { mutableIntStateOf(0) }
     var kicked by remember { mutableStateOf(false) }
+    /** 子窗口里「一键开启」逐条补开：已经试过的下标记在这里，同一条不重复跑 kick */
+    var triedSlots by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    val kickScope = rememberCoroutineScope()
     /**
      * 现在能用哪种高权限（"ROOT" / "Shizuku（ADB）" / null）：探测一次，整张卡片都照着它说人话。
      *
@@ -404,6 +409,31 @@ internal fun BoostDialog(
                         color = colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = 6.dp),
                     )
+                    // 「一键开启」只活在子窗口里（＝用户已经点过「确定」）：
+                    // 点确定前这段代码根本不会渲染，所以不存在"先冒出来再被收回去"那一闪。
+                    // 探测中、没权限、等待授权、取消/重建之后，BoostDialogUi 一律给 false。
+                    if (BoostDialogUi.oneTapOpenVisible(probing, privilege, missing.size, gate)) {
+                        val canKick = BoostDialogUi.oneTapOpenEnabled(
+                            index, triedSlots, probing, privilege, missing.size, gate,
+                        )
+                        Button(
+                            onClick = {
+                                if (canKick) {
+                                    // 同一条只补开一次：记下来，按钮随后变灰（逐条往下走）
+                                    triedSlots = triedSlots + index
+                                    kickScope.launch {
+                                        withContext(Dispatchers.IO) { slot.kick?.invoke() }
+                                        tick++
+                                    }
+                                }
+                            },
+                            enabled = canKick,
+                            colors = ButtonDefaults.Primary,
+                            modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                        ) {
+                            Text("用 " + privilege + " 一键开启")
+                        }
+                    }
                     // 到这一条就先用 root / adb 试一遍（试过就不重复试）；
                     // su 会阻塞几秒，必须丢到 IO 线程，否则主线程卡住会 ANR。
                     // 两条前置：确认过（闸门）+ 权限真的到手 —— 没权限就别起 su，
@@ -465,6 +495,12 @@ internal fun BoostDialog(
                                 if (gate.confirm()) openToken += 1
                             },
                             modifier = Modifier.weight(1f),
+                            // 「确定」是主色按钮：和下面两颗灰色的「稍后」「不再提示」拉开层级
+                            colors = if (BoostDialogUi.emphasis(BoostDialogUi.Action.CONFIRM) == BoostDialogUi.Emphasis.PRIMARY) {
+                                ButtonDefaults.Primary
+                            } else {
+                                null
+                            },
                         ) {
                             Text("确定")
                         }
