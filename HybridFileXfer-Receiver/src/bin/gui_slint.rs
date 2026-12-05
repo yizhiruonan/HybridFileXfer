@@ -2673,6 +2673,9 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Arc::clone(&state);
         move || {
             hfx_receiver::pairing::set_enabled(true);
+            // 记牢"是用户自己要配对"：配完一台之后 set_enabled 仍然粘着，
+            // 没这条标志的话别的设备（没接配对协议的老手机）会被一起拒掉。
+            hfx_receiver::pairing::wire::request_user_pairing();
             hfx_receiver::pairing::wire::set_pairing_mode(true);
             hfx_receiver::pairing::wire::request_pairing();
             log::info("[PAIR] 界面上点了「配对手机…」：已打开配对开关并进入配对模式");

@@ -341,6 +341,10 @@ impl Gate {
 
     /// 从配置映射；默认只做认证（自动重连最常见，也最不该等人工确认）。
     pub fn from_config(cfg: &crate::config::Config) -> Gate {
+        if cfg.secure_pairing {
+            // 配置里开着 = 用户要长期加密，这也是一次明确的"我要配对"。
+            request_user_pairing();
+        }
         Gate {
             enabled: cfg.secure_pairing,
             mode: Mode::ConnectOnly,
@@ -359,6 +363,30 @@ pub fn unpaired_device_message() -> String {
     "这台设备还没配对。请在电脑端设置里点「配对手机…」完成一次配对（手机需点确认）".to_string()
 }
 
+/// 这次运行里，**用户自己**要不要配对（`--pair` / 界面「配对手机…」/ 配置 `secure_pairing=1`）。
+///
+/// 和 `pairing::enabled()` 的区别：后者是协议层总开关，`--pair` 配完一台之后仍然粘着；
+/// 前者只认用户的意图。2026-12-05 真机现场：点了「配对手机…」配好 Redmi K70 Ultra 之后，
+/// 小米平板（App 里根本没接配对协议）被 `enabled()` 判成"对端没开配对开关"直接拒掉，
+/// 只能重启电脑端才恢复 —— 一句话总结：**配完一台不该把别的设备一起拉黑**。
+static PAIRING_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// 用户显式要求配对（`--pair` / 界面按钮）：粘住，直到进程退出。
+pub fn request_user_pairing() {
+    PAIRING_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// 用户这次运行有没有显式要求过配对。
+pub fn user_requested_pairing() -> bool {
+    PAIRING_REQUESTED.load(Ordering::SeqCst)
+}
+
+/// 只给测试用：把"用户要配对"的标志清掉（用例之间互不污染）。
+#[doc(hidden)]
+pub fn reset_user_pairing_for_test() {
+    PAIRING_REQUESTED.store(false, Ordering::SeqCst);
+}
+
 /// 读一次配置决定这次连接要不要配对。
 ///
 /// 不缓存：用户可能在界面上刚打开开关，下一次连接就该生效。配置文件很小，
@@ -367,8 +395,12 @@ pub fn gate() -> Gate {
     // 进程内强制开关（测试、以及将来 CLI 的 --pair）优先于配置文件。
     let forced = super::enabled();
     let mut gate = if forced {
+        // **只有用户显式开过配对（--pair / 界面「配对手机…」/ 配置 secure_pairing=1）
+        // 才算"本端开着配对"。** 配完一台之后 set_enabled(true) 仍然粘着，
+        // 若把它当成"用户要求的加密"，那台没接配对协议的老手机（实测：小米平板 7 Pro）
+        // 就会永远被拒在门外，用户还得重启电脑端才能恢复。见 pairing_requested()。
         Gate {
-            enabled: true,
+            enabled: user_requested_pairing(),
             mode: Mode::ConnectOnly,
         }
     } else {
@@ -1194,6 +1226,7 @@ mod tests {
                 set_pairing_mode(false);
                 take_pairing_request();
                 crate::pairing::set_enabled_for_test(false);
+                reset_user_pairing_for_test();
             }
         }
         let _restore = Restore;
@@ -1202,6 +1235,8 @@ mod tests {
         let _serial = crate::ratelimit::TEST_SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // 用户显式要求配对：一次性请求要被消费，前提正是本端"开着配对"。
+        request_user_pairing();
         crate::pairing::set_enabled_for_test(true);
 
         // ---- ① 一次性：取一次就清 ----
@@ -1231,6 +1266,47 @@ mod tests {
         let g = gate();
         assert!(!g.enabled, "总开关关着，`--pair` 不许绕过它");
         assert_eq!(g.mode, Mode::ConnectOnly);
+    }
+
+    /// 配完一台之后，**没接过配对协议的老设备不能被一起拉黑**（2026-12-05 真机）。
+    ///
+    /// 现场：点「配对手机…」配好 Redmi K70 Ultra 之后，小米平板（App 里压根没接配对协议）
+    /// 立刻被拒，界面「手机没有进入配对（它的「配对与加密」开关多半是关的）」——
+    /// 可平板上根本没有这个开关。根因是 `set_enabled(true)` 是进程级的、配完不收，
+    /// 而 `gate()` 把它当成"本端开着配对"，于是对端没开配对就判成两端开关不一致。
+    ///
+    /// 改法：`gate()` 只认**用户显式要求过配对**（`--pair` / 界面按钮 / 配置开关）。
+    /// 只把协议层打开（没经过用户意图）时，退回 3.7.x 的老行为（不加密、也不拒绝）。
+    #[test]
+    fn enabled_without_user_intent_does_not_gate_old_phones() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                set_pairing_mode(false);
+                take_pairing_request();
+                crate::pairing::set_enabled_for_test(false);
+                reset_user_pairing_for_test();
+            }
+        }
+        let _restore = Restore;
+        let _serial = crate::ratelimit::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // 只打开协议层（模拟"刚配完一台、配完的收尾把配对模式关了"）
+        crate::pairing::set_enabled_for_test(true);
+        reset_user_pairing_for_test();
+        set_pairing_mode(false);
+        let g = gate();
+        assert!(
+            !g.enabled,
+            "用户没要求过配对时，协议层开着也不能拿它去拒老设备"
+        );
+        assert_eq!(g.mode, Mode::ConnectOnly);
+
+        // 用户真点了「配对手机…」：这时才该拦
+        request_user_pairing();
+        assert!(gate().enabled, "用户显式要求配对之后必须拦住没配对的设备");
     }
 
     /// 手机的"等待用户确认版"：回 REPLY、**不发 CONFIRM**（用户还在手机上比对 6 位数），

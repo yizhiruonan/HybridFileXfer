@@ -154,6 +154,8 @@ fn run() -> i32 {
         // 只开其中一个的话，用户会得到一个「什么都不做、也不报错」的运行 —— 那是今天
         // 真机上已经踩过一次的坑（库好了，但没有任何入口把它打开）。
         hfx_receiver::pairing::set_enabled(true);
+        // 同上：记牢"用户自己要配对"，配完一台别把没接配对协议的老设备一起拒掉。
+        hfx_receiver::pairing::wire::request_user_pairing();
         hfx_receiver::pairing::wire::set_pairing_mode(true);
         let line = i18n::tr(
             "配对模式：开 —— 每次连接都会尝试配对一台新手机（比对 6 位码）",
