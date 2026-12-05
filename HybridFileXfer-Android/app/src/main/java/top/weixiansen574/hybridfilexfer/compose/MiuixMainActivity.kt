@@ -40,6 +40,8 @@ class MiuixMainActivity : ComponentActivity() {
         if (intent.getBooleanExtra("hfx_show_transfer", false)) {
             top.weixiansen574.hybridfilexfer.ServerService.requestShowTransfer()
         }
+        // 系统相机扫到 hfx://pair 时从这里进来（界面已经画好了）
+        QrConnectHandoff.capture(intent)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +49,8 @@ class MiuixMainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // 后台线程没兜住的异常（拔线那类空指针）别把界面一起带走，见 CrashGuard
         top.weixiansen574.hybridfilexfer.CrashGuard.install()
+        // 冷启动就是被扫码唤起的：把内容交给界面
+        QrConnectHandoff.capture(intent)
 
         // 冷启动的第一帧：窗口底色必须先按"应用自己的主题"定下来，不能等 Compose 画上来才变。
         // 两句都吃同一份 Config，为什么要两层见 HfxTheme 的类注释

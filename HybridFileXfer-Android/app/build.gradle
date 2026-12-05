@@ -12,8 +12,8 @@ android {
         applicationId "top.weixiansen574.hybridfilexfer"
         minSdk 26
         targetSdk 36
-        versionCode 361
-        versionName "3.7.0"
+        versionCode 372
+        versionName "3.9.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters "arm64-v8a", "armeabi-v7a", "x86", "x86_64"
@@ -64,6 +64,9 @@ dependencies {
     implementation "dev.rikka.shizuku:api:13.1.5"
     implementation "dev.rikka.shizuku:provider:13.1.5"
     implementation "io.github.l4digital:fastscroll:2.1.0"
+    // 扫码连接电脑（3.9）：zxing 本体是纯 Java；journeyapps 那层只多做一件事 ——
+    // 把相机预览 + 解码 + 权限流程包成一个现成的 Activity，省掉自己写 CameraX。
+    implementation "com.journeyapps:zxing-android-embedded:4.3.0"
 
     implementation platform('androidx.compose:compose-bom:2026.09.00')
     implementation 'androidx.compose.ui:ui'

@@ -2,6 +2,8 @@ package top.weixiansen574.hybridfilexfer.compose
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -50,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
@@ -60,6 +63,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlin.math.roundToInt
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -355,6 +360,83 @@ fun HfxApp(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
+    // ---- 扫码连接电脑（3.9）----
+    // 电脑出码、手机扫；扫到之后由**电脑**反向连手机的 5740（协议里手机始终是服务端）。
+    // 扫到的内容 → 报到。两条入口（应用内扫码 / 系统相机唤起 App）都走这里，
+    // 免得两条路各写一套、日后改一处漏一处。
+    val handlePairPayload: (String) -> Unit = { raw ->
+        val target = parseQrPayload(raw)
+        if (target == null) {
+            Toast.makeText(activity, "这不是配对码", Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(activity, "正在告诉电脑…", Toast.LENGTH_SHORT).show()
+            scope.launch {
+                // 阻塞的 HTTP 调用，必须在 IO 线程
+                val report = withContext(Dispatchers.IO) {
+                    reportToPc(target, Config.getInstance(activity).serverPort)
+                }
+                val text = if (report.ok) "电脑收到了，正在连接…" else "没连上：" + report.error
+                Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+    val qrScan = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val contents = result.contents
+        if (contents.isNullOrBlank()) return@rememberLauncherForActivityResult // 用户按了返回
+        handlePairPayload(contents)
+    }
+    // 系统相机扫到 hfx://pair 会唤起本 App（见 AndroidManifest 的 hfx scheme）：
+    // 那边由 Activity 塞进 QrIntents.pending，这里轮询取走 —— 平凡但可靠，
+    // 不用为「界面已经画好了才来的 intent」再搭一套事件总线。
+    LaunchedEffect(Unit) {
+        while (true) {
+            QrIntents.pending?.let { raw ->
+                QrIntents.pending = null
+                handlePairPayload(raw)
+            }
+            delay(400)
+        }
+    }
+    val launchQrScanner = {
+        qrScan.launch(
+            ScanOptions().apply {
+                // 用 App 自己的扫码宿主（只多了"把底部提示挪出导航条"这一件事），
+                // 不再直接用库里的 CaptureActivity —— 库的提示被系统导航条盖掉半行。
+                setCaptureActivity(HfxScanActivity::class.java)
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("对准电脑上的二维码")
+                setBeepEnabled(false)
+                // 锁住"进入那一刻"的方向：竖屏点进来扫就是竖屏，横屏点进来还是横屏。
+                // 横竖由谁决定：AndroidManifest 里对 CaptureActivity 的覆盖（库自带那份写死
+                // sensorLandscape，已覆盖成 unspecified）。这行只是把当前方向钉住，
+                // 别改成 false —— 那会跟着传感器自由旋转（12-04 真机踩过：退出后设备留在横屏）。
+                setOrientationLocked(true)
+            },
+        )
+    }
+    // 相机权限自己先问一遍，不交给扫码库去撞。
+    // 实测（12-04）：直接让它去开相机会弹「抱歉，Android 相机出现问题。您可能需要重启设备」
+    // —— 用户只是点了「拒绝」，却被告知设备要重启，这是错的提示。这里先查权限，
+    // 没给就说清楚「没给相机权限」，而且不跳进扫码界面。
+    val qrPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            launchQrScanner()
+        } else {
+            Toast.makeText(activity, "没给相机权限就扫不了码；要去设置里打开才能用", Toast.LENGTH_LONG).show()
+        }
+    }
+    val startQrScan = {
+        if (ContextCompat.checkSelfPermission(activity, android.Manifest.permission.CAMERA)
+            == PackageManager.PERMISSION_GRANTED
+        ) {
+            launchQrScanner()
+        } else {
+            qrPermission.launch(android.Manifest.permission.CAMERA)
+        }
+    }
+
     // 手动输入保存路径：SAF 不让选的目录（存储根、Android/data 等）用这个绕过去
     var pathDialog by remember { mutableStateOf(false) }
 
@@ -363,8 +445,9 @@ fun HfxApp(
     // 设置页的「榨干 IO」点了也弹它。放在这里而不是 HomePage 里，是因为
     // Pager 切到设置页时主页不再处于前台，弹窗挂在主页里会跟着一起"藏起来"。
     var boostVisible by remember { mutableStateOf(false) }
-    // 这次是怎么打开的：设置里特意点进来（true）→ 有 ROOT/Shizuku 就直接开，
-    // 主页自己冒出来（false）→ 只在弹窗里给一颗「一键开启」，不擅自动系统开关
+    // 这次是怎么打开的：设置里特意点进来（true）/ 主页自己冒出来（false）。
+    // 只影响弹窗里那句提示的措辞：两个入口都要用户点「确定」才动系统开关
+    // （判据在 BoostOpenGate 里，见 app/src/test 的 BoostOpenGateTest）
     var boostExplicit by remember { mutableStateOf(false) }
 
     // 选一个目录作为“电脑推送到手机”的保存位置
@@ -774,6 +857,7 @@ fun HfxApp(
                         onToggleChannel = ::toggleChannel,
                         onOpenNumber = { spec -> numberDialog = spec },
                         onSpeedLimit = ::applySpeedLimit,
+                        onScanQr = startQrScan,
                     )
                     else -> SettingsPage(
                         activity = activity,
@@ -998,6 +1082,7 @@ private fun ConnectionsPage(
     onToggleChannel: (String, Boolean) -> Unit,
     onOpenNumber: (NumberDialogSpec) -> Unit,
     onSpeedLimit: (Int) -> Unit,
+    onScanQr: () -> Unit,
 ) {
     val usb = interfaces.filter { it.name.startsWith("USB_ADB") }
     val wlan = interfaces.filter { !it.name.startsWith("USB_ADB") }
@@ -1010,6 +1095,18 @@ private fun ConnectionsPage(
     ) {
         item {
             ConnectedComputersCard(state)
+        }
+        // 扫码连接电脑：广播被掐的局域网（公司/学校常见的 AP 隔离、多 VLAN）靠它，
+        // 家庭网也能省掉「在电脑上猜哪台手机」这一步。
+        item {
+            Card {
+                ArrowPreference(
+                    title = "扫码连接电脑",
+                    summary = "电脑上点「扫码连接」出码，用这里扫它",
+                    endActions = { ActionText("扫一扫") },
+                    onClick = onScanQr,
+                )
+            }
         }
         item {
             Card {

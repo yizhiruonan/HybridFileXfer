@@ -26,6 +26,32 @@ public final class HFXLog {
     private HFXLog() {
     }
 
+    /**
+     * 配对/扫码相关日志：**无条件**进 logcat（release 也打），并顺手写进调试文件。
+     *
+     * <p>为什么单独开一条口子：{@link #d} 被 {@code BuildConfig.DEBUG} 挡着，release 包里
+     * 一行都不输出 —— 真机上出了问题，logcat 里什么都看不到。配对与扫码报到都是"看不见的
+     * 拒绝"（对端只看到连接被关掉），没有日志就完全无法定位。tag 固定 {@code HFXPAIR}。
+     */
+    public static void pair(String line) {
+        // try/catch 是必须的：JVM 单测里没有 android.util.Log（调用会抛
+        // "Method i in android.util.Log not mocked"）。日志是诊断用的，
+        // **绝不能**因为写日志把协议流程打断。
+        try {
+            android.util.Log.i("HFXPAIR", line);
+        } catch (Throwable ignored) {
+        }
+        d("PAIR " + line);
+    }
+
+    public static void pair(String line, Throwable e) {
+        try {
+            android.util.Log.i("HFXPAIR", line + " : " + e);
+        } catch (Throwable ignored) {
+        }
+        d("PAIR " + line, e);
+    }
+
     public static void d(String line) {
         if (!BuildConfig.DEBUG) {
             return;
