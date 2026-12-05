@@ -132,6 +132,8 @@ pub fn run_multi(
         std::collections::HashMap::new();
     // 这一轮里已经起过会话线程的设备：再起就只是重连，不再打 info（见下）
     let mut spawned: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // 网络会话被拒过一次之后就别反复重开，等新的扫码报到/配对发起
+    let mut lan_gave_up = false;
     // 被拒过的设备：不再自动重连，直到用户主动发起配对
     let mut blocked = BlockedDevices::default();
 
@@ -145,6 +147,12 @@ pub fn run_multi(
             .collect();
         for serial in finished {
             if let Some((handle, epoch)) = running.remove(&serial) {
+                if serial == LAN_SESSION {
+                    // 网络会话被对端明确拒绝时别每 800ms 重开一条线程：
+                    // 等下一次扫码报到（或用户重新发起配对）再来。
+                    lan_gave_up = handle.join().unwrap_or(false);
+                    continue;
+                }
                 if handle.join().unwrap_or(false) {
                     log::debug(&format!(
                         "{} {}：等用户主动发起配对后才会再连",
@@ -157,7 +165,8 @@ pub fn run_multi(
         }
         let epoch = crate::pairing::wire::pairing_epoch();
 
-        if let Some(adb) = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref()) {
+        let adb_now = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref());
+        if let Some(adb) = &adb_now {
             if let Ok(devices) = adb.list_devices() {
                 let ready = adb::pick_devices(&devices, options.device.as_deref(), limit);
                 for device in ready {
@@ -207,6 +216,38 @@ pub fn run_multi(
                     );
                 }
             }
+        }
+
+        // 网络会话：adb 这条路完全用不上的时候，得有人消费「局域网发现」和
+        // 「扫码报到」进来的直连地址 —— 否则广播被掐的网络里扫码报到成功，电脑却不动。
+        // 只在**一条设备会话都没有**时起，避免和正常的 USB 会话重复连同一台手机。
+        let manual_pending = manual_peers_pending();
+        if manual_pending {
+            lan_gave_up = false;
+        }
+        if running.is_empty() && (adb_now.is_none() || manual_pending) && !lan_gave_up {
+            if !spawned.contains(LAN_SESSION) {
+                spawned.insert(LAN_SESSION.to_string());
+                log::info(tr(
+                    "没有可用的 adb 设备，改用局域网（广播 + 扫码报到）",
+                    "no adb device, using LAN (discovery + QR report)",
+                ));
+            }
+            let mut lan_options = options.clone();
+            lan_options.device = None;
+            let stop_for_lan = Arc::clone(&stop);
+            // run_auto 要的是单设备 sink：把多设备那份包一层，设备名用 LAN_SESSION
+            let sink = {
+                let on_state = Arc::clone(&on_state);
+                Arc::new(move |state: EngineState| on_state(LAN_SESSION, state)) as StateSink
+            };
+            running.insert(
+                LAN_SESSION.to_string(),
+                (
+                    thread::spawn(move || run_auto(&lan_options, &stop_for_lan, &sink)),
+                    epoch,
+                ),
+            );
         }
 
         // 800ms 扫一次 adb：拔插后能更快发现设备（原来 2 秒，插上要等一下才连）
@@ -685,6 +726,9 @@ impl AdbCycle {
     }
 }
 
+/// 「网络会话」在多设备表里的键名：不来自 adb 的那条会话（局域网发现 / 扫码报到）。
+const LAN_SESSION: &str = "__lan__";
+
 /// 返回 `true` = 对端**明确拒绝**了这台设备（PE 2/1/4/7、被吊销、没配对），
 /// 调用方（多设备监督者）据此**不再自动重连**它 —— 见 `BlockedDevices`。
 fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) -> bool {
@@ -807,10 +851,22 @@ fn manual_peers() -> &'static Mutex<Vec<(IpAddr, u16)>> {
 pub fn push_manual_peer(ip: IpAddr, port: u16) {
     if let Ok(mut queue) = manual_peers().lock() {
         if !queue.iter().any(|(qip, qport)| *qip == ip && *qport == port) {
-            log::info(&format!("扫码配对：把 {}:{} 插到直连队列最前面", ip, port));
+            // 注意这里写的是"加入队列"，不是"插到最前面"：实现是 push（FIFO）。
+            // 以前那句日志说"最前面"，和代码不一致，排查时会误以为它跳过了队首。
+            log::info(&format!("扫码配对：{}:{} 加入直连队列", ip, port));
             queue.push((ip, port));
         }
     }
+}
+
+/// 队列里还有没被消费的直连地址吗。
+///
+/// 给多设备监督者用：扫码报到塞进来的地址只有"某个会话线程在跑"时才会被取走，
+/// 而监督者原本只在 adb 看得见设备时才起会话 —— 于是"adb 不可用 / 手机只走 Wi-Fi"
+/// 的时候，报到成功了却没人去连（实测：2026-12-05 04:17，电脑日志停在
+/// 「插到直连队列最前面」，之后再无下文）。
+pub fn manual_peers_pending() -> bool {
+    manual_peers().lock().map(|q| !q.is_empty()).unwrap_or(false)
 }
 
 fn take_manual_peer() -> Option<(IpAddr, u16)> {
@@ -1087,6 +1143,32 @@ mod tests {
     use super::*;
 
     const PAIR_V: i32 = crate::pairing::wire::PAIR_MIN_VERSION;
+
+    /// 直连队列：报到进来的地址要能被 `manual_peers_pending` 看见，重复报到不叠加。
+    ///
+    /// 这条判据被多设备监督者用来决定「要不要起一条网络会话」。之前没有它会出这么个 bug：
+    /// 电脑上没有 adb（或手机只走 Wi-Fi、adb 看不见它）时，扫码报到成功了却没人去连 ——
+    /// 2026-12-05 04:17 实测，日志停在「加入直连队列」之后再无下文。
+    #[test]
+    fn manual_peer_queue_reports_pending_until_taken() {
+        while take_manual_peer().is_some() {}
+        assert!(!manual_peers_pending(), "起手队列应该是空的");
+
+        let ip: IpAddr = "192.168.3.117".parse().unwrap();
+        push_manual_peer(ip, 5740);
+        assert!(manual_peers_pending());
+
+        // 同一台手机重复报到（用户又扫了一次）不该在队列里堆两条
+        push_manual_peer(ip, 5740);
+        assert_eq!(
+            manual_peers().lock().unwrap().len(),
+            1,
+            "同一地址只留一条"
+        );
+
+        assert_eq!(take_manual_peer(), Some((ip, 5740)));
+        assert!(!manual_peers_pending(), "取走之后不该还说有待处理");
+    }
 
     /// 退避序列：1s → 2s → 4s → 8s → 15s 封顶，之后再怎么失败都是 15s。
     ///
