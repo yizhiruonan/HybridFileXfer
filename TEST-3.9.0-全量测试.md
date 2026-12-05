@@ -83,11 +83,14 @@ adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp  ← mDNS 自动发现的
 
 | # | 项 | 命令 | 结果 |
 |---|---|---|---|
-| 1 | Rust 单元 / 集成测试 | `cargo test` | ✅ **204 passed / 0 failed / 1 ignored**（16.36 s） |
+| 1 | Rust 单元 / 集成测试 | `cargo test` | ✅ **209 passed / 0 failed / 1 ignored**（16.39 s，12-05 16:0x） |
 | 2 | Android 单元测试 | `:app:testDebugUnitTest` | ✅ **36 passed / 0 failed**（BUILD SUCCESSFUL 22 s） |
 
 Android 细分：`PairCryptoTest` 8、`PairHandshakeTest` 5、`PairingManagerTest` 2、
 `PairTrustTest` 8、`PairWireTest` 12、`ExampleUnitTest` 1。
+
+Rust 口径：**209** 是补完 `PairingOn` 夹具之后重跑的数（详见 §三·补）。
+打包时那次是 **204**，之后 adb 去重加了 4 个用例到 208，本轮再加 1 个到 209。
 
 ## 二、功能（单设备，本轮实测）
 
@@ -135,7 +138,7 @@ Android 细分：`PairCryptoTest` 8、`PairHandshakeTest` 5、`PairingManagerTes
 
 ### 怎么测（两台设备都在，随时可做）
 
-前提：先把 §三·补 那个红的用例修绿（配对门禁改动没编译验证完）。
+前提：配对门禁已结清（§三·补，`cargo test --lib` 209 全绿），现在可以直接测。
 
 | 步骤 | 做法 | 记录 |
 |---|---|---|
@@ -150,13 +153,20 @@ Android 细分：`PairCryptoTest` 8、`PairHandshakeTest` 5、`PairingManagerTes
   否则只能用 CLI `--pair` 一次性配对，或者干脆用 Redmi K70（它已经配好了）。
 - 用 Redmi K70 那个更省事：它已经配对成功，直接 `secure_pairing = 1` 就能跑。
 
-## 三·补、15:5x 状态：配对门禁改动未验证（**测试当前是红的**）
+## 三·补、16:0x 结清：配对门禁夹具补钉（**已全绿**）
 
 点过「配对手机…」之后，进程内 `pairing::set_enabled(true)` 一直粘着，`gate()` 把它当成
 "本端开着配对"，于是没接配对协议的小米平板被一起拒掉。改法是新增
-`wire::request_user_pairing()`，`gate()` 只认用户显式要求过的配对。
+`wire::request_user_pairing()`，`gate()` 只认用户显式要求过的配对。改动上一轮已落盘并提交，
+测试是红的 —— 本节是结清记录。
 
-改动已落盘，但**编译验证没做完**，`cargo test --lib` 有 5 个会话用例红：
+### 根因：夹具只开了协议层，没说"用户要求配对"
+
+`session::secure_session_e2e` 的 `PairingOn` 夹具（`session.rs` 6388 行）只调
+`set_enabled_for_test(true)`。那只把协议层打开，**没有表达"用户显式要求配对"**，
+所以新 `gate()` 根本没被打开，夹具里的会话走回明文老路，手机侧读不到 PAIR 帧。
+
+原来红的 5 个（留档）：
 
 - `pairing_on_makes_the_whole_session_encrypted`
 - `pairing_mode_stays_on_across_retries`
@@ -164,10 +174,27 @@ Android 细分：`PairCryptoTest` 8、`PairHandshakeTest` 5、`PairingManagerTes
 - `every_channel_header_goes_out_before_the_first_reply`
 - `without_pairing_mode_an_unknown_phone_is_aborted`
 
-原因：`session::secure_session_e2e` 的 `PairingOn` 夹具（`session.rs` ~6388 行）只调
-`set_enabled_for_test(true)`，缺一句 `request_user_pairing()`。⬜ 待修
+### 改法：夹具补两句
 
-**在这个全绿之前，上面 §三 的待测项与发布都要等。**
+| 位置 | 补什么 | 为什么 |
+|---|---|---|
+| `PairingOn::new()` | `crate::pairing::wire::request_user_pairing()`，放在 `set_enabled_for_test(true)` **之前** | 先表达用户意图，再开协议层，顺序与真实路径一致 |
+| `PairingOn` 的 `Drop` | `crate::pairing::wire::reset_user_pairing_for_test()` | `PAIRING_REQUESTED` 是**进程级原子量**，`enabled()` 是**线程局部**，两者要分开还原 |
+
+这些用例都持有 `TEST_SERIAL`，所以「还原」和「下一例进来」之间没有缝隙，不需要额外同步。
+
+### 验证
+
+| 步 | 做法 | 结果 |
+|---|---|---|
+| 1 | 修之前 `cargo test --lib -- pairing` | 125 passed / **4 failed**（上表前四个用例）。单独跑 `every_channel_header_goes_out_before_the_first_reply` 也红 |
+| 2 | 改坏验证：把 `request_user_pairing()` 那行临时删掉 | `every_channel_header_goes_out_before_the_first_reply` 立刻转红；还原后绿 |
+| 3 | 修之后 `cargo test --lib` | ✅ **209 passed / 0 failed / 1 ignored**（16.39 s、16.64 s，两次同一组数） |
+
+209 的口径：上一轮基线 208 + 新增 `wire::tests::enabled_without_user_intent_does_not_gate_old_phones`，
+补夹具没有删改任何既有用例。
+
+**本节结清，§三 的待测项不再被它挡着**；真机验收是另一路，见 §三 第 8、14 项，仍是 ⬜。
 
 ## 四、这轮顺手确认的历史问题
 

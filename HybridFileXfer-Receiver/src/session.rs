@@ -6395,6 +6395,11 @@ mod secure_session_e2e {
                 !crate::pairing::enabled(),
                 "进用例时配对开关就是开着的：有别的用例没还原"
             );
+            // 只打开协议层是不够的：`gate()` 现在只认**用户显式要求过**的配对
+            //（`--pair` / 界面「配对手机…」/ `secure_pairing=1`），免得配完一台就把
+            // 没接配对协议的老设备一起拉黑。用例要模拟的是「用户点了配对手机」，
+            // 所以两个开关都得开，少一个就走回 3.7.x 的明文老路。
+            crate::pairing::wire::request_user_pairing();
             crate::pairing::set_enabled_for_test(true);
             PairingOn
         }
@@ -6403,6 +6408,10 @@ mod secure_session_e2e {
     impl Drop for PairingOn {
         fn drop(&mut self) {
             crate::pairing::set_enabled_for_test(false);
+            // `PAIRING_REQUESTED` 是**进程级**的（不像 `enabled()` 是线程局部），
+            // 漏还原就会让后面并行跑的用例凭空进入配对模式。这些用例都持有
+            // `TEST_SERIAL`，所以「还原」和「下一家用例进来」之间没有缝隙。
+            crate::pairing::wire::reset_user_pairing_for_test();
         }
     }
 
