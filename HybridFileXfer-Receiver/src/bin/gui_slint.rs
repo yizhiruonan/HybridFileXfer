@@ -42,6 +42,9 @@ thread_local! {
     /// 上一次真正应用过的强调色原始值。DWM 对一次改色有时会连发两条消息，
     /// 不去重的话日志里会出现两条一模一样、时间差不到 1 秒的记录，看着像出了两次问题。
     static LAST_ACCENT_RAW: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// 最近一次应用标题栏时界面的明暗。扫码窗口是"按需弹出"的，
+    /// 弹出来那一刻要单独补画一次，得知道当前是深色还是浅色。
+    static LAST_DARK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// 读系统强调色 → 过对比度护栏 → 写进 HfxTheme，并把「原始 → 调整后 → 对比度」写进日志。
@@ -2368,14 +2371,18 @@ fn group_sas(code: &str) -> String {
 // 一样刺眼。所以这张表对着 app.slint 里每个窗口的 background 写 ——
 // HfxTheme.sunken-3 = 浅 #F3F3F3 / 深 #202020，HfxTheme.surface = 浅 #FFFFFF / 深 #2C2C2C。
 // 改那两个 token 的时候必须回来同步这里（这里是 Rust，读不到 Slint 的 token）。
-fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 5] {
+fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 6] {
     // 主窗口正文是 sunken-3（#F3F3F3 / #202020）→ 标题栏用同一个值。
     let sunken = if dark { (0x20, 0x20, 0x20) } else { (0xF3, 0xF3, 0xF3) };
     // 原生对话框：标题栏 #F1F3F9，比主体 #F0F0F0 略偏蓝一档 —— **原生就是这样**，
     // 别"顺手统一"成同色（lead 照原生「删除多个项目」框逐像素量的）。
     let dlg = if dark { (0x2B, 0x2B, 0x2B) } else { (0xF1, 0xF3, 0xF9) };
-    // 发送到手机小窗没跟着改原生风格，正文还是 surface（#FFFFFF / #2C2C2C）。
+    // 发送到手机小窗没跟着改原生风格，正文还是 surface（#FFFFFF / 2C2C2C）。
     let surface = if dark { (0x2C, 0x2C, 0x2C) } else { (0xFF, 0xFF, 0xFF) };
+    // 扫码窗口（用户 12-05：「窗口标题颜色和窗口背景色弄成同色」）：
+    // 它的正文就是 HfxTheme.dlg-bg（#F0F0F0 / #202020），标题栏取同一个值 ——
+    // 和上面那三个"照原生故意差一档"的对话框不同，这一扇用户明确要求同色。
+    let qr = if dark { (0x20, 0x20, 0x20) } else { (0xF0, 0xF0, 0xF0) };
     [
         (WINDOW_TITLE, sunken),
         // 配对窗口 / 取消确认框：原生对话框主体色 dlg-bg
@@ -2383,6 +2390,7 @@ fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 5] {
         ("取消接收", dlg),
         ("取消发送", dlg),
         ("发送到手机", surface),
+        ("扫码连接", qr),
     ]
 }
 
@@ -2390,6 +2398,19 @@ fn window_frames(dark: bool) -> [(&'static str, (u8, u8, u8)); 5] {
 ///
 /// 找不到窗口就安静返回（小窗还没建、或者已经销毁）；
 /// 老系统上 DWM 会拒绝 35 号属性，`set_caption_color` 内部静默跳过 —— 美化失败不该影响开窗。
+/// 只画扫码窗口的标题栏（用户 12-05：标题和正文同色）。
+///
+/// 单独一条而不是复用 `TITLEBAR_APPLY`：那份闭包里抓着主窗口的 weak，
+/// 这里只是"窗口刚显示，补一帧颜色"，不需要惊动整张表。
+fn paint_qr_frame() {
+    let dark = LAST_DARK.with(|c| c.get());
+    let (_, color) = window_frames(dark)
+        .into_iter()
+        .find(|(title, _)| *title == "扫码连接")
+        .unwrap_or(("扫码连接", (0xF0, 0xF0, 0xF0)));
+    paint_window_frame("扫码连接", dark, color);
+}
+
 fn paint_window_frame(title: &str, dark: bool, color: (u8, u8, u8)) {
     let Some(hwnd) = tray_win::find_window_titled(title) else {
         return;
@@ -2595,6 +2616,11 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(win) = qr_weak.upgrade() {
                 fill_qr_window(&win);
                 let _ = win.show();
+                // 标题栏颜色要在**窗口建出来之后**才画得上（DWM 按 hwnd 设）。
+                // 这里是"显示这一刻"，比启动时那次 apply() 晚得多，所以单独补一次；
+                // 再加个 300ms 的补画，防有些机器 show() 之后 hwnd 晚一帧才就绪。
+                paint_qr_frame();
+                slint::Timer::single_shot(Duration::from_millis(300), paint_qr_frame);
                 log::info("扫码连接：已出码，等手机扫码报到（5 分钟内有效，一次性）");
             }
         }
@@ -2947,6 +2973,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let apply = move || {
             if let Some(ui) = weak.upgrade() {
                 let dark = ui.global::<HfxTheme>().get_dark();
+                LAST_DARK.with(|c| c.set(dark));
                 for (title, color) in window_frames(dark) {
                     paint_window_frame(title, dark, color);
                 }
