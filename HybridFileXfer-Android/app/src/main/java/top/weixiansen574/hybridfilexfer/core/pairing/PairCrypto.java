@@ -39,6 +39,9 @@ public final class PairCrypto {
     private static final byte[] INFO_SAS = ascii("hfx-pair-v1 sas");
     private static final byte[] INFO_NPREFIX_C2S = ascii("hfx-pair-v1 nprefix c2s");
     private static final byte[] INFO_NPREFIX_S2C = ascii("hfx-pair-v1 nprefix s2c");
+    /** 通道索引的 info 前缀（§5.13.7 表的最后两行）。 */
+    private static final byte[] INFO_CID = ascii("hfx-cid");
+    private static final byte[] INFO_CH = ascii("hfx-ch");
 
     /** P-256 未压缩点长度，和 PairWire.PUBKEY_LEN 必须是同一个数。 */
     public static final int PUBKEY_LEN = PairWire.PUBKEY_LEN;
@@ -152,6 +155,66 @@ public final class PairCrypto {
             sb.append('0');
         }
         return sb.append(digits).toString();
+    }
+
+    // ---- 通道密钥（记录层用，§5.13.7 表最后两行） ----
+
+    /**
+     * 通道密钥：HKDF-Expand(prk, "hfx-ch" ‖ cid ‖ u16 name_len ‖ name ‖ csalt, 32)。
+     *
+     * <p>{@code csalt} 必须由调用方为**每条连接**现抽（16 字节），不能省成可选参数：
+     * 通道会被重建（取消后电脑重连一批），密钥若只由 (prk, cid, 名字) 决定，
+     * 重建后就是「同一把密钥 + 计数器归零」= AES-GCM 的 nonce 复用（IS-5）。
+     */
+    public static byte[] channelKey(byte[] prk, int cid, byte[] name, byte[] csalt)
+            throws GeneralSecurityException, PairException {
+        if (cid < 0 || cid > 0xFE) {
+            throw PairException.badRecord("通道号越界：" + cid);
+        }
+        if (csalt == null || csalt.length != PairHeader.CSALT_LEN) {
+            throw PairException.badRecord("通道盐长度应为 " + PairHeader.CSALT_LEN
+                    + "，实际 " + (csalt == null ? -1 : csalt.length));
+        }
+        byte[] info = channelInfo(INFO_CH, cid, name, csalt);
+        return expand(prk, info, 32);
+    }
+
+    /**
+     * 通道索引 kcommit：HKDF-Expand(prk, "hfx-cid" ‖ cid ‖ u16 name_len ‖ name, 8)。
+     *
+     * <p>它**不是密钥**（随 HFXT 报头明文传输），只让手机不必等 100ms 就能判断这条连接
+     * 属于哪条通道；真正的认证是随后记录层能不能解开。所以这里不含 csalt ——
+     * 盐每条连接都变，放进来就再也匹配不上了。
+     */
+    public static byte[] kcommit(byte[] prk, int cid, byte[] name)
+            throws GeneralSecurityException, PairException {
+        if (cid < 0 || cid > 0xFE) {
+            throw PairException.badRecord("通道号越界：" + cid);
+        }
+        return expand(prk, channelInfo(INFO_CID, cid, name, null), 8);
+    }
+
+    /** info = 前缀 ‖ u8 cid ‖ u16 name_len ‖ name ‖ [csalt]；长度前缀是大端，与电脑侧一致。 */
+    private static byte[] channelInfo(byte[] prefix, int cid, byte[] name, byte[] csalt)
+            throws PairException {
+        byte[] safeName = name == null ? new byte[0] : name;
+        if (safeName.length > 0xFFFF) {
+            throw PairException.badRecord("通道名过长：" + safeName.length);
+        }
+        int extra = csalt == null ? 0 : csalt.length;
+        byte[] info = new byte[prefix.length + 1 + 2 + safeName.length + extra];
+        int at = 0;
+        System.arraycopy(prefix, 0, info, at, prefix.length);
+        at += prefix.length;
+        info[at++] = (byte) cid;
+        info[at++] = (byte) ((safeName.length >>> 8) & 0xff);
+        info[at++] = (byte) (safeName.length & 0xff);
+        System.arraycopy(safeName, 0, info, at, safeName.length);
+        at += safeName.length;
+        if (extra > 0) {
+            System.arraycopy(csalt, 0, info, at, extra);
+        }
+        return info;
     }
 
     // ---- P-256 ECDH ----
