@@ -269,6 +269,33 @@ public class PairSecureBindingTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void secureChannelsOnSameSubnetAreMatchedByCidNotArrivalOrder() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel server = ServerSocketChannel.open()) {
+            server.bind(new InetSocketAddress(loopback, 0));
+            try (ServerListener listener = new ServerListener(server);
+                 SocketChannel first = SocketChannel.open(server.getLocalAddress());
+                 SocketChannel second = SocketChannel.open(server.getLocalAddress())) {
+                listener.wantBoundTransfers(2);
+                PairHeader cid1 = header(1, (byte) 1, 2, PairCrypto.kcommit(hex(PRK), 1, NAME));
+                PairHeader cid0 = header(0, (byte) 2, 1, PairCrypto.kcommit(hex(PRK), 0, NAME));
+                new ChannelOutputStream(first).write(cid1.encode());
+                new ChannelOutputStream(second).write(cid0.encode());
+                ServerListener.SecureTransfer zero = listener.takeSecureTransferFor(loopback, 0, 1000);
+                assertNotNull(zero);
+                try (SocketChannel zeroSocket = zero.socket) {
+                    assertArrayEquals(cid0.encode(), zero.header);
+                    ServerListener.SecureTransfer one = listener.takeSecureTransferFor(loopback, 1, 1000);
+                    assertNotNull(one);
+                    try (SocketChannel oneSocket = one.socket) {
+                        assertArrayEquals(cid1.encode(), one.header);
+                    }
+                }
+            }
+        }
+    }
+
     // ---- 小工具 ----
 
     private static PairHeader header(int cid, byte fillSalt, long connSeq, byte[] kcommit)

@@ -135,6 +135,7 @@ public class HFXServer extends HFXService {
      * 完全一样地各走各的，一个假对象迟早会让人以为"已经包过了"。
      */
     private volatile PairChannelRegistry recordRegistry;
+    private final java.util.Map<String, Integer> secureChannelIds = new java.util.concurrent.ConcurrentHashMap<>();
 
     private final int id = NEXT_ID.getAndIncrement();
     private volatile String displayName = "";
@@ -500,7 +501,7 @@ public class HFXServer extends HFXService {
                     if (left > 0) {
                         if (recordRegistry != null) {
                             ServerListener.SecureTransfer transfer =
-                                    listener.takeSecureTransferFor(interfaceList.get(i).address, left);
+                                    listener.takeSecureTransferFor(interfaceList.get(i).address, i, left);
                             if (transfer != null) {
                                 socket = transfer.socket;
                                 pairHeader = transfer.header;
@@ -1006,6 +1007,9 @@ public class HFXServer extends HFXService {
                 if (connection.channel != null && connection.channel.isOpen()
                         && !connection.isCancelled()) {
                     live.add(connection);
+                } else if (recordRegistry != null) {
+                    Integer cid = secureChannelIds.remove(connection.iName);
+                    if (cid != null) recordRegistry.close(cid);
                 }
             }
         }
@@ -1036,6 +1040,7 @@ public class HFXServer extends HFXService {
         try {
             PairHeader parsed = PairHeader.parse(header);
             PairChannel channel = registry.open(parsed, name.getBytes(StandardCharsets.UTF_8));
+            secureChannelIds.put(name, parsed.cid);
             return new DataByteChannel(channel.wrap(socket));
         } catch (PairException e) {
             // kcommit 对不上 / 盐重复 / conn_seq 不递增 / cid 已在用：报头自称的身份不可信。
@@ -1117,7 +1122,9 @@ public class HFXServer extends HFXService {
         if (current == null) {
             return;
         }
-        current.wantTransfers(getTransferCount());
+        int count = getTransferCount();
+        current.wantTransfers(count);
+        if (isRecordLayerActive()) current.wantBoundTransfers(count);
     }
 
     /**
@@ -1150,40 +1157,42 @@ public class HFXServer extends HFXService {
             throw new IOException("control channel is not connected");
         }
         SocketChannel socketChannel = channel.getSocketChannel();
+        short opcode;
         if (socketChannel == null) {
-            return channel.readShort();
-        }
-        ByteBuffer buffer = ByteBuffer.allocate(2);
-        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
-        socketChannel.configureBlocking(false);
-        try {
-            while (true) {
-                int read = socketChannel.read(buffer);
-                if (read < 0) {
-                    throw new EOFException("control channel closed by peer");
-                }
-                if (buffer.position() >= 2) {
-                    break;
-                }
-                if (System.currentTimeMillis() >= deadline) {
-                    return CONTROL_TIMEOUT;
-                }
-                try {
-                    Thread.sleep(15);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new IOException("interrupted while waiting for control frame", e);
-                }
-            }
-        } finally {
+            opcode = channel.readShort();
+        } else {
+            ByteBuffer buffer = ByteBuffer.allocate(2);
+            long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+            socketChannel.configureBlocking(false);
             try {
-                socketChannel.configureBlocking(true);
-            } catch (IOException ignored) {
-                // 通道已经断了，下一轮读会报出来
+                while (true) {
+                    int read = socketChannel.read(buffer);
+                    if (read < 0) {
+                        throw new EOFException("control channel closed by peer");
+                    }
+                    if (buffer.position() >= 2) {
+                        break;
+                    }
+                    if (System.currentTimeMillis() >= deadline) {
+                        return CONTROL_TIMEOUT;
+                    }
+                    try {
+                        Thread.sleep(15);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        throw new IOException("interrupted while waiting for control frame", e);
+                    }
+                }
+            } finally {
+                try {
+                    socketChannel.configureBlocking(true);
+                } catch (IOException ignored) {
+                    // 通道已经断了，下一轮读会报出来
+                }
             }
+            buffer.flip();
+            opcode = buffer.getShort();
         }
-        buffer.flip();
-        short opcode = buffer.getShort();
         // 载荷必须在同一个锁里读掉：松手让界面线程去读，帧流立刻错位
         if (opcode == ControllerIdentifiers.REBUILD_REQ) {
             stashRebuildName(channel.readUTF());
@@ -1208,10 +1217,7 @@ public class HFXServer extends HFXService {
                 && opcode != ControllerIdentifiers.CANCEL
                 && opcode != ControllerIdentifiers.CANCEL_DISCARD
                 && opcode != ControllerIdentifiers.SPEED_LIMIT) {
-            // 帧流错位排查用：把原始两字节打出来（正常帧不会走到这里）
-            top.weixiansen574.hybridfilexfer.core.HFXLog.d(String.format(
-                    "readControlOpcode: unexpected %d bytes=%02x %02x",
-                    (int) opcode, buffer.get(0), buffer.get(1)));
+            HFXLog.d("readControlOpcode: unexpected " + opcode);
         }
         return opcode;
     }

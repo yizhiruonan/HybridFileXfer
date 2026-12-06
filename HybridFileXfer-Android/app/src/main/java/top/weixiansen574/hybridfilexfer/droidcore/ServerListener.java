@@ -107,6 +107,7 @@ public class ServerListener implements AutoCloseable {
     private final ByteBuffer headerBuffer = ByteBuffer.allocate(PairHeader.LEN);
     /** 已登记的"有人在等加密通道"的条数（见 {@link #wantBoundTransfers(int)}）。 */
     private int boundTransfersWanted = 0;
+    private final ArrayDeque<SecureTransfer> spareBoundTransfers = new ArrayDeque<>();
 
     /**
      * 304：取消后重建时，已经接入但还没被会话领走的传输通道。
@@ -165,6 +166,9 @@ public class ServerListener implements AutoCloseable {
                 return new PendingControl(socket, takeHeader());
             }
             // 304：有会话在等重建的传输通道时，安静连接先存着，别当成残留关掉
+            if (kind == KIND_TRANSFER_BOUND && stashBoundTransfer(socket, takeBoundHeader())) {
+                continue;
+            }
             if (kind == KIND_TRANSFER && stashTransfer(socket)) {
                 continue;
             }
@@ -272,7 +276,7 @@ public class ServerListener implements AutoCloseable {
      * 连 192.168.3.117 时源地址一定在 192.168.3.0/24。对不上的先存起来，留给下一轮再取。
      */
     public SocketChannel takeTransferFor(java.net.InetAddress wanted, long timeoutMs) throws IOException {
-        SecureTransfer transfer = takeFor(wanted, timeoutMs, false);
+        SecureTransfer transfer = takeFor(wanted, timeoutMs, false, -1);
         return transfer == null ? null : transfer.socket;
     }
 
@@ -287,7 +291,12 @@ public class ServerListener implements AutoCloseable {
      */
     public SecureTransfer takeSecureTransferFor(java.net.InetAddress wanted, long timeoutMs)
             throws IOException {
-        return takeFor(wanted, timeoutMs, true);
+        return takeSecureTransferFor(wanted, -1, timeoutMs);
+    }
+
+    public SecureTransfer takeSecureTransferFor(java.net.InetAddress wanted, int cid, long timeoutMs)
+            throws IOException {
+        return takeFor(wanted, timeoutMs, true, cid);
     }
 
     /**
@@ -295,13 +304,28 @@ public class ServerListener implements AutoCloseable {
      * 电脑端是先连通道、再发 REBUILD_REQ 告诉我们是哪一条）。
      */
     public SecureTransfer takeSecureTransfer(long timeoutMs) throws IOException {
-        return takeFor(null, timeoutMs, true);
+        long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
+        do {
+            SecureTransfer transfer = takeStashedBound(null, -1);
+            if (transfer != null) return transfer;
+            try {
+                Thread.sleep(ACCEPT_POLL_MS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException("interrupted while waiting for a secure transfer", e);
+            }
+        } while (System.currentTimeMillis() < deadline);
+        return null;
     }
 
-    private SecureTransfer takeFor(java.net.InetAddress wanted, long timeoutMs, boolean boundWanted)
+    private SecureTransfer takeFor(java.net.InetAddress wanted, long timeoutMs, boolean boundWanted, int cid)
             throws IOException {
         long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
         while (System.currentTimeMillis() < deadline) {
+            if (boundWanted) {
+                SecureTransfer cached = takeStashedBound(wanted, cid);
+                if (cached != null) return cached;
+            }
             SocketChannel stashedSocket = takeStashed(wanted);
             if (stashedSocket != null) {
                 if (boundWanted) {
@@ -342,12 +366,11 @@ public class ServerListener implements AutoCloseable {
                     closeQuietly(socket);
                     continue;
                 }
-                if (sameSubnet(socket, wanted)) {
-                    return new SecureTransfer(socket, header);
+                SecureTransfer transfer = new SecureTransfer(socket, header);
+                if (matchesBound(transfer, wanted, cid)) {
+                    return transfer;
                 }
-                // 报头已经读掉了，这条连接只能留给**同一个 cid 的网卡**用；
-                // 网段对不上就关掉 —— 塞进 spareTransfers 会让下一轮取到一条报头已丢的连接。
-                closeQuietly(socket);
+                if (!stashBoundTransfer(socket, header)) closeQuietly(socket);
                 continue;
             }
             if (kind == KIND_CONTROL) {
@@ -362,6 +385,28 @@ public class ServerListener implements AutoCloseable {
             closeQuietly(socket);
         }
         return null;
+    }
+
+    private static boolean matchesBound(SecureTransfer transfer, java.net.InetAddress wanted, int cid) {
+        return (cid < 0 || (transfer.header[4] & 0xff) == cid) && sameSubnet(transfer.socket, wanted);
+    }
+
+    private synchronized SecureTransfer takeStashedBound(java.net.InetAddress wanted, int cid) {
+        java.util.Iterator<SecureTransfer> it = spareBoundTransfers.iterator();
+        while (it.hasNext()) {
+            SecureTransfer transfer = it.next();
+            if (matchesBound(transfer, wanted, cid)) {
+                it.remove();
+                return transfer;
+            }
+        }
+        return null;
+    }
+
+    private synchronized boolean stashBoundTransfer(SocketChannel socket, byte[] header) {
+        if (boundTransfersWanted <= 0 || spareBoundTransfers.size() >= MAX_SPARE) return false;
+        spareBoundTransfers.addLast(new SecureTransfer(socket, header));
+        return true;
     }
 
     /** 从待领队列里挑一条和 wanted 同网段的 */
@@ -418,6 +463,7 @@ public class ServerListener implements AutoCloseable {
             closeQuietly(pending.socket);
         }
         synchronized (this) {
+            endWantBoundTransfers();
             transfersWanted = 0;
             SocketChannel socket;
             while ((socket = spareTransfers.pollFirst()) != null) {
@@ -457,6 +503,8 @@ public class ServerListener implements AutoCloseable {
     /** 本轮结束：撤销挂号，HFXT 连接重新按"坏连接"处理。 */
     public synchronized void endWantBoundTransfers() {
         boundTransfersWanted = 0;
+        SecureTransfer transfer;
+        while ((transfer = spareBoundTransfers.pollFirst()) != null) closeQuietly(transfer.socket);
     }
 
     private SocketChannel accept(long deadline) throws IOException {
