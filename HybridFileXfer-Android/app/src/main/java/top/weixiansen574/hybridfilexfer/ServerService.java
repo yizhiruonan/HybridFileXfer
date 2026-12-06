@@ -1336,7 +1336,7 @@ public class ServerService extends Service implements ServiceConnection {
                     continue;
                 }
                 HFXServer server = new HFXServer(ioService);
-                HandshakeGuard guard = new HandshakeGuard(server, control.socket);
+                HandshakeGuard guard = new HandshakeGuard(server, control.socket, pairing);
                 boolean connected;
                 try {
                     connected = server.startServer(listener, control, interfaces, localBufferCount,
@@ -1789,10 +1789,10 @@ public class ServerService extends Service implements ServiceConnection {
         private final SocketChannel control;
         private final AtomicBoolean done = new AtomicBoolean(false);
 
-        HandshakeGuard(HFXServer server, SocketChannel control) {
+        HandshakeGuard(HFXServer server, SocketChannel control, PairSession pairing) {
             this.server = server;
             this.control = control;
-            mainHandler.postDelayed(this, 20000);
+            mainHandler.postDelayed(this, PairSession.handshakeGuardTimeoutMs(pairing != null));
         }
 
         @Override

@@ -41,6 +41,12 @@ public class PairSession {
      * 让后来真正想连的电脑一直被 PE_BUSY 拒掉。
      */
     private static final int UI_CONFIRM_MS = 60_000;
+    private static final int BASE_HANDSHAKE_GUARD_MS = 20_000;
+
+    /** 配对需要给用户核对六位码留时间，普通握手保持原有的兜底时限。 */
+    public static long handshakeGuardTimeoutMs(boolean pairingEnabled) {
+        return BASE_HANDSHAKE_GUARD_MS + (pairingEnabled ? UI_CONFIRM_MS : 0);
+    }
 
     private final PairIdentity identity;
     private final PairTrustStore trust;
