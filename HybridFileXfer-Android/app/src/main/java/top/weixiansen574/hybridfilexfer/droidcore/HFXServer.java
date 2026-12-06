@@ -348,6 +348,8 @@ public class HFXServer extends HFXService {
                 ctChannel = new DataByteChannel(ctrlChannel.wrap(control.socket));
                 // 换了一条通道就得重设读上限：包装层是新对象，老的 30 秒不会跟过来
                 ctChannel.setReadTimeout(30000);
+                // 握手后的心跳、暂停同步和重建必须继续使用加密包装，而不是原始 socket。
+                this.ctChannel = ctChannel;
                 top.weixiansen574.hybridfilexfer.core.HFXLog.d("控制通道已加密（AES-256-GCM，cid=0xFF）");
             }
             // 版本判定之后的那一半握手搬到 finishHandshake：逻辑一字未改，只是位置变了。

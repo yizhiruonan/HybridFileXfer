@@ -44,6 +44,17 @@ public class PairWiringGuardTest {
             {"core/pairing/UiPairingConfirmer.java", "正在等待用户确认配对"},
     };
 
+    @Test
+    public void encryptedControlRemainsActiveAfterHandshake() throws IOException {
+        File file = new File("src/main/java/top/weixiansen574/hybridfilexfer/droidcore/HFXServer.java");
+        String source = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+        int wrap = source.indexOf("ctrlChannel.wrap(control.socket)");
+        int publish = source.indexOf("this.ctChannel = ctChannel;", wrap);
+        int finish = source.indexOf("Tail tail = finishHandshake", wrap);
+        assertTrue("加密包装必须在握手完成前交给后续会话使用",
+                wrap >= 0 && publish > wrap && finish > publish);
+    }
+
     /**
      * 单元测试的工作目录是 app 模块目录，主源码在 src/main/java 下。
      * 找不到源码就直接红：这个用例的意义就在于"真的看了那个文件"。
