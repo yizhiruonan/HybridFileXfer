@@ -244,6 +244,31 @@ public class PairSecureBindingTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void classifierLeavesCoalescedControlVersionUnread() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel server = ServerSocketChannel.open()) {
+            server.bind(new InetSocketAddress(loopback, 0));
+            try (ServerListener listener = new ServerListener(server);
+                 SocketChannel client = SocketChannel.open(server.getLocalAddress())) {
+                byte[] header = ascii("HFXC");
+                byte[] version = ByteBuffer.allocate(4).putInt(319).array();
+                new ChannelOutputStream(client).write(ByteBuffer.allocate(8)
+                        .put(header).put(version).array());
+                client.shutdownOutput();
+
+                ServerListener.PendingControl control = listener.nextControl(1500);
+                assertNotNull(control);
+                try (SocketChannel accepted = control.socket) {
+                    assertArrayEquals(header, control.header);
+                    byte[] unread = new byte[4];
+                    readFully(accepted, unread);
+                    assertArrayEquals("分类器不能消费与 HFXC 一起到达的版本字段", version, unread);
+                }
+            }
+        }
+    }
+
     // ---- 小工具 ----
 
     private static PairHeader header(int cid, byte fillSalt, long connSeq, byte[] kcommit)

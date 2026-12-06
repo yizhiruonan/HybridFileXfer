@@ -501,7 +501,7 @@ public class ServerListener implements AutoCloseable {
         socket.configureBlocking(false);
         try {
             // 阶段 1：先凑齐 4 字节，看清是谁先说话（HFXC / HFXT / 别的）。
-            closed = fill(socket, 4, 0, quietDeadline, headerDeadline, lastRead);
+            closed = fill(socket, 4, quietDeadline, headerDeadline, lastRead);
             if (!closed && PairHeader.classify(headerBuffer.array(), headerBuffer.position(), boundWanted)
                     == PairHeader.VERDICT_HFXT_PARTIAL) {
                 // 阶段 2：HFXT 的报头是 33 字节，必须一次读齐再交给会话层。
@@ -510,7 +510,7 @@ public class ServerListener implements AutoCloseable {
                 //
                 // 且这段计时必须沿用上面那套 HEADER_COMPLETE_MS / HEADER_STALL_MS：
                 // 报头比 4 字节长得多，退回单一 100ms 就会把"慢一点的正常连接"判成坏连接。
-                closed = fill(socket, PairHeader.LEN, 4, quietDeadline, headerDeadline, lastRead);
+                closed = fill(socket, PairHeader.LEN, quietDeadline, headerDeadline, lastRead);
             }
         } finally {
             try {
@@ -544,7 +544,7 @@ public class ServerListener implements AutoCloseable {
     }
 
     /**
-     * 非阻塞地把 socket 读到 {@code target} 个字节为止（{@code alreadyHave} 是阶段 1 已有的字节数）。
+     * 非阻塞地把 socket 读到 {@code target} 个字节为止，不消费下一个协议字段。
      *
      * <p>两套 deadline 的语义与原实现一致：一个字节都没来时只看 {@code quietDeadline}；
      * 已经开始来了就只要"还在陆续到达"就一直等，最多 {@code headerDeadline}。
@@ -554,11 +554,11 @@ public class ServerListener implements AutoCloseable {
      *
      * @return true 表示对端先关了连接
      */
-    private boolean fill(SocketChannel socket, int target, int alreadyHave,
+    private boolean fill(SocketChannel socket, int target,
                          long quietDeadline, long headerDeadline, long[] lastRead) throws IOException {
         while (headerBuffer.position() < target) {
             long now = System.currentTimeMillis();
-            if (headerBuffer.position() == alreadyHave) {
+            if (headerBuffer.position() == 0) {
                 if (now >= quietDeadline) {
                     break;
                 }
@@ -569,9 +569,14 @@ public class ServerListener implements AutoCloseable {
             }
             int read;
             try {
+                // SocketChannel.read 依赖 limit，而不是上面的循环条件。
+                // HFXC/版本或 HFXT/首条记录同包到达时，必须留住后续字节。
+                headerBuffer.limit(target);
                 read = socket.read(headerBuffer);
             } catch (IOException e) {
                 read = -1;
+            } finally {
+                headerBuffer.limit(headerBuffer.capacity());
             }
             if (read == -1) {
                 return true;
