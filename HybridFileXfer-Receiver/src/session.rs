@@ -657,13 +657,20 @@ impl Session {
         w.write_all(proto::CLIENT_HEADER)?;
         proto::write_i32(&mut w, proto::VERSION_CODE)?;
         if !proto::read_bool(&mut reader)? {
+            // 手机明确回了「版本不对」+ 它自己的版本号。这是**能力事实**，不是配对问题：
+            // 以前这句话在引擎里会掉进「连撞三次就停手」那条兜底，被报成
+            // 「手机没有开启「配对与加密」」并记进 BlockedDevices —— 用户照那句提示去点
+            // 手机上的配对开关，点一万次也不会变好（2026-12-06 现场：3.9.1 的 APK 仍是
+            // 协议 309，而电脑接收器是 319）。
+            //
+            // 现在文案直接带上两个数字（「电脑 319 / 手机 309」），并说明两端必须同批发布：
+            // 用户看到谁高谁低，就知道该换哪一端。kind 仍是 InvalidData —— 版本帧是
+            // **读成功**了、值不对，不是网络断了，这一点让 is_protocol_version_mismatch
+            // 能把它和「抖动」、「配对被拒」彻底分开。
             let remote = proto::read_i32(&mut reader).unwrap_or(0);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "protocol version mismatch: local {} remote {}",
-                    proto::VERSION_CODE, remote
-                ),
+                crate::pairing::wire::protocol_version_mismatch_message(proto::VERSION_CODE, remote),
             ));
         }
         // ---- 安全配对（PAIR）：版本判定之后、308 限速帧之前 ----

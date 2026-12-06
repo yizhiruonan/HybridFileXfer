@@ -24,6 +24,7 @@ import top.weixiansen574.hybridfilexfer.ServerService;
 import top.weixiansen574.hybridfilexfer.aidl.IIOService;
 import top.weixiansen574.hybridfilexfer.core.ControllerIdentifiers;
 import top.weixiansen574.hybridfilexfer.core.FileBlock;
+import top.weixiansen574.hybridfilexfer.core.HFXLog;
 import top.weixiansen574.hybridfilexfer.core.HFXService;
 import top.weixiansen574.hybridfilexfer.core.ReadFileCall;
 import top.weixiansen574.hybridfilexfer.core.ResumeJournal;
@@ -281,6 +282,13 @@ public class HFXServer extends HFXService {
             //版本判断
             int versionCode = ctChannel.readInt();
             if (versionCode != HFXServer.VERSION_CODE) {
+                // 这条必须留下能看见的一行：版本不符的现场表现与「配对开关不一致」一模一样
+                // （连上了、说了几句、被关掉），而两边能做的事完全不同 —— 版本不符只能换
+                // 发布版本。以前这里一声不响，用户在电脑端也只看到一句被折错的提示。
+                // HFXLog.pair() 在 release 包里也打（tag HFXPAIR），真机 logcat 就能读到。
+                HFXLog.pair("协议版本不一致：手机 " + HFXServer.VERSION_CODE
+                        + " / 电脑 " + versionCode
+                        + "，两端必须使用同一协议版本（请把 App 与电脑接收器换成同批发布）");
                 //返回当前服务端版本信息
                 ctChannel.writeBoolean(false);//版本未正确匹配
                 ctChannel.writeInt(HFXServer.VERSION_CODE);

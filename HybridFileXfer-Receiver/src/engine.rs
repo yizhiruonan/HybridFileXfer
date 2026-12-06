@@ -422,6 +422,10 @@ fn gives_up_after_handshake_fails(fails: u32, err: &std::io::Error) -> bool {
     fails >= HANDSHAKE_FAIL_LIMIT
         && crate::pairing::enabled()
         && !crate::pairing::wire::is_peer_pairing_unavailable(err)
+        // 版本不符与配对开关毫无关系，但它**看起来**一样：都是「连上了、说了几句、被关掉」。
+        // 上面 attempt() 已经提前把它分流出去了，这里再挡一道 —— 将来若有别的路径
+        // 漏进来，用户也不会看到那句把人引向错方向的「手机没有开启配对」。
+        && !crate::pairing::wire::is_protocol_version_mismatch(err)
 }
 
 /// 被手机明确拒绝时，日志抬头的第一句。
@@ -750,6 +754,27 @@ impl AdbCycle {
                     return Attempt::Ran;
                 }
                 Err(e) => {
+                    // ---- 版本不符：照实说「电脑 319 / 手机 309」，别折成配对问题 ----
+                    //
+                    // 这条必须排在 is_permanent_refusal 之前、并且**当场 return**：
+                    // 以前它落到下面那本 handshake_fails 台账里，连撞三次就被
+                    // gives_up_after_handshake_fails 收走，报成「手机没有开启「配对与加密」」
+                    // 并 Attempt::Blocked → BlockedDevices 按串号拉黑。用户照那句话去点手机
+                    // 上的配对开关，点一万次也不会变好：真正要做的只有换掉其中一端。
+                    //
+                    // 处置：原样把两个数字给界面（Retrying = 出错但还在重试），
+                    // 不计入 PAIR 叫停台账，也不 Blocked（换 APK 就能连上，不是被拒绝）。
+                    if crate::pairing::wire::is_protocol_version_mismatch(&e) {
+                        let message = e.to_string();
+                        // 同一个原因只打一次日志：这条会按退避一直重试，别把它刷成瀑布。
+                        if self.last_fail_reason.as_deref() != Some(message.as_str()) {
+                            log::warn(&format!("{}（{}）", message, device.serial));
+                            self.last_fail_reason = Some(message.clone());
+                            self.last_fail_log = Instant::now();
+                        }
+                        on_state(EngineState::Retrying(message));
+                        return Attempt::Retry;
+                    }
                     // 被手机明确拒了（没配对/被吊销）：再试一万次也是同一句话，
                     // 3000ms 那圈重试立刻退出，把话留给界面（日志留技术版，含 PE 码）。
                     if is_permanent_refusal(&e) {
@@ -1086,6 +1111,11 @@ fn try_connect(
                 on_state(EngineState::Blocked(blocked_message(&e)));
                 return DiscoveryAttempt::Blocked;
             }
+            // 版本不符在发现路径上也要留下能读的一行（这条平时只记 debug，
+            // 真机上出问题时 logcat/日志里得有「电脑 319 / 手机 309」这个事实）。
+            if crate::pairing::wire::is_protocol_version_mismatch(&e) {
+                log::warn(&e.to_string());
+            }
             // 连不上：按退避等（1s → 2s → … → 15s），别 1 Hz 刷同一句话
             log::debug(&format!("connect to discovered peer: {}", e));
             sleep_unless_stopped(stop, backoff.next_delay());
@@ -1116,6 +1146,17 @@ fn run_ip(ip: IpAddr, options: &EngineOptions, stop: &Arc<AtomicBool>, on_state:
                 }
             }
             Err(e) => {
+                // 版本不符：界面上要看到「电脑 319 / 手机 309」这句原文。
+                // 这条和配对开关无关，所以既不算「被拒」，也不停手 —— 换掉一端就好。
+                if crate::pairing::wire::is_protocol_version_mismatch(&e) {
+                    let message = e.to_string();
+                    log::warn(&format!("{} {}: {}", tr("连接", "connecting"), ip, message));
+                    on_state(EngineState::Retrying(message));
+                    if !sleep_unless_stopped(stop, Duration::from_secs(3)) {
+                        break;
+                    }
+                    continue;
+                }
                 // 手机明确拒绝（没配对/被吊销）：3 秒一拍的自动重连到此为止。
                 // 日志留技术版（io::Error 里带着 PE 码），界面只给人话。
                 if is_permanent_refusal(&e) {
@@ -1466,6 +1507,67 @@ mod tests {
         // 对照：真·对端拒绝（未配对/被吊销/用户取消）仍然要停手。
         let refused = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "未完成配对");
         assert!(is_permanent_refusal(&refused));
+    }
+
+    // ---- 版本不符：不许折成「手机没有开启配对与加密」（2026-12-06 现场） ----
+    //
+    // 事故链条是这样的：3.9.1 的 APK 协议 309 / 电脑 319 → 手机回「版本不对」→
+    // session 报 InvalidData → engine 把它记进 handshake_fails → 连撞三次 →
+    // gives_up_after_handshake_fails 返回 true → 界面显示 pairing_off_message()
+    // （「手机没有开启「配对与加密」，请先在手机上打开这个开关」）+ Attempt::Blocked
+    // → BlockedDevices 按串号拉黑。用户照着那句话去点手机开关，点一万次也不会好。
+
+    /// 版本不符**不是**永久拒绝：它既不该被 Blocked，也不该进 BlockedDevices。
+    ///
+    /// 换掉一端就能连上，所以它是「出错但还能重试」；一旦被拉黑，用户换完 APK
+    /// 还得重启电脑端才认 —— 那等于把一次可修的版本错配变成一次事故。
+    #[test]
+    fn protocol_version_mismatch_is_not_a_permanent_refusal() {
+        let mismatch = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            crate::pairing::wire::protocol_version_mismatch_message(319, 309),
+        );
+        assert!(crate::pairing::wire::is_protocol_version_mismatch(&mismatch));
+        assert!(
+            !is_permanent_refusal(&mismatch),
+            "版本不符被当成了永久拒绝（会按串号拉黑，换完 APK 也要重启）：{mismatch}"
+        );
+        // 监督者照旧会给它起会话线程（不会被 BlockedDevices 拦住）。
+        assert!(BlockedDevices::default().may_spawn("a6eb08a5", 7));
+        let _ = mismatch;
+    }
+
+    /// 「连撞三次就停手」这条兜底**不许**收走版本不符。
+    ///
+    /// 这条正是 3.9.1 事故里真正扣动扳机的那一句：不计入、也不许被这句兜底判停手。
+    #[test]
+    fn handshake_fail_streak_does_not_swallow_a_version_mismatch() {
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::pairing::set_enabled_for_test(false);
+            }
+        }
+        let _restore = Restore;
+        crate::pairing::set_enabled_for_test(true);
+
+        let mismatch = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            crate::pairing::wire::protocol_version_mismatch_message(319, 309),
+        );
+        for fails in [HANDSHAKE_FAIL_LIMIT, HANDSHAKE_FAIL_LIMIT + 10] {
+            assert!(
+                !gives_up_after_handshake_fails(fails, &mismatch),
+                "连撞 {} 次就停手了：版本不符会被报成「手机没有开启配对」并永久拉黑",
+                fails
+            );
+        }
+        // 对照：别的「连上就断」照旧兜底（这条修复不许把既有兜底一起废掉）。
+        let unexplained = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "boom");
+        assert!(
+            gives_up_after_handshake_fails(HANDSHAKE_FAIL_LIMIT, &unexplained),
+            "普通的「连上就断」必须继续兜底，否则日志会被刷成瀑布"
+        );
     }
 
     /// 「连撞三次就停手」这条兜底不许把上一条也算进去。

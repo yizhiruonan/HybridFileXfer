@@ -934,6 +934,37 @@ pub fn is_pairing_required(err: &io::Error) -> bool {
         && err.to_string().starts_with("该设备已开启「配对与加密」")
 }
 
+/// 「两端的协议版本号不一致」这条错误、以及它在界面上那句话的抬头。
+///
+/// 为什么必须单列一条：版本不符与「手机没开配对」是两件毫无关系的事，但**现场表现
+/// 一模一样** —— 都是"连上了、说了几句、被关掉"。守在「连撞三次就停手」那条兜底上的
+/// 代码分不出这两者，于是版本不符也会被报成「手机没有开启「配对与加密」」，并记进
+/// `BlockedDevices`（只有"用户再发起一次配对"才解开）。
+///
+/// 真机现场 2026-12-06：3.9.1 的安卓包协议仍是 309，而电脑接收器是 319。用户看到
+/// 那句"去手机上打开配对开关"，照做一万次也不会变好 —— 真正能修好它的动作只有一个：
+/// 把其中一端换成协议版本相同的另一批发布。所以这里必须**原样**把两个数字报出来。
+pub const PROTOCOL_MISMATCH_HEAD: &str = "协议版本不一致";
+
+/// 版本不符给用户看的话：两个数字都要在场，谁高谁低用户自己就能判断该换哪一端。
+pub fn protocol_version_mismatch_message(local: i32, remote: i32) -> String {
+    format!(
+        "{}：电脑 {} / 手机 {}。两端必须使用同一协议版本 —— 请把手机 App 与电脑接收器 \
+         换成同一批发布的版本（3.9.1 及更早的安卓包是协议 309，与协议 319 的电脑接收器 \
+         不互通；自 3.9.2 起两端同为 319）",
+        PROTOCOL_MISMATCH_HEAD, local, remote
+    )
+}
+
+/// 这条 io 错误是不是「两端协议版本不一致」。
+///
+/// 判据认 kind + 抬头那句话（和 `is_peer_pairing_unavailable` 同一套写法）。kind 必须是
+/// `InvalidData`：版本帧是**读成功**了、值不对，不是网络断了 —— 这条区别正是它不能
+/// 被当成"配对问题"或"抖动"的原因。
+pub fn is_protocol_version_mismatch(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::InvalidData && err.to_string().starts_with(PROTOCOL_MISMATCH_HEAD)
+}
+
 /// 把「版本交换后第一帧就断」翻译成 `PermissionDenied`（若三条判据成立）。
 ///
 /// 不成立时**原样返回**：绝不能把普通的网络抖动说成"你手机开了配对"。
@@ -2469,6 +2500,62 @@ mod tests {
         assert!(err.kind() == io::ErrorKind::PermissionDenied);
         clear_pairing_stopped();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- 版本不符：不许被当成配对问题（2026-12-06 现场） ----
+
+    /// 那句话里两个数字都必须在场：用户看到「电脑 319 / 手机 309」才知道该换哪一端。
+    #[test]
+    fn version_mismatch_message_carries_both_numbers() {
+        let text = protocol_version_mismatch_message(319, 309);
+        assert!(text.starts_with(PROTOCOL_MISMATCH_HEAD), "{}", text);
+        assert!(text.contains("电脑 319"), "{}", text);
+        assert!(text.contains("手机 309"), "{}", text);
+        assert!(text.contains("同一协议版本"), "{}", text);
+    }
+
+    /// 判据只认「InvalidData + 那句话」：别的错误一条都不许被它吃掉。
+    #[test]
+    fn version_mismatch_predicate_is_specific() {
+        let mismatch = io::Error::new(
+            io::ErrorKind::InvalidData,
+            protocol_version_mismatch_message(319, 309),
+        );
+        assert!(is_protocol_version_mismatch(&mismatch));
+        // 配对那两句是另外两件事，绝不能被当成版本不符。
+        assert!(!is_protocol_version_mismatch(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            pairing_off_message()
+        )));
+        assert!(!is_protocol_version_mismatch(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            pairing_required_message(319)
+        )));
+        assert!(!is_protocol_version_mismatch(&pairing_unavailable_error(
+            Mode::ConnectOnly,
+            false
+        )));
+        // 同样是 InvalidData、但说的不是版本：不许误伤。
+        assert!(!is_protocol_version_mismatch(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the phone is not offering any network interface"
+        )));
+    }
+
+    /// 版本不符不许被 map_first_frame_error 折成「对端要求配对」。
+    ///
+    /// 那条翻译器只认「版本交换后第一帧就断」（EOF/Reset/…）；版本帧是**读成功**、
+    /// 值不对，所以它必须原样返回 —— 这正是两个 bug 的分界点。
+    #[test]
+    fn map_first_frame_error_leaves_version_mismatch_alone() {
+        let mismatch = io::Error::new(
+            io::ErrorKind::InvalidData,
+            protocol_version_mismatch_message(319, 309),
+        );
+        let mapped = map_first_frame_error(mismatch, true, 319);
+        assert_eq!(mapped.kind(), io::ErrorKind::InvalidData, "{:?}", mapped);
+        assert!(is_protocol_version_mismatch(&mapped), "{}", mapped);
+        assert!(!is_pairing_required(&mapped));
     }
 
     /// 门禁的边界：318 不算、319 才算。差一位会让"升版本"变成赌运气。
