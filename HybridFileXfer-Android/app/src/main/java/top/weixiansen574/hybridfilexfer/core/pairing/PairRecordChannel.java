@@ -18,6 +18,7 @@ import java.nio.channels.ByteChannel;
  */
 public final class PairRecordChannel implements ByteChannel {
     private final ByteChannel inner;
+    private final Object writeModeLock = new Object();
     private final PairRecordKey readKey;
     private final PairRecordKey writeKey;
 
@@ -44,17 +45,19 @@ public final class PairRecordChannel implements ByteChannel {
 
     @Override
     public int read(ByteBuffer dst) throws IOException {
-        if (!dst.hasRemaining()) {
-            return 0;
-        }
-        while (pos >= plain.length) {
-            if (eof) {
-                return -1;
-            }
-            if (!nextRecord()) {
-                eof = true;
-                return -1;
-            }
+        if (!dst.hasRemaining()) return 0;
+        int n;
+        do { n = readOnce(dst); } while (n == 0);
+        return n;
+    }
+
+    private int readOnce(ByteBuffer dst) throws IOException {
+        if (!dst.hasRemaining()) return 0;
+        if (pos >= plain.length) {
+            if (eof) return -1;
+            int progress = nextRecord();
+            if (progress < 0) eof = true;
+            if (progress <= 0) return progress;
         }
         int n = Math.min(dst.remaining(), plain.length - pos);
         dst.put(plain, pos, n);
@@ -64,6 +67,12 @@ public final class PairRecordChannel implements ByteChannel {
 
     @Override
     public int write(ByteBuffer src) throws IOException {
+        synchronized (writeModeLock) {
+            return writeRecord(src);
+        }
+    }
+
+    private int writeRecord(ByteBuffer src) throws IOException {
         int len = src.remaining();
         if (len == 0) {
             // 空写不封记录（对端会把 len < 16 当坏帧）。
@@ -97,37 +106,43 @@ public final class PairRecordChannel implements ByteChannel {
         inner.close();
     }
 
-    /** 解下一条记录；false = 对端正常结束（第一字节就是 EOF）。 */
-    private boolean nextRecord() throws IOException {
-        byte[] header = new byte[PairRecordKey.HEADER_LEN];
-        int got = 0;
-        while (got < header.length) {
-            int n = inner.read(ByteBuffer.wrap(header, got, header.length - got));
+    private final ByteBuffer recordHeader = ByteBuffer.allocate(PairRecordKey.HEADER_LEN);
+    private ByteBuffer ciphertext;
+
+    /** 单次推进；非阻塞底层暂无数据时保留半条记录，不会丢掉密文。 */
+    private int nextRecord() throws IOException {
+        if (ciphertext == null) {
+            int n = inner.read(recordHeader);
             if (n < 0) {
-                if (got == 0) {
-                    return false;
-                }
-                throw new EOFException("记录层：记录头只到了 " + got + " 字节就断了");
+                if (recordHeader.position() == 0) return -1;
+                throw new EOFException("记录层：记录头未读完");
             }
-            got += n;
+            if (recordHeader.hasRemaining()) return 0;
+            ciphertext = ByteBuffer.allocate(PairRecordKey.cipherLength(recordHeader.array()));
         }
-        int cipherLen = PairRecordKey.cipherLength(header);
-        byte[] cipher = new byte[cipherLen];
-        int done = 0;
-        while (done < cipherLen) {
-            int n = inner.read(ByteBuffer.wrap(cipher, done, cipherLen - done));
-            if (n < 0) {
-                throw new EOFException("记录层：密文只到了 " + done + "/" + cipherLen + " 字节就断了");
-            }
-            done += n;
-        }
-        if (readCounter == Long.MAX_VALUE) {
-            throw PairException.badRecord("记录计数器耗尽");
-        }
-        plain = readKey.open(cipher, readCounter);
+        if (inner.read(ciphertext) < 0) throw new EOFException("记录层：密文未读完");
+        if (ciphertext.hasRemaining()) return 0;
+        if (readCounter == Long.MAX_VALUE) throw PairException.badRecord("记录计数器耗尽");
+        plain = readKey.open(ciphertext.array(), readCounter++);
         pos = 0;
-        readCounter++;
-        return true;
+        recordHeader.clear();
+        ciphertext = null;
+        return 1;
+    }
+
+    /** 只改变读取模式；调用方仍从记录层取明文，不直接读 socket。 */
+    public int readNonBlocking(ByteBuffer dst) throws IOException {
+        if (!(inner instanceof java.nio.channels.SocketChannel)) return read(dst);
+        java.nio.channels.SocketChannel socket = (java.nio.channels.SocketChannel) inner;
+        synchronized (writeModeLock) {
+            boolean blocking = socket.isBlocking();
+            if (blocking) socket.configureBlocking(false);
+            try {
+                return readOnce(dst);
+            } finally {
+                if (blocking && socket.isOpen()) socket.configureBlocking(true);
+            }
+        }
     }
 
     private void writeFully(byte[] b, int off, int len) throws IOException {

@@ -296,6 +296,33 @@ public class PairSecureBindingTest {
         }
     }
 
+    @Test(timeout = 5000)
+    public void recordPollDoesNotBlockOrLosePartialCiphertext() throws Exception {
+        InetAddress loopback = InetAddress.getLoopbackAddress();
+        try (ServerSocketChannel server = ServerSocketChannel.open()) {
+            server.bind(new InetSocketAddress(loopback, 0));
+            try (SocketChannel client = SocketChannel.open(server.getLocalAddress());
+                 SocketChannel accepted = server.accept()) {
+                PairRecordKey key = PairRecordKey.of(hex(PRK), hex(NPREFIX_C2S), CID,
+                        CONN_SEQ, PairRecordKey.DIR_C2S);
+                PairRecordChannel record = new PairRecordChannel(accepted, key, key);
+                ByteBuffer plain = ByteBuffer.allocate(2);
+                assertEquals(0, record.readNonBlocking(plain));
+                ByteArrayOutputStream encoded = new ByteArrayOutputStream();
+                byte[] payload = {0, 24};
+                new PairRecordWriter(encoded, key).write(payload);
+                byte[] bytes = encoded.toByteArray();
+                ChannelOutputStream wire = new ChannelOutputStream(client);
+                wire.write(bytes, 0, 2);
+                assertEquals(0, record.readNonBlocking(plain));
+                wire.write(bytes, 2, bytes.length - 2);
+                while (plain.hasRemaining()) record.readNonBlocking(plain);
+                assertArrayEquals(payload, plain.array());
+                assertTrue(accepted.isBlocking());
+            }
+        }
+    }
+
     // ---- 小工具 ----
 
     private static PairHeader header(int cid, byte fillSalt, long connSeq, byte[] kcommit)

@@ -1156,43 +1156,8 @@ public class HFXServer extends HFXService {
         if (channel == null) {
             throw new IOException("control channel is not connected");
         }
-        SocketChannel socketChannel = channel.getSocketChannel();
-        short opcode;
-        if (socketChannel == null) {
-            opcode = channel.readShort();
-        } else {
-            ByteBuffer buffer = ByteBuffer.allocate(2);
-            long deadline = System.currentTimeMillis() + Math.max(0, timeoutMs);
-            socketChannel.configureBlocking(false);
-            try {
-                while (true) {
-                    int read = socketChannel.read(buffer);
-                    if (read < 0) {
-                        throw new EOFException("control channel closed by peer");
-                    }
-                    if (buffer.position() >= 2) {
-                        break;
-                    }
-                    if (System.currentTimeMillis() >= deadline) {
-                        return CONTROL_TIMEOUT;
-                    }
-                    try {
-                        Thread.sleep(15);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        throw new IOException("interrupted while waiting for control frame", e);
-                    }
-                }
-            } finally {
-                try {
-                    socketChannel.configureBlocking(true);
-                } catch (IOException ignored) {
-                    // 通道已经断了，下一轮读会报出来
-                }
-            }
-            buffer.flip();
-            opcode = buffer.getShort();
-        }
+        short opcode = readControlHeaderPolled(timeoutMs, false);
+        if (opcode == CONTROL_TIMEOUT) return CONTROL_TIMEOUT;
         // 载荷必须在同一个锁里读掉：松手让界面线程去读，帧流立刻错位
         if (opcode == ControllerIdentifiers.REBUILD_REQ) {
             stashRebuildName(channel.readUTF());

@@ -1351,15 +1351,16 @@ public abstract class HFXService {
             throw new IOException("control channel closed while waiting for control frame");
         }
         java.nio.channels.SocketChannel socketChannel = channel.getSocketChannel();
-        if (socketChannel == null) {
+        if (socketChannel == null && !channel.hasRecordLayer()) {
             return channel.readShort();
         }
         java.nio.ByteBuffer buffer = java.nio.ByteBuffer.allocate(2);
         long deadline = timeoutMs <= 0 ? Long.MAX_VALUE : System.currentTimeMillis() + timeoutMs;
-        socketChannel.configureBlocking(false);
+        if (socketChannel != null) socketChannel.configureBlocking(false);
         try {
             while (true) {
-                int read = socketChannel.read(buffer);
+                int read = socketChannel == null ? channel.readRecordNonBlocking(buffer)
+                        : socketChannel.read(buffer);
                 if (read < 0) {
                     throw new java.io.EOFException("control channel closed by peer");
                 }
@@ -1383,7 +1384,7 @@ public abstract class HFXService {
             }
         } finally {
             try {
-                socketChannel.configureBlocking(true);
+                if (socketChannel != null) socketChannel.configureBlocking(true);
             } catch (IOException ignored) {
                 // 通道已经断了，下一轮读会报出来
             }

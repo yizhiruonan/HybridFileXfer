@@ -42,6 +42,15 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
         return null;
     }
 
+    public boolean hasRecordLayer() {
+        return origin instanceof top.weixiansen574.hybridfilexfer.core.pairing.PairRecordChannel;
+    }
+
+    public int readRecordNonBlocking(ByteBuffer dst) throws IOException {
+        return ((top.weixiansen574.hybridfilexfer.core.pairing.PairRecordChannel) origin)
+                .readNonBlocking(dst);
+    }
+
     /** 对端地址；不是 SocketChannel 时返回 null。 */
     public java.net.InetSocketAddress getRemoteAddress() {
         try {
