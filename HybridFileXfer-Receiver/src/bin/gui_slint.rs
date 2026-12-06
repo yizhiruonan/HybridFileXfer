@@ -5542,10 +5542,10 @@ fn main() -> Result<(), slint::PlatformError> {
             // 于是设备页内容一多就只有滚动条 —— 2026-12-01 加已信任卡的第一版正是
             // 「卡片下半截要滚才看得见」。设备页需要 PAGE_H + 超出部分，其它页仍是 PAGE_H。
             let page_h = PAGE_H
-                + if ui.get_tab() == 1 {
-                    dev_grow + trust_h
-                } else {
-                    0.0
+                + match ui.get_tab() {
+                    0 if !ui.get_pin_hint().is_empty() => 82.0,
+                    1 => dev_grow + trust_h,
+                    _ => 0.0,
                 };
             if (ui.get_page_h() - page_h).abs() > 0.5 {
                 ui.set_page_h(page_h);
