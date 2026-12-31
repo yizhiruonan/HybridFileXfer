@@ -6,7 +6,8 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
+    GetMonitorInfoW, MonitorFromPoint, RedrawWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTONULL, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{
@@ -69,12 +70,14 @@ pub fn set_titlebar_dark(hwnd: HwndVal, dark: bool) {
 /// 注意 DWM 收的是 COLORREF：0x00BBGGRR（低字节是 R），和 0xRRGGBB 正好反着 ——
 /// 直接传 RGB 会得到蓝红互换的标题栏（#F3F3F3 / #202020 这种灰看不出，
 /// 换成有彩色就立刻露馅），所以这里按 COLORREF 拼。
-pub fn set_caption_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
+pub fn set_caption_color(hwnd: HwndVal, r: u8, g: u8, b: u8, dark: bool) {
     let color: u32 = (r as u32) | ((g as u32) << 8) | ((b as u32) << 16);
     let ptr = &color as *const u32 as *const std::ffi::c_void;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd as HWND, 35, ptr, 4);
-        let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+        // Explicit contrast on both transitions; do not retain dark-mode text.
+        let text: u32 = if dark { 0x00FF_FFFF } else { 0x001B_1B1B };
+        let _ = DwmSetWindowAttribute(hwnd as HWND, 36, (&text as *const u32).cast(), 4);
     }
 }
 
@@ -89,6 +92,14 @@ pub fn set_border_color(hwnd: HwndVal, r: u8, g: u8, b: u8) {
     let ptr = &color as *const u32 as *const std::ffi::c_void;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd as HWND, 34, ptr, 4);
+    }
+}
+
+/// Apply DWM attributes to the visible frame without resizing or activating the window.
+pub fn redraw_window_frame(hwnd: HwndVal) {
+    unsafe {
+        RedrawWindow(hwnd as HWND, std::ptr::null(), std::ptr::null_mut(),
+            RDW_INVALIDATE | RDW_FRAME | RDW_UPDATENOW);
     }
 }
 
@@ -328,6 +339,7 @@ pub fn find_transfer_window(main_title: &str, skip_titles: &[&str]) -> Option<Hw
 struct FindWindowFor {
     pid: u32,
     suffix: String,
+    exact: bool,
     found: HWND,
 }
 
@@ -351,7 +363,7 @@ unsafe extern "system" fn find_window_for_proc(hwnd: HWND, lparam: LPARAM) -> i3
         return 1;
     }
     let title = String::from_utf16_lossy(&buffer[..n as usize]);
-    if !title.ends_with(&state.suffix) {
+    if !(if state.exact { title == state.suffix } else { title.ends_with(&state.suffix) }) {
         return 1;
     }
     state.found = hwnd;
@@ -366,6 +378,7 @@ pub fn find_transfer_window_of(suffix: &str) -> Option<HwndVal> {
     let mut state = FindWindowFor {
         pid: std::process::id(),
         suffix: suffix.to_string(),
+        exact: false,
         found: std::ptr::null_mut(),
     };
     unsafe {
@@ -391,6 +404,20 @@ pub fn find_window_titled(title: &str) -> Option<HwndVal> {
     } else {
         Some(h as isize)
     }
+}
+
+/// A preview and an older receiver may have the same window title.
+pub fn find_own_visible_window_titled(title: &str) -> Option<HwndVal> {
+    let mut state = FindWindowFor {
+        pid: std::process::id(),
+        suffix: title.to_owned(),
+        exact: true,
+        found: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(find_window_for_proc), &mut state as *mut FindWindowFor as LPARAM);
+    }
+    (!state.found.is_null()).then_some(state.found as HwndVal)
 }
 
 /// 置顶 + 抢到前台（要给用户点的窗口才用这个）。

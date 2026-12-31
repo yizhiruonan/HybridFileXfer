@@ -48,10 +48,7 @@ impl Discovery {
             let socket = match UdpSocket::bind(("0.0.0.0", port)) {
                 Ok(socket) => socket,
                 Err(e) => {
-                    crate::log::warn(&format!(
-                        "局域网发现不可用（UDP {} 绑定失败）：{}",
-                        port, e
-                    ));
+                    crate::log::warn(&format!("局域网发现不可用（UDP {} 绑定失败）：{}", port, e));
                     return;
                 }
             };
@@ -74,7 +71,9 @@ impl Discovery {
                             Err(_) => continue,
                         };
                         let now = Instant::now();
-                        if let Some(existing) = guard.iter_mut().find(|p| p.ip == ip && p.port == peer_port) {
+                        if let Some(existing) =
+                            guard.iter_mut().find(|p| p.ip == ip && p.port == peer_port)
+                        {
                             existing.last_seen = now;
                             existing.name = name;
                         } else {
@@ -111,6 +110,20 @@ impl Discovery {
             .max_by_key(|peer| peer.last_seen)
     }
 
+    /// Most recent advertised name for one exact peer address. Used by the
+    /// formal SendTo device menu so a LAN session shows the phone's own name
+    /// instead of an `ip:port` key. Stale entries are fine here: the session
+    /// itself is already connected and we only need its last known name.
+    pub fn name_for(&self, ip: IpAddr, port: u16) -> Option<String> {
+        let guard = self.peers.lock().ok()?;
+        guard
+            .iter()
+            .filter(|peer| peer.ip == ip && peer.port == port)
+            .max_by_key(|peer| peer.last_seen)
+            .map(|peer| peer.name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn clear(&self) {
         if let Ok(mut guard) = self.peers.lock() {
             guard.clear();
@@ -134,7 +147,10 @@ mod tests {
 
     #[test]
     fn parses_beacon() {
-        assert_eq!(parse("HFX1 5740 Pixel_7"), Some((5740, "Pixel_7".to_string())));
+        assert_eq!(
+            parse("HFX1 5740 Pixel_7"),
+            Some((5740, "Pixel_7".to_string()))
+        );
         assert_eq!(parse("HFX1 5740"), Some((5740, "android".to_string())));
         assert_eq!(parse("HFX2 5740 x"), None);
         assert_eq!(parse("garbage"), None);

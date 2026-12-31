@@ -92,6 +92,8 @@ import top.weixiansen574.hybridfilexfer.compose.design.SwitchPreference
 import top.weixiansen574.hybridfilexfer.compose.design.Text
 import top.weixiansen574.hybridfilexfer.compose.design.TextButton
 import top.weixiansen574.hybridfilexfer.compose.design.TopAppBar
+import top.weixiansen574.hybridfilexfer.core.pairing.QrAuthorizationStore
+import java.net.InetAddress
 
 private const val TAB_HOME = 0
 private const val TAB_CONNECTIONS = 1
@@ -213,6 +215,8 @@ internal fun treeUriToPath(uri: android.net.Uri): String? {
         null
     }
 }
+
+internal fun PcConn.connectionLabel(): String = pcConnectionLabel(ip, channels)
 
 /** 把已连接电脑转换成界面模型（完整刷新和快速进度刷新共用） */
 internal fun buildPcConnections(servers: List<top.weixiansen574.hybridfilexfer.droidcore.HFXServer>): List<PcConn> {
@@ -360,20 +364,96 @@ fun HfxApp(
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
 
-    // ---- 扫码连接电脑（3.9）----
+    // ---- 扫码连接电脑（3.9 / 3.9.2）----
     // 电脑出码、手机扫；扫到之后由**电脑**反向连手机的 5740（协议里手机始终是服务端）。
-    // 扫到的内容 → 报到。两条入口（应用内扫码 / 系统相机唤起 App）都走这里，
-    // 免得两条路各写一套、日后改一处漏一处。
-    val handlePairPayload: (String) -> Unit = { raw ->
-        val target = parseQrPayload(raw)
+    // 扫到的内容 → 裁决 → 挂一次性授权 → 报到。两条入口（应用内扫码 / 外部 deep link）
+    // 都走这里，免得两条路各写一套、日后改一处漏一处。
+    //
+    // 3.9.2 起两个入口**不再等价**：external=true 的那条一律拒绝（见 admitQrPayload 的注释）。
+    // 这不是偷懒，是"凭据只能来自摄像头"那条边界 —— 外部链接是任何应用都能发的 intent。
+    val handlePairPayload: (String, Boolean) -> Unit = { raw, external ->
+        val admission = admitQrPayload(raw, external)
+        val target = admission.target
         if (target == null) {
-            Toast.makeText(activity, "这不是配对码", Toast.LENGTH_LONG).show()
+            Toast.makeText(activity, admission.message, Toast.LENGTH_LONG).show()
         } else {
-            Toast.makeText(activity, "正在告诉电脑…", Toast.LENGTH_SHORT).show()
             scope.launch {
+                // 用实时会话而不是界面缓存；连接了其他电脑不算重复。
+                val activePeerIps = top.weixiansen574.hybridfilexfer.droidcore.HFXServer
+                    .snapshot().map { it.peerIp }
+                if (target.isAlreadyConnected(activePeerIps)) {
+                    Toast.makeText(activity, "已连接这台电脑，无需重复连接", Toast.LENGTH_SHORT).show()
+                    return@launch
+                }
+                Toast.makeText(activity, "正在告诉电脑…", Toast.LENGTH_SHORT).show()
+                val store = QrAuthorizationStore.get()
+                val config = Config.getInstance(activity)
+                val phonePort = config.serverPort
+                // ---- 服务没在监听时先把它起来 ----
+                //
+                // 扫码这条路是"电脑反向连手机"，所以手机必须先有监听端口。没起来就直接报到的话，
+                // 报到会**成功**（HTTP 打到了电脑），然后电脑连不回来 —— 用户看到"电脑收到了，
+                // 正在连接…"却永远连不上，最有误导性的一种失败。
+                //
+                // 只影响这一次：不写"开机自启"之类的设置，也不改用户勾选的网卡列表（用
+                // forAutoConnect 读的是已保存的选择）。起不来就明说该怎么做。
+                if (!ServerService.isRunning()) {
+                    Toast.makeText(activity, "正在启动服务…", Toast.LENGTH_SHORT).show()
+                    val selected = NetInterfaces.forAutoConnect(activity)
+                    if (selected.isEmpty()) {
+                        Toast.makeText(
+                            activity,
+                            "这台手机没有可用的网卡，先回主页点「启动服务」再扫码",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@launch
+                    }
+                    ServerService.startServer(
+                        activity, config.mode, selected,
+                        config.getLocalBufferCount(), config.getRemoteBufferCount(),
+                    )
+                    // 启动是异步的（绑端口要走一遍 IO），读到 STOPPED 就报错会误伤
+                    withContext(Dispatchers.IO) {
+                        val deadline = android.os.SystemClock.elapsedRealtime() + 5000
+                        while (android.os.SystemClock.elapsedRealtime() < deadline &&
+                            ServerService.getState() == ServerService.STATE_STOPPED
+                        ) {
+                            Thread.sleep(50)
+                        }
+                    }
+                    if (ServerService.getState() == ServerService.STATE_STOPPED) {
+                        Toast.makeText(
+                            activity,
+                            "服务没起来（可能端口被占用），先回主页点「启动服务」再扫码",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        return@launch
+                    }
+                }
+                // ---- 先挂授权，再报到 ----
+                //
+                // 顺序不能反：电脑收到 HTTP 200 之后会**立刻**反向连过来，两个动作之间只有
+                // 几毫秒。等报到返回再挂，那条连接就有很大概率在授权还没挂上时到达 ——
+                // 它会被判成"没有授权"，用户看到的是"扫了码没反应"。
+                val grant = try {
+                    withContext(Dispatchers.IO) { InetAddress.getByName(target.host) }.let { host ->
+                        store.stage(target.secret, host, phonePort, System.currentTimeMillis())
+                    }
+                } catch (e: Exception) {
+                    // 地址都解不出来：报到也一定失败，别在授权表里留东西
+                    Toast.makeText(
+                        activity,
+                        "二维码里的电脑地址不对（" + target.host + "）",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    return@launch
+                }
                 // 阻塞的 HTTP 调用，必须在 IO 线程
-                val report = withContext(Dispatchers.IO) {
-                    reportToPc(target, Config.getInstance(activity).serverPort)
+                val report = withContext(Dispatchers.IO) { reportToPc(target, phonePort) }
+                if (!report.ok) {
+                    // 只撤**自己那一枚**：期间用户可能已经重新扫了一枚新码，
+                    // 无条件清表会把新的那枚一起撤掉（见 QrAuthorizationStore.revoke 的注释）
+                    store.revoke(grant)
                 }
                 val text = if (report.ok) "电脑收到了，正在连接…" else "没连上：" + report.error
                 Toast.makeText(activity, text, Toast.LENGTH_LONG).show()
@@ -383,7 +463,8 @@ fun HfxApp(
     val qrScan = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
         if (contents.isNullOrBlank()) return@rememberLauncherForActivityResult // 用户按了返回
-        handlePairPayload(contents)
+        // 应用内扫码器：这是**唯一**接受扫码凭据的入口（摄像头 = 用户真的把镜头对准了屏幕）
+        handlePairPayload(contents, false)
     }
     // 系统相机扫到 hfx://pair 会唤起本 App（见 AndroidManifest 的 hfx scheme）：
     // 那边由 Activity 塞进 QrIntents.pending，这里轮询取走 —— 平凡但可靠，
@@ -392,7 +473,9 @@ fun HfxApp(
         while (true) {
             QrIntents.pending?.let { raw ->
                 QrIntents.pending = null
-                handlePairPayload(raw)
+                // external=true：这条路的输入来自任何应用都能发起的 ACTION_VIEW，
+                // 与"用户把镜头对准屏幕"不是一回事 —— 裁决会拒绝它并提示用应用内扫码。
+                handlePairPayload(raw, true)
             }
             delay(400)
         }
@@ -493,6 +576,14 @@ fun HfxApp(
     LaunchedEffect(state.xferActive) {
         if (state.xferActive) {
             xferPanelHidden = false
+        }
+    }
+    // 应用内接收进度窗真正显示出来时，才解除“本轮不再自动弹窗”的抑制：
+    // 用户在前台主动关掉应用内浮层后，退到后台不能又被无遮罩的系统悬浮窗顶上来；
+    // 只有点通知重开、回到应用再次看到浮层或新传输开始才恢复显示。
+    LaunchedEffect(state.xferActive, xferPanelHidden) {
+        if (state.xferActive && !xferPanelHidden) {
+            top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.reopen()
         }
     }
     // 从通知栏点回应用（ON_RESUME）→ 浮层重新显示
@@ -927,7 +1018,14 @@ fun HfxApp(
             }
         }
         if (state.xferActive && !xferPanelHidden) {
-            ReceiveProgressPanel(state, onDismiss = { xferPanelHidden = true })
+            ReceiveProgressPanel(
+                state,
+                onDismiss = {
+                    xferPanelHidden = true
+                    // 只收起进度窗；本轮传输期间后台不得再把全局悬浮窗自动弹出来。
+                    top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.dismissCurrentTransfer()
+                },
+            )
         }
         if (keepPartials.isNotEmpty()) {
             KeepPartialDialog(
@@ -1234,7 +1332,7 @@ private fun ConnectedComputersCard(state: UiState) {
                         )
                     }
                     Text(
-                        pc.ip ?: "USB / ADB",
+                        pc.connectionLabel(),
                         fontSize = 12.sp,
                         color = colorScheme.onSurfaceVariantSummary,
                         modifier = Modifier.padding(top = 2.dp),
@@ -1320,7 +1418,7 @@ private fun PairingSwitchPreference(activity: ComponentActivity) {
             config.isPairingEnabled = on
         },
         title = "配对与加密（实验）",
-        summary = "手机需在前台亮屏；锁屏或后台时配对请求会被拒绝，请解锁后重试。",
+        summary = "新电脑首次配对需在手机上确认；已配对的电脑之后会自动加密重连。",
     )
 }
 
@@ -1547,7 +1645,7 @@ private fun SettingsPage(
                         Text("多轨快传", fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         Text("版本 " + versionName(activity), fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 2.dp))
                         Text("原项目作者：weixiansen574", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 10.dp))
-                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
+                        Text("当前作者：nilnan & DeepSeek-V4.1-Flash-1017 & GPT-6.2 Sol", fontSize = 12.sp, color = HfxColors.current.onSurfaceVariantSummary, modifier = Modifier.padding(top = 4.dp))
                     }
                 }
             }

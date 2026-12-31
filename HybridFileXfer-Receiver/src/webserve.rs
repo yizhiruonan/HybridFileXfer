@@ -93,9 +93,9 @@ fn is_allowed(ip: IpAddr) -> bool {
 // ───────────────────────── 扫码配对（/qr） ─────────────────────────
 
 /// 二维码窗口开着时挂的一次性邀请：手机扫码后带着它来报到，用完即失效。
-#[derive(Debug)]
 struct Invite {
     token: String,
+    secret: Option<[u8; 32]>,
     expires: std::time::Instant,
     used: bool,
 }
@@ -110,7 +110,7 @@ fn invite_slot() -> &'static Mutex<Option<Invite>> {
 }
 
 /// 手机报到之后要回调的那个函数（GUI 里负责「去连这台手机」）。
-type QrHook = Box<dyn Fn(IpAddr, u16) + Send + Sync>;
+type QrHook = Box<dyn Fn(IpAddr, u16, [u8; 32], std::time::Instant) + Send + Sync>;
 static QR_HOOK: OnceLock<QrHook> = OnceLock::new();
 
 /// 由 GUI 在启动时注册：扫码报到成功后，用这个回调去发起连接。
@@ -120,10 +120,11 @@ pub fn set_qr_hook(hook: QrHook) {
 }
 
 /// 挂上一枚新邀请（GUI 显示二维码时调用）。旧的会被顶掉。
-pub fn arm_invite(token: String, ttl: std::time::Duration) {
+pub fn arm_invite(token: String, secret: [u8; 32], ttl: std::time::Duration) {
     if let Ok(mut slot) = invite_slot().lock() {
         *slot = Some(Invite {
             token,
+            secret: Some(secret),
             expires: std::time::Instant::now() + ttl,
             used: false,
         });
@@ -251,13 +252,8 @@ fn reply(mut stream: TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-/// `GET /qr?t=<令牌>&pp=<手机监听端口>`：手机扫到二维码后拿它来报到。
-///
-/// 成功之后**不是**手机连电脑，而是电脑按报到的源 IP 反向去连手机的 5740 ——
-/// 传输协议里手机始终是服务端，扫码只是省掉「找 IP」这一步。
-///
-/// 鉴权只有这枚一次性令牌（不看来源 IP）：所以它短命（默认 5 分钟）、一次性、
-/// 失败还限速。配对与加密开着的时候，报到之后照样要走 6 位码确认，这里绕不过去。
+/// `GET /qr-v2?t=<路由令牌>&pp=<手机端口>` 只负责把反向连接交给引擎。
+/// HTTP 知道路由令牌也不能冒充设备：真正授权来自只在二维码里出现的密钥。
 fn handle_qr(stream: TcpStream, peer: Option<IpAddr>, target: &str) -> std::io::Result<()> {
     let query = target.split_once('?').map(|(_, q)| q).unwrap_or("");
     let param = |key: &str| {
@@ -291,13 +287,16 @@ fn handle_qr(stream: TcpStream, peer: Option<IpAddr>, target: &str) -> std::io::
     };
     let verdict = match invite_slot().lock() {
         Ok(mut slot) => match slot.as_mut() {
-            Some(invite) => verify_invite(invite, &token, now),
+            Some(invite) => verify_invite(invite, &token, now).and_then(|()| {
+                invite.secret.take().map(|secret| (secret, invite.expires))
+                    .ok_or("邀请已失效，请重新出码")
+            }),
             None => Err("电脑上没有打开扫码窗口"),
         },
         Err(_) => Err("电脑上状态异常"),
     };
     match verdict {
-        Ok(()) => {
+        Ok((secret, expires)) => {
             log::info(&format!(
                 "扫码配对：{} 报到（手机监听 {}），电脑这就去连它",
                 ip, phone_port
@@ -305,7 +304,7 @@ fn handle_qr(stream: TcpStream, peer: Option<IpAddr>, target: &str) -> std::io::
             // 邀请是一次性的：verify_invite 已经把它标成 used，这里**不撤**（不置 None）——
             // 留着才能对重放的人说清楚「这枚二维码已经被用过了」，而不是含糊的「没打开扫码窗口」。
             if let Some(hook) = QR_HOOK.get() {
-                hook(ip, phone_port);
+                hook(ip, phone_port, secret, expires);
             } else {
                 log::warn("扫码配对：界面没有登记连接回调，报到成功但不会自动连");
             }
@@ -337,11 +336,15 @@ fn handle(mut stream: TcpStream, dir: &SharedDir) -> std::io::Result<()> {
     let qr_target = request
         .split_whitespace()
         .nth(1)
-        .filter(|t| *t == "/qr" || t.starts_with("/qr?"))
+        .filter(|t| matches!(*t, "/qr" | "/qr-v2") || t.starts_with("/qr?") || t.starts_with("/qr-v2?"))
         .map(|t| t.to_string());
     let peer = stream.peer_addr().map(|addr| addr.ip()).ok();
     if let Some(target) = qr_target {
         consume_headers(&mut reader)?;
+        if target.split('?').next() != Some("/qr-v2") {
+            reply(stream, "426 Upgrade Required", "E	请更新手机 App 后重新扫码");
+            return Ok(());
+        }
         return handle_qr(stream, peer, &target);
     }
     match peer {
@@ -556,6 +559,7 @@ mod tests {
     fn fresh_invite(token: &str, ttl: Duration) -> Invite {
         Invite {
             token: token.to_string(),
+            secret: None,
             expires: Instant::now() + ttl,
             used: false,
         }

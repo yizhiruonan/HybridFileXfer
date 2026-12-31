@@ -18,8 +18,16 @@ pub mod proto;
 pub mod qr;
 pub mod queue;
 pub mod ratelimit;
+#[cfg(feature = "cpui-pilot")]
+pub mod receive_terminal;
 pub mod receiver;
 pub mod session;
+/// 发送方向（电脑 → 手机）权威终态：独立于接收回执的有界只读通道。
+#[cfg(feature = "cpui-pilot")]
+pub mod send_terminal;
+/// CPUI 试用：独立于全局 PROGRESS 的按轮发送只读遥测通道。
+#[cfg(feature = "cpui-pilot")]
+pub mod send_progress;
 pub mod sendto;
 pub mod pending;
 pub mod util;

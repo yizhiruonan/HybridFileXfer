@@ -2,7 +2,7 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-echo 正在编译接收器（cargo build --release）...
+echo 正在编译正式版接收器（CPUI UI / formal-release）...
 echo 需要 Rust 1.85 或更新版本：Cargo.lock 里的依赖（hashbrown / icu_* 等）已使用
 echo   edition 2024，1.83 及更早的 cargo 会直接报 "feature `edition2024` is required"，
 echo   连依赖都下载不下来。实测 1.95 可编。
@@ -70,14 +70,14 @@ pause
 exit /b 1
 
 :do_build
-"%CARGO%" build --release
+"%CARGO%" build --release --features cpui-pilot,formal-release --bin HybridFileXfer-Receiver-cpui-pilot --bin HybridFileXfer-Receiver-cli
 if errorlevel 1 (
     echo.
     echo 编译失败！
     pause
     exit /b 1
 )
-copy /Y "target\release\HybridFileXfer-Receiver.exe" "HybridFileXfer-Receiver.exe" >nul
+copy /Y "target\release\HybridFileXfer-Receiver-cpui-pilot.exe" "HybridFileXfer-Receiver.exe" >nul
 copy /Y "target\release\HybridFileXfer-Receiver-cli.exe" "HybridFileXfer-Receiver-cli.exe" >nul
 echo.
 echo 编译完成：

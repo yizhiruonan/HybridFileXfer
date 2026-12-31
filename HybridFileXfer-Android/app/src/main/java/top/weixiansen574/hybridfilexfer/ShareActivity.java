@@ -10,6 +10,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.MotionEvent;
+import android.view.View;
 import android.widget.CheckBox;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -160,7 +161,11 @@ public class ShareActivity extends AppCompatActivity {
         // 每个 Activity 一份 SharePanel（Compose 状态也是各自一份）：多个任务的面板同时存在时互不干扰。
         panel = new SharePanel(this);
         ViewGroup panelHost = findViewById(R.id.share_panel);
-        panelHost.addView(panel.view(this));
+        // FrameLayout.addView 默认 MATCH_PARENT：显式 WRAP_CONTENT，窗口才真正跟着卡片，
+        // 空白区域才是窗口外的 ACTION_OUTSIDE（否则会撑满宽度且点空白没反应）。
+        panelHost.addView(panel.view(this), new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // 窗口跟着卡片走：宽高都 WRAP_CONTENT，背景透明 —— 窗口自带的圆角背景会变成
         // 「一个白框套着卡片」，所以只留卡片本身。
@@ -170,7 +175,8 @@ public class ShareActivity extends AppCompatActivity {
         // 「点弹窗外面」= 退出这个界面（传输中只是收起，见 dismissPanel / collapsePanel）。
         // 那块遮罩是 Window 自己的 dim 层，在窗口外面 —— Compose 里既画不到也点不到，
         // 只能让系统把窗外那一下触摸当成 ACTION_OUTSIDE 递进来（见 dispatchTouchEvent）。
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
+        // WATCH_OUTSIDE_TOUCH 只有配合 NOT_TOUCH_MODAL 才会收到窗外 ACTION_OUTSIDE。
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH);
         getWindow().setLayout(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -417,6 +423,26 @@ public class ShareActivity extends AppCompatActivity {
             HFXLog.d("share: 点面板外面 → dismissPanel");
             dismissPanel();
             return true;
+        }
+        // 兜底：窗口若因主题/系统行为比卡片大，窗口内部的空白点击也要按“点外面”处理。
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            View host = findViewById(R.id.share_panel);
+            if (host != null) {
+                int[] loc = new int[2];
+                host.getLocationOnScreen(loc);
+                float x = ev.getRawX();
+                float y = ev.getRawY();
+                boolean outside = x < loc[0] || x >= loc[0] + host.getWidth()
+                        || y < loc[1] || y >= loc[1] + host.getHeight();
+                if (outside) {
+                    long age = SystemClock.uptimeMillis() - shownAt;
+                    if (age >= OUTSIDE_GRACE_MS) {
+                        HFXLog.d("share: 点窗口空白区 → dismissPanel");
+                        dismissPanel();
+                    }
+                    return true;
+                }
+            }
         }
         return super.dispatchTouchEvent(ev);
     }
@@ -1021,7 +1047,9 @@ public class ShareActivity extends AppCompatActivity {
         if (target == null || current == null) {
             return;
         }
-        boolean paused = current.isPausedByUser() || current.isSuspended();
+        // r11 follow-up: PC 的暂停只作用在连接闸门上，不改 SendTask 的本地状态；
+        // 面板必须看“有效暂停”，否则 PC 暂停后手机继续显示正在发送、继续按钮也无从判断。
+        boolean paused = current.isEffectivelyPaused();
         target.update(
                 active,
                 paused,
@@ -1067,6 +1095,11 @@ public class ShareActivity extends AppCompatActivity {
         List<QueueRow> rows = new ArrayList<>(infos.size());
         for (int i = 0; i < infos.size(); i++) {
             SendTasks.TaskInfo info = infos.get(i);
+            boolean remotePaused = info.taskId == current.getTaskId()
+                    && current.isPausedByConnection();
+            String status = remotePaused
+                    ? (info.percent() > 0 ? "已暂停 " + info.percent() + "%" : "已暂停")
+                    : queueStatus(info);
             rows.add(new QueueRow(
                     info.taskId,
                     i + 1,
@@ -1074,7 +1107,7 @@ public class ShareActivity extends AppCompatActivity {
                     // （C:\Users\nil\Downloads\...），直接摆进队列会占满一行还看不清是哪个文件
                     shortName(info.fileName),
                     queueSubtitle(info),
-                    queueStatus(info),
+                    status,
                     info.taskId == current.getTaskId(),
                     !info.isFinished(),
                     info.isQueued()));

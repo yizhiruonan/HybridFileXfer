@@ -44,6 +44,7 @@ import rikka.shizuku.Shizuku;
 import top.weixiansen574.hybridfilexfer.aidl.IIOService;
 import top.weixiansen574.hybridfilexfer.core.ControllerIdentifiers;
 import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface;
+import top.weixiansen574.hybridfilexfer.core.pairing.QrAuthorizationStore;
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo;
 import top.weixiansen574.hybridfilexfer.droidcore.HFXServer;
 import top.weixiansen574.hybridfilexfer.droidcore.PairSession;
@@ -99,6 +100,20 @@ public class ServerService extends Service implements ServiceConnection {
     public static final String ACTION_TASK_CANCEL_DELETE = "top.weixiansen574.hybridfilexfer.action.TASK_CANCEL_DELETE";
     /** 任务级 action 带的任务号 */
     public static final String EXTRA_TASK_ID = "task_id";
+    // ---- 连接级（非分享任务）的传输按钮：手动发送/接收、电脑推送自动拉取 ----
+    // 这几条和上面的任务级按钮分开：SendTasks 的 taskId 只覆盖分享面板那条路，
+    // TransferScreen 里直接调 server.sendFilesToRemote/Shelf 与后台 pullPendingFiles
+    // 都没有 taskId。它们作用在 HFXServer 的连接号上，由 onStartCommand 分发。
+    public static final String ACTION_CONNECTION_PAUSE =
+            "top.weixiansen574.hybridfilexfer.action.CONNECTION_PAUSE";
+    public static final String ACTION_CONNECTION_RESUME =
+            "top.weixiansen574.hybridfilexfer.action.CONNECTION_RESUME";
+    public static final String ACTION_CONNECTION_CANCEL_KEEP =
+            "top.weixiansen574.hybridfilexfer.action.CONNECTION_CANCEL_KEEP";
+    public static final String ACTION_CONNECTION_CANCEL_DELETE =
+            "top.weixiansen574.hybridfilexfer.action.CONNECTION_CANCEL_DELETE";
+    /** 连接级 action 带的连接号（{@code HFXServer#getId()}） */
+    public static final String EXTRA_CONNECTION_ID = "connection_id";
     public static final String EXTRA_INTERFACES = "interfaces";
     public static final String EXTRA_MODE = "io_mode";
     public static final String EXTRA_FRESH = "fresh";
@@ -118,7 +133,7 @@ public class ServerService extends Service implements ServiceConnection {
      * <p>每个发送任务一条自己的点击目标：几个任务的 PendingIntent 不能共用 requestCode，
      * 否则「点任务2的通知」会被 FLAG_UPDATE_CURRENT 换成任务1的面板。
      */
-    private static final int NOTIFICATION_TASK_REQUEST_BASE = 6400;
+    private static final int NOTIFICATION_TASK_REQUEST_BASE = TransferNotification.REQUEST_TASK_PANEL_BASE;
     /**
      * 任务级按钮（暂停 / 继续 / 取消保留 / 取消删除）的 requestCode 段。
      *
@@ -130,6 +145,11 @@ public class ServerService extends Service implements ServiceConnection {
     private static final int NOTIFICATION_RESUME_REQUEST_BASE = 7500;
     private static final int NOTIFICATION_CANCEL_KEEP_REQUEST_BASE = 8000;
     private static final int NOTIFICATION_CANCEL_DELETE_REQUEST_BASE = 8500;
+    /** 连接级按钮的 requestCode 段（和任务段、停止按钮的 1 错开，互不顶掉） */
+    private static final int NOTIFICATION_CONN_PAUSE_REQUEST_BASE = 9000;
+    private static final int NOTIFICATION_CONN_RESUME_REQUEST_BASE = 9300;
+    private static final int NOTIFICATION_CONN_CANCEL_KEEP_REQUEST_BASE = 9600;
+    private static final int NOTIFICATION_CONN_CANCEL_DELETE_REQUEST_BASE = 9900;
     /**
      * 「每个任务一条通知」的 id 段（总通知就是 {@link #NOTIFICATION_ID}，这里 5800 + taskId）。
      *
@@ -150,7 +170,13 @@ public class ServerService extends Service implements ServiceConnection {
      */
     private static final long QUEUE_STATE_INTERVAL_MS = 1000;
     /** 「进度帧」的最小间隔：前台服务通知是同一个 id 反复 notify，20Hz 地刷会掉帧、发烫，500ms 一帧够了 */
-    private static final long PROGRESS_NOTIFY_INTERVAL_MS = 500;
+    private static final long PROGRESS_NOTIFY_INTERVAL_MS = TransferNotification.PROGRESS_INTERVAL_MS;
+    /**
+     * 服务自有通知周期的 tick：通知刷新从此由 ServerService 自己拉着走，
+     * 不再搭 GlobalProgress（悬浮窗动画）那条 50ms 链。tick 得比进度间隔密，
+     * 500ms 的门闩才踩得准；真正 notify 由 {@link TransferNotification.RefreshGate} 决定。
+     */
+    private static final long NOTIFY_TICK_MS = 100;
 
     private static final CopyOnWriteArrayList<Listener> LISTENERS = new CopyOnWriteArrayList<>();
     private static volatile int state = STATE_STOPPED;
@@ -167,6 +193,69 @@ public class ServerService extends Service implements ServiceConnection {
     /** 上一次「想重开监听但被传输挡住」的时刻，避免每 2 秒空转刷日志 */
     private volatile long lastInterfaceRefreshTry;
     private GlobalProgress globalProgress;
+    /** 通知刷新闸门：限频 + 去重 + 收尾回落，全部状态都在主线程读写 */
+    private final TransferNotification.RefreshGate notifyGate = new TransferNotification.RefreshGate();
+    /** 服务自有通知 ticker 的调度状态（纯状态机见 TransferNotification.Ticker） */
+    private final TransferNotification.Ticker notifyTicker = new TransferNotification.Ticker();
+
+    /**
+     * ServerService 自己的通知心跳。
+     *
+     * <p>只要前台服务活着就一直排下一拍；不依赖 GlobalProgress 是否启动、Compose 悬浮窗
+     * 是否显示、应用内的进度弹窗是否被点空白收起，也不依赖 SendTasks 有没有子通知。
+     * 每拍只做一次轻量决策：当前帧和上次贴出去的一样就什么都不发。
+     */
+    private final Runnable notificationTicker = new Runnable() {
+        @Override
+        public void run() {
+            long gen = notifyTicker.generation();
+            if (!notifyTicker.onTickStart()) {
+                return;
+            }
+            if (stopping) {
+                notifyTicker.block();
+                return;
+            }
+            try {
+                refreshNotification(false);
+            } catch (Throwable e) {
+                // 单帧失败不能把心跳掐死：记一笔，下一拍继续
+                Log.w(TAG, "notification tick failed", e);
+            }
+            // 这一拍期间若被停止/重新启用（代次变了），旧代次不得再续命
+            if (notifyTicker.generation() == gen) {
+                scheduleNotificationTicker();
+            }
+        }
+    };
+
+    /** 排下一拍（只由心跳自己调用；封停后拒绝） */
+    private void scheduleNotificationTicker() {
+        if (!notifyTicker.reschedule()) {
+            mainHandler.removeCallbacks(notificationTicker);
+            return;
+        }
+        mainHandler.removeCallbacks(notificationTicker);
+        mainHandler.postDelayed(notificationTicker, NOTIFY_TICK_MS);
+    }
+
+    /** 幂等入口：onCreate / 再次 onStartCommand 时确保有且仅有一条心跳；停止后同实例被重新拉起会重新启用 */
+    private void ensureNotificationTicker() {
+        if (notifyTicker.isBlocked()) {
+            notifyTicker.reopen();
+        }
+        if (!notifyTicker.ensureScheduled()) {
+            return;
+        }
+        mainHandler.removeCallbacks(notificationTicker);
+        mainHandler.postDelayed(notificationTicker, NOTIFY_TICK_MS);
+    }
+
+    /** 停止心跳：封停状态机并撤掉队列里还没跑的那一拍（onDestroy / stopEverything） */
+    private void stopNotificationTicker() {
+        notifyTicker.block();
+        mainHandler.removeCallbacks(notificationTicker);
+    }
 
     /** 通知栏点回来时要求重新弹出接收进度窗口（Activity 在 onNewIntent/onCreate 里置位） */
     private static volatile boolean pendingShowTransfer;
@@ -182,6 +271,11 @@ public class ServerService extends Service implements ServiceConnection {
     }
     /** 应用是否在前台（在前台时用应用内浮层，不再叠全局悬浮窗） */
     public static volatile boolean appVisible = false;
+    /**
+     * 连接级紧凑进度窗（通知点进来的 TransferProgressActivity）是否正显示。
+     * 它自己就是进度浮窗，显示期间不再让全局悬浮窗再叠一张同样的卡片。
+     */
+    public static volatile boolean progressWindowVisible = false;
 
     private IIOService ioService;
     private Thread loopThread;
@@ -301,6 +395,24 @@ public class ServerService extends Service implements ServiceConnection {
      *        false = 保留（默认），下次同一个文件从断点续传。
      */
     public static void cancelTransfer(int connectionId, boolean discardPartial) {
+        cancelTransferInternal(connectionId, discardPartial, false);
+    }
+
+    /**
+     * 通知栏的连接级「取消（保留）/（删除）」走这里。
+     *
+     * <p>对电脑推送自动拉取（Live 路径）来说和界面点取消的区别只在收尾方式：
+     * 用户在通知里已经明确选了保留还是不保留，所以不再把半成品路径丢给界面弹
+     * 「保留/删除」确认框；「删除」也只清理本次未完成的半成品（带 .hfxpart 的与
+     * 当前正在写的那个），<b>已经写完的文件一个都不动</b>。对电脑端的协议帧完全
+     * 相同（CANCEL / CANCEL_DISCARD，由 {@link HFXServer#abortTransfer(boolean)} 发出）。
+     */
+    public static void cancelTransferFromNotification(int connectionId, boolean discardPartial) {
+        cancelTransferInternal(connectionId, discardPartial, true);
+    }
+
+    private static void cancelTransferInternal(int connectionId, boolean discardPartial,
+                                               boolean fromNotification) {
         HFXServer target = HFXServer.getById(connectionId);
         if (target == null) {
             return;
@@ -308,8 +420,18 @@ public class ServerService extends Service implements ServiceConnection {
         try {
             // 先叫醒可能正停在暂停里的线程，再关传输通道
             target.resumeTransfer();
-            // 标记"用户取消"：收尾时不要自动删半成品，交给界面问用户保不保留
-            liveFor(connectionId).userCancelled = true;
+            // 标记"用户取消"：收尾时不要按断线自动删半成品；保留场景交给界面或按用户
+            // 在通知里的选择处理（见 pullPendingFiles）。
+            Live live = liveFor(connectionId);
+            live.userCancelled = true;
+            live.cancelDiscard = discardPartial;
+            live.cancelFromNotification = fromNotification;
+            if (fromNotification && discardPartial) {
+                // 「取消（删除）」的真实清理交给接收线程收尾：HFXService.settleCancelledReceive
+                // 按写盘侧权威的未完成清单删文件 + .hfxpart，已写完的文件一律不动。
+                // 发送方向这一轮没有接收文件，置位无副作用（下一轮 receiveFiles 开头清零）。
+                target.requestDiscardUnfinishedOnCancel();
+            }
             // 只关传输通道，让传输线程抛异常退出；控制通道和缓冲区都留给会话线程收尾，
             // 这里绝不能调 disconnect()（会 free 掉正在用的 native 内存）
             target.abortTransfer(discardPartial);
@@ -461,6 +583,10 @@ public class ServerService extends Service implements ServiceConnection {
         public volatile long total = 0;
         /** 是用户主动点的取消（要问"保不保留已接收的部分"），不是掉线 */
         public volatile boolean userCancelled = false;
+        /** 用户在取消时选了「不保留」：Live 推送接收的本机半成品也要清理 */
+        public volatile boolean cancelDiscard = false;
+        /** 取消来自通知按钮：保留/删除已经在通知里选好，收尾不再弹界面确认框 */
+        public volatile boolean cancelFromNotification = false;
         private volatile long lastDone = 0;
         /** 每一条传输通道的累计字节 / 当前速度，进度浮层的明细表用 */
         private final java.util.Map<String, ChannelLive> channels = new java.util.LinkedHashMap<>();
@@ -472,6 +598,8 @@ public class ServerService extends Service implements ServiceConnection {
             total = 0;
             lastDone = 0;
             userCancelled = false;
+            cancelDiscard = false;
+            cancelFromNotification = false;
             synchronized (this) {
                 channels.clear();
             }
@@ -672,7 +800,7 @@ public class ServerService extends Service implements ServiceConnection {
                             debugFile("incomplete");
                             live.active = false;
                             if (live.userCancelled) {
-                                collectPartials(dir, files);
+                                settleLiveUserCancel(live, dir, files);
                             } else if (server.isPeerCancelled()) {
                                 // 电脑端取消：留还是删，receiveFiles 的收尾
                                 // (settleCancelledReceive) 已经按电脑上用户选的
@@ -692,8 +820,8 @@ public class ServerService extends Service implements ServiceConnection {
         } catch (Throwable e) {
             debugFile("pull failed: " + e);
             if (live.userCancelled) {
-                // 用户主动取消：先别删，等界面问"保留还是删除"
-                collectPartials(dir, files);
+                // 用户主动取消：界面点的走「保留/删除」确认框；通知里选好的按选择收尾
+                settleLiveUserCancel(live, dir, files);
             } else if (server.isPeerCancelled()) {
                 // 电脑端取消：和 onIncomplete 里同一个道理 —— 留还是删已经由
                 // receiveFiles 的收尾决定了（而且取消时到这里是预期内的异常：
@@ -704,6 +832,12 @@ public class ServerService extends Service implements ServiceConnection {
                 // 见 deletePartial 里的说明：留孤儿日志会让下次续传出空洞）
                 deletePartial(dir, files);
             }
+        } finally {
+            // 正常回调、取消、异常返回都必须熄掉这块进度：sendFilesToShelf 可能在
+            // 回调前就因为写 REQUEST_SEND / 收尾握手抛 IOException，catch 里遗漏
+            // active=false 会让悬浮窗永久停在最后一块的“正在接收”幽灵进度。
+            live.finishAllChannels();
+            live.active = false;
         }
     }
 
@@ -738,6 +872,30 @@ public class ServerService extends Service implements ServiceConnection {
             if (target.isFile()) {
                 CANCELLED_PARTIALS.add(target.getAbsolutePath());
             }
+        }
+    }
+
+    /**
+     * 电脑推送自动拉取（Live）被用户取消后的本机收尾（只做界面层面的收尾）。
+     *
+     * <ul>
+     *   <li>界面点的取消（{@code cancelFromNotification=false}）：和以前一样只收集路径，
+     *       由界面弹「保留/删除」确认框；</li>
+     *   <li>通知按钮选的「取消（保留）」：本地半成品与 .hfxpart 原样保留，不再弹确认框；</li>
+     *   <li>通知按钮选的「取消（删除）」：真正的文件清理在接收线程收尾时由
+     *       {@code HFXService.settleCancelledReceive} 按写盘侧权威的未完成清单完成
+     *       （{@code WriteFileCall.unfinishedPaths()}，只含 allDone=false 的当前文件，
+     *       已完成文件不在其中），这里不再按 live.name / .hfxpart 自行猜删。</li>
+     * </ul>
+     */
+    private static void settleLiveUserCancel(Live live, java.io.File dir,
+            java.util.List<top.weixiansen574.hybridfilexfer.core.bean.RemoteFile> files) {
+        if (live.cancelDiscard) {
+            // 已由核心按权威清单清理未完成文件；不再 collect，也不重复删
+            return;
+        }
+        if (!live.cancelFromNotification) {
+            collectPartials(dir, files);
         }
     }
 
@@ -1064,6 +1222,8 @@ public class ServerService extends Service implements ServiceConnection {
                 config.getSpeedLimitMbps());
         createNotificationChannel();
         goForeground();
+        // 通知进度由服务自己的心跳拉着走：服务一建好就起，不等 begin()/GlobalProgress/浮窗
+        ensureNotificationTicker();
         // 局域网广播：让电脑不用 adb、不用手动输 IP 也能发现手机
         discoveryBeacon = new DiscoveryBeacon(this, config.getServerPort());
         discoveryBeacon.start();
@@ -1084,6 +1244,8 @@ public class ServerService extends Service implements ServiceConnection {
         // 就必须再喊一次，否则进程会被系统以 "did not then call startForeground" 杀掉，
         // 正在传的连接也会跟着断（表现就是"会话不稳定、老是断开重连"）
         goForeground();
+        // 系统/电脑/adb 再次拉起同一个实例时，若心跳因某种原因没排上，这里补排（幂等）
+        ensureNotificationTicker();
         if (intent == null) {
             // 被系统重启，按保存的配置恢复
             startAuto(this);
@@ -1100,24 +1262,54 @@ public class ServerService extends Service implements ServiceConnection {
         // 直接作用在任务上，不用先回 App：这几颗按钮就是用户说的「通知里也要能暂停、取消，
         // 并能选保留 / 不保留」。处理完立刻把通知刷一帧，暂停后按钮马上变成「继续」，
         // 取消后这条任务从通知里消失（队列里还有别的任务就换成那个任务的进度）。
-        if (ACTION_TASK_PAUSE.equals(action) || ACTION_TASK_RESUME.equals(action)
-                || ACTION_TASK_CANCEL_KEEP.equals(action) || ACTION_TASK_CANCEL_DELETE.equals(action)) {
-            int taskId = intent.getIntExtra(EXTRA_TASK_ID, -1);
-            if (taskId > 0) {
-                if (ACTION_TASK_PAUSE.equals(action)) {
-                    SendTasks.pauseTask(taskId);
-                } else if (ACTION_TASK_RESUME.equals(action)) {
-                    SendTasks.resumeTask(taskId);
-                } else {
-                    // 「取消（保留）」= 电脑上那份半截文件和 .hfxpart 都留着，下次同一个文件续传；
-                    // 「取消（删除）」= 让电脑端把它们一起删掉
-                    SendTasks.cancelTask(taskId, !ACTION_TASK_CANCEL_KEEP.equals(action));
+        boolean isTaskAction = ACTION_TASK_PAUSE.equals(action) || ACTION_TASK_RESUME.equals(action)
+                || ACTION_TASK_CANCEL_KEEP.equals(action) || ACTION_TASK_CANCEL_DELETE.equals(action);
+        boolean isConnectionAction = ACTION_CONNECTION_PAUSE.equals(action)
+                || ACTION_CONNECTION_RESUME.equals(action)
+                || ACTION_CONNECTION_CANCEL_KEEP.equals(action)
+                || ACTION_CONNECTION_CANCEL_DELETE.equals(action);
+        if (isTaskAction || isConnectionAction) {
+            if (isTaskAction) {
+                int taskId = intent.getIntExtra(EXTRA_TASK_ID, -1);
+                if (taskId > 0) {
+                    if (ACTION_TASK_PAUSE.equals(action)) {
+                        SendTasks.pauseTask(taskId);
+                    } else if (ACTION_TASK_RESUME.equals(action)) {
+                        SendTasks.resumeTask(taskId);
+                    } else {
+                        // 「取消（保留）」= 电脑上那份半截文件和 .hfxpart 都留着，下次同一个文件续传；
+                        // 「取消（删除）」= 让电脑端把它们一起删掉
+                        SendTasks.cancelTask(taskId, !ACTION_TASK_CANCEL_KEEP.equals(action));
+                    }
+                    Log.i(TAG, "通知按钮 " + action + " taskId=" + taskId);
                 }
-                Log.i(TAG, "通知按钮 " + action + " taskId=" + taskId);
+            } else {
+                // 连接级按钮：TransferScreen 的手动发送/接收、电脑推送自动拉取（pullPendingFiles）。
+                // 这里调的就是界面按钮用的同一套 HFXServer.pauseTransfer/resumeTransfer 与
+                // ServerService.cancelTransfer：暂停闸门（r22/r23 双端同步）与 CANCEL /
+                // CANCEL_DISCARD 协议帧都由它们发出，不是只改通知文案。
+                int connectionId = intent.getIntExtra(EXTRA_CONNECTION_ID, -1);
+                HFXServer target = connectionId >= 0 ? HFXServer.getById(connectionId) : null;
+                if (connectionId >= 0) {
+                    if (ACTION_CONNECTION_PAUSE.equals(action)) {
+                        if (target != null) {
+                            target.pauseTransfer();
+                        }
+                    } else if (ACTION_CONNECTION_RESUME.equals(action)) {
+                        if (target != null) {
+                            target.resumeTransfer();
+                        }
+                    } else {
+                        // fromNotification=true：Live 推送接收的「取消（保留/删除）」不再弹
+                        // 界面的保留/删除确认框；「删除」也只清未完成的半成品，不动已完成文件。
+                        cancelTransferFromNotification(connectionId,
+                                ACTION_CONNECTION_CANCEL_DELETE.equals(action));
+                    }
+                    Log.i(TAG, "通知按钮 " + action + " connectionId=" + connectionId);
+                }
             }
-            // 500ms 的进度门闩不能把这一帧吃掉：暂停 / 继续 / 取消必须在同一条通知上立刻看到
-            progressNotifyAt = 0;
-            updateNotification();
+            // 500ms 的门闩不能把这一帧吃掉：暂停 / 继续 / 取消必须在同一条通知上立刻看到
+            refreshNotification(true);
             return START_STICKY;
         }
         // 308：界面改了限速。新值随 intent 进到服务这一侧，由**本进程**设值 + 提代次，
@@ -1267,6 +1459,28 @@ public class ServerService extends Service implements ServiceConnection {
     }
 
     /**
+     * 配对成功后把「配对与加密」开关持久化打开。
+     *
+     * <p>扫码轮（HFXQ）刻意不看这个开关、也不在配对进行中改它；但扫码成功后电脑端和本机
+     * 都已写入信任表，下一次电脑自动重连会走普通 HFXC + PAIR 认证（电脑端 r42 起会从
+     * trusted.json 恢复配对保护）。如果手机端开关还停在默认的 false，手机就会把电脑发来的
+     * PAIR_HELLO 当成明文限速帧，自动重连永远失败（真机 r42 日志“连续 3 次连上后立刻断开”）。
+     * 所以只在真实握手成功之后打开，让“已配对”在重启后也能自动加密重连；失败/取消的
+     * 连接不会走到这里，不会因为一次失败就把开关打开。
+     */
+    private void rememberPairingAfterConnect(PairSession pairing) {
+        if (pairing == null) {
+            return;
+        }
+        Config cfg = Config.getInstance(this);
+        if (!cfg.isPairingEnabled()) {
+            cfg.setPairingEnabled(true);
+            top.weixiansen574.hybridfilexfer.core.HFXLog.d(
+                    "配对成功：已打开「配对与加密」，后续自动重连将继续加密");
+        }
+    }
+
+    /**
      * 监听循环：绑定一次端口，然后不断接连接、跑握手，给每台电脑开一条会话线程。
      *
      * <p>握手是串行的：所有电脑的控制通道和传输通道都连同一个端口，只有同一个线程
@@ -1318,7 +1532,23 @@ public class ServerService extends Service implements ServiceConnection {
                 // 那是攻击者最省事的一条降级路径。
                 PairSession pairing;
                 try {
-                    pairing = PairSession.load(this);
+                    if (control.isQrControl()) {
+                        // ---- 扫码控制头（HFXQ）：**只**认"本机有一枚有效授权" ----
+                        //
+                        // 这里刻意不看 Config.isPairingEnabled()：用户扫了码就是"这一次要配对"，
+                        // 比全局开关更具体；而若在这里判开关，开关关着就会变成"扫码也走明文"，
+                        // 那正是要防的降级。整条连接用完即弃；只有握手成功后才由
+                        // rememberPairingAfterConnect 打开开关，供之后的自动重连使用。
+                        //
+                        // 授权按**报到的那台电脑地址**限定（见 QrAuthorizationStore.addressMatches）：
+                        // 同一台手机上的另一台电脑发来的 HFXQ 必须认不出这枚授权。
+                        java.net.InetAddress remote = remoteAddressOf(control.socket);
+                        QrAuthorizationStore.Grant grant =
+                                QrAuthorizationStore.get().findFor(remote, System.currentTimeMillis());
+                        pairing = PairSession.loadQr(this, grant);
+                    } else {
+                        pairing = PairSession.load(this);
+                    }
                 } catch (IOException e) {
                     Log.w(TAG, "pairing enabled but state unavailable", e);
                     debugFile("refuse connection: pairing state unavailable: " + e);
@@ -1349,6 +1579,7 @@ public class ServerService extends Service implements ServiceConnection {
                     guard.cancel();
                 }
                 if (connected && gen == generation) {
+                    rememberPairingAfterConnect(pairing);
                     top.weixiansen574.hybridfilexfer.core.HFXLog.d("握手完成（" + HFXServer.count() + " 台在线）");
                     setState(STATE_CONNECTED);
                     Thread session = new Thread(() -> sessionLoop(server, gen), "HFX-Session-" + server.getId());
@@ -1465,7 +1696,16 @@ public class ServerService extends Service implements ServiceConnection {
                     java.util.List<top.weixiansen574.hybridfilexfer.core.bean.RemoteFile> pending =
                             server.checkPending();
                     if (!pending.isEmpty() && !server.isTransferring()) {
-                        pullPendingFiles(server, pending);
+                        // 自动拉取仍在本会话线程同步执行，断连收尾不会与传输线程抢着释放
+                        // native 缓冲；这段期间由接收等待循环驱动 PAUSE_STATE 心跳并读取
+                        // PAUSE_REPLY / SPEED_LIMIT / CANCEL（见 HFXServer.pollPeerControlWhileReceiving）。
+                        // 手动在界面里发起的传输在别的线程，会话循环照常每 250ms 写心跳。
+                        server.setReceivePumpDrivesPauseSync(true);
+                        try {
+                            pullPendingFiles(server, pending);
+                        } finally {
+                            server.setReceivePumpDrivesPauseSync(false);
+                        }
                     }
                 } catch (Throwable e) {
                     debugFile("checkPending failed (" + server.getDisplayName() + "): " + e);
@@ -1783,6 +2023,28 @@ public class ServerService extends Service implements ServiceConnection {
         }
     }
 
+    /**
+     * 取一条控制连接的**来源地址**（扫码授权的地址限定要用它）。
+     *
+     * <p>取不到时返回 null。{@link QrAuthorizationStore#findFor} 对 null **判不匹配**，
+     * 所以这条连接会被拒 —— 这是刻意的：扫码路径上地址取不到说明哪一层出了问题，
+     * 宁可让用户重扫一次，也不要悄悄退化成"不做地址限定"（见 addressMatches 的注释）。
+     */
+    private static InetAddress remoteAddressOf(SocketChannel socket) {
+        if (socket == null) {
+            return null;
+        }
+        try {
+            java.net.SocketAddress address = socket.getRemoteAddress();
+            if (address instanceof java.net.InetSocketAddress) {
+                return ((java.net.InetSocketAddress) address).getAddress();
+            }
+        } catch (Throwable ignored) {
+            // 连接已经关了 / 地址族不支持：按"取不到"处理
+        }
+        return null;
+    }
+
     /** 握手卡死时的兜底：超时后关掉这条控制通道，免得把 accept 循环堵住。 */
     private final class HandshakeGuard implements Runnable {
         private final HFXServer server;
@@ -1852,6 +2114,8 @@ public class ServerService extends Service implements ServiceConnection {
         // 「先立旗再 setState：setState 会调 updateNotification()，停止期间绝不能再 post，
         //  否则 onDestroy 那一次会把系统刚撤掉的前台通知重新贴回来」
         stopping = true;
+        // 服务自己的通知心跳也一起停：停止后既不再 notify，也不再排下一拍
+        stopNotificationTicker();
         active = false;
         stopLoop(true);
         setState(STATE_STOPPED);
@@ -1863,6 +2127,7 @@ public class ServerService extends Service implements ServiceConnection {
 
     @Override
     public void onDestroy() {
+        stopNotificationTicker();
         if (globalProgress != null) {
             globalProgress.destroy();
             globalProgress = null;
@@ -2133,52 +2398,27 @@ public class ServerService extends Service implements ServiceConnection {
         }
     }
 
-    private Notification buildNotification() {
-        // 通知上现在挂着哪一条传输：有分享发送任务就是那个任务（多任务时是聚合视图）
-        TransferView view = currentTransferView();
-        // 点通知要落到哪个任务的面板：有进度条就是进度条上那个任务（队列头），
-        // 没有进度条（准备中 / 排队中 / 刚收尾）也照样落到任务面板上。
-        //
-        // 以前这里只认 view.taskId：没有进度可显示的那几段（准备、排队、传完的那 1.5 秒）
-        // contentIntent 退回 MiuixMainActivity，用户点了通知看到的就是「App 主页」——
-        // 报的「点通知仍打开主页」正是这条路。现在只要表里还有任务，就一定落到它的面板。
-        int targetTaskId = (view != null && view.taskId > 0)
-                ? view.taskId : SendTasks.panelTargetTaskId();
-        Intent openIntent;
-        int requestCode = 0;
-        if (targetTaskId != lastNotifiedTaskId) {
-            // 只在目标变化时打一行（500ms 一帧全打会把日志刷满）：排查「点通知落到哪」时
-            // 直接看这行 —— taskId=N（任务面板）或者 （主界面）
-            Log.i(TAG, "通知点击目标 taskId=" + targetTaskId
-                    + (targetTaskId > 0 ? "（任务面板）" : "（主界面）"));
-        }
-        lastNotifiedTaskId = targetTaskId;
-        if (targetTaskId > 0) {
-            // 点通知 → 回到「这个任务」的进度面板。
-            // 面板还在就是它自己（同 taskId 只会有一个窗口），被划掉了就重建一个绑到同一个 taskId，
-            // 进度接着显示。requestCode 按 taskId 区分，几个任务的 PendingIntent 不会互相顶掉。
-            openIntent = SendTasks.panelIntent(this, targetTaskId);
-            requestCode = NOTIFICATION_TASK_REQUEST_BASE + targetTaskId;
-        } else {
-            openIntent = new Intent(this, top.weixiansen574.hybridfilexfer.compose.MiuixMainActivity.class);
-            openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            // 点通知 → 回到应用并重新弹出接收进度窗口
-            openIntent.putExtra("hfx_show_transfer", true);
-        }
-        PendingIntent contentIntent = PendingIntent.getActivity(this, requestCode, openIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    /**
+     * 算出“此刻应该贴出去的那一帧通知”的内容（纯决策在 {@link TransferNotification}）。
+     *
+     * <p>这是所有通知路径（服务心跳、通知按钮、状态变化、goForeground）的唯一入口：
+     * 进度/常驻文案、点通知落到哪、挂哪几颗按钮、要不要当 group summary，全看这一帧。
+     */
+    private TransferNotification.Frame currentFrame() {
+        return frameFor(currentTransferView());
+    }
 
-        Intent stopIntent = new Intent(this, ServerService.class);
-        stopIntent.setAction(ACTION_STOP);
-        PendingIntent stopPendingIntent;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            stopPendingIntent = PendingIntent.getForegroundService(this, 1, stopIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        } else {
-            stopPendingIntent = PendingIntent.getService(this, 1, stopIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    /** 由已经读到的传输视图套出通知帧（刷新路径只读一次视图，保证签名和内容来自同一帧） */
+    private TransferNotification.Frame frameFor(TransferNotification.View view) {
+        // 只有队列里确实还有没收尾的分享任务（syncTaskNotifications 会给它们各贴一条子通知）时，
+        // 总通知才当 group summary。没有子通知还标 summary 就是一条“孤立的组摘要”——
+        // 手动发送/接收、电脑推送这些没有 SendTasks 的传输以前一直这样，系统对它的更新
+        // 并不友好。没有子通知时就当一条普通的常驻前台通知。
+        boolean groupSummary = hasUnfinishedSendTasks();
+        if (view != null) {
+            return TransferNotification.Frame.progress(view, SendTasks.panelTargetTaskId(),
+                    getString(R.string.notification_receiving), groupSummary);
         }
-
         String title;
         String text;
         if (state == STATE_CONNECTED) {
@@ -2197,44 +2437,172 @@ public class ServerService extends Service implements ServiceConnection {
             title = getString(R.string.notification_waiting_title);
             text = getString(R.string.notification_waiting_text);
         }
+        return TransferNotification.Frame.idle(title, text, SendTasks.panelTargetTaskId(), groupSummary);
+    }
+
+    /** 队列里有没有没收尾的分享任务（准备中/排队/在传/暂停/让出都算） */
+    private boolean hasUnfinishedSendTasks() {
+        for (SendTasks.TaskInfo info : SendTasks.queueSnapshot()) {
+            if (!info.isFinished()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** 把一帧内容套成真正的 Notification（按钮的 PendingIntent、点开的 Activity 在这里才碰 Android） */
+    private Notification buildNotification(TransferNotification.Frame frame) {
+        int targetTaskId = frame.targetTaskId;
+        // 点击落点的唯一裁决：连接级传输 → 紧凑进度窗；分享任务 → 任务自己的面板；
+        // 完全空闲才回主界面。这里按纯策略的 kind 映射真实 Activity，不按 taskId 猜。
+        TransferNotification.ClickTarget click = TransferNotification.clickTargetFor(frame);
+        Intent openIntent;
+        int requestCode = click.requestCode;
+        if (targetTaskId != lastNotifiedTaskId) {
+            // 只在目标变化时打一行（500ms 一帧全打会把日志刷满）：排查「点通知落到哪」时
+            // 直接看这行 —— 任务面板 / 紧凑进度窗 / 主界面
+            Log.i(TAG, "通知点击目标 taskId=" + targetTaskId
+                    + " kind=" + click.kind);
+        }
+        lastNotifiedTaskId = targetTaskId;
+        switch (click.kind) {
+            case SHARE_TASK_PANEL:
+                // 点通知 → 回到「这个任务」的紧凑面板（ShareActivity 本来就是 Dialog 小窗）。
+                // 面板还在就是它自己（同 taskId 只会有一个窗口），被划掉了就重建一个绑到同一个 taskId，
+                // 进度接着显示。requestCode 按 taskId 区分，几个任务的 PendingIntent 不会互相顶掉。
+                openIntent = SendTasks.panelIntent(this, click.taskId);
+                break;
+            case COMPACT_PROGRESS:
+                // 连接级传输（手动发送/接收、←复制拉取、电脑推送自动拉取）：只开紧凑进度窗。
+                // 该 Activity 在清单里声明了独立 taskAffinity + Dialog 主题，不会把主界面任务带到前台；
+                // 进度/暂停/取消由服务与应用内共用同一份真实状态，不依赖主界面/悬浮窗是否在前台。
+                openIntent = new Intent(this,
+                        top.weixiansen574.hybridfilexfer.compose.TransferProgressActivity.class);
+                openIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                openIntent.putExtra(
+                        top.weixiansen574.hybridfilexfer.compose.TransferProgressActivity.EXTRA_CONNECTION_ID,
+                        click.connectionId);
+                break;
+            case MAIN_APP:
+            default:
+                openIntent = new Intent(this, top.weixiansen574.hybridfilexfer.compose.MiuixMainActivity.class);
+                openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                // 空闲常驻通知点开才正常进主界面
+                openIntent.putExtra("hfx_show_transfer", true);
+                break;
+        }
+        PendingIntent contentIntent = PendingIntent.getActivity(this, requestCode, openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         NotificationCompat.Builder builder = new NotificationCompat.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.baseline_upload_24)
-                .setContentTitle(title)
-                .setContentText(text)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(text))
+                .setContentTitle(frame.title)
+                .setContentText(frame.text)
+                .setStyle(new NotificationCompat.BigTextStyle().bigText(frame.bigText))
                 .setContentIntent(contentIntent)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                // 这条是「总通知」（summary）：每个任务另有一条自己的子通知
-                // （见 syncTaskNotifications）。收起时通知栏只显示这一条合计，
-                // 下拉展开才逐条列出各任务、各带自己的按钮。
-                .setGroup(GROUP_TASKS)
-                .setGroupSummary(true);
-        // 卡片上的按钮（现代 Android 卡片收起时只放前 3 颗，所以有任务时不再挂「停止服务」）：
-        //   正在传 / 暂停着：[暂停 或 继续] [取消（保留）] [取消（删除）]
-        //   只是在准备 / 排队：[取消（保留）] [取消（删除）]
-        //   完全没有任务：      [停止]（和以前一样，停止整个后台服务）
-        if (targetTaskId > 0) {
-            boolean thisTaskLive = view != null && view.taskId == targetTaskId;
-            if (thisTaskLive) {
-                boolean paused = view.paused;
-                builder.addAction(0, paused ? "继续" : "暂停", taskActionIntent(
-                        paused ? ACTION_TASK_RESUME : ACTION_TASK_PAUSE,
-                        paused ? NOTIFICATION_RESUME_REQUEST_BASE : NOTIFICATION_PAUSE_REQUEST_BASE,
-                        targetTaskId));
-            }
-            builder.addAction(0, "取消（保留）", taskActionIntent(
-                    ACTION_TASK_CANCEL_KEEP, NOTIFICATION_CANCEL_KEEP_REQUEST_BASE, targetTaskId));
-            builder.addAction(0, "取消（删除）", taskActionIntent(
-                    ACTION_TASK_CANCEL_DELETE, NOTIFICATION_CANCEL_DELETE_REQUEST_BASE, targetTaskId));
-        } else {
-            builder.addAction(0, getString(R.string.notification_stop), stopPendingIntent);
+                // 前台服务通知立刻显示，不要被系统的 FGS 通知延迟窗口（后台启动时最多约 10 秒）藏掉
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE);
+        if (frame.groupSummary) {
+            // 只有确实有子通知（未收尾的分享任务，见 syncTaskNotifications）时才当组摘要
+            builder.setGroup(GROUP_TASKS).setGroupSummary(true);
         }
-        // 传输中：通知栏直接显示进度（发送/接收挑当前有活动的那一路，全局可见、不依赖悬浮窗权限）
-        applyTransferProgress(builder, view);
+        if (frame.hasProgress) {
+            builder.setProgress(100, frame.percent, false);
+        }
+        // 卡片上的按钮（现代 Android 卡片收起时只放前 3 颗，所以有任务/传输时不再挂「停止服务」）：
+        //   分享任务在传 / 暂停着：[暂停 或 继续] [取消（保留）] [取消（删除）]
+        //   连接级传输在传/暂停：[暂停 或 继续] [取消（保留）] [取消（删除）]
+        //   只是在准备 / 排队：[取消（保留）] [取消（删除）]
+        //   完全没有传输：      [停止]（和以前一样，停止整个后台服务）
+        PendingIntent stopPendingIntent = null;
+        for (TransferNotification.ActionKind kind : frame.actions) {
+            if (kind == TransferNotification.ActionKind.STOP_SERVICE) {
+                if (stopPendingIntent == null) {
+                    stopPendingIntent = stopServicePendingIntent();
+                }
+                builder.addAction(0, getString(R.string.notification_stop), stopPendingIntent);
+            } else {
+                builder.addAction(0, kind.label, notificationActionIntent(kind, targetTaskId, frame.connectionId));
+            }
+        }
         return builder.build();
+    }
+
+    private PendingIntent stopServicePendingIntent() {
+        Intent stopIntent = new Intent(this, ServerService.class);
+        stopIntent.setAction(ACTION_STOP);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, 1, stopIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
+        return PendingIntent.getService(this, 1, stopIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
+    /**
+     * 通知按钮的 PendingIntent：任务级动作带 taskId，连接级动作带 connectionId。
+     *
+     * <p>每条动作的 requestCode 段互不重叠（任务 7000/7500/8000/8500、连接 9000/9300/9600/9900），
+     * Intent 的 action 也不同，PendingIntent 不会互相顶掉。
+     */
+    private PendingIntent notificationActionIntent(TransferNotification.ActionKind kind,
+                                                   int targetTaskId, int connectionId) {
+        Intent intent = new Intent(this, ServerService.class);
+        int requestCode;
+        switch (kind) {
+            case PAUSE_TASK:
+                intent.setAction(ACTION_TASK_PAUSE);
+                intent.putExtra(EXTRA_TASK_ID, targetTaskId);
+                requestCode = NOTIFICATION_PAUSE_REQUEST_BASE + targetTaskId;
+                break;
+            case RESUME_TASK:
+                intent.setAction(ACTION_TASK_RESUME);
+                intent.putExtra(EXTRA_TASK_ID, targetTaskId);
+                requestCode = NOTIFICATION_RESUME_REQUEST_BASE + targetTaskId;
+                break;
+            case CANCEL_KEEP_TASK:
+                intent.setAction(ACTION_TASK_CANCEL_KEEP);
+                intent.putExtra(EXTRA_TASK_ID, targetTaskId);
+                requestCode = NOTIFICATION_CANCEL_KEEP_REQUEST_BASE + targetTaskId;
+                break;
+            case CANCEL_DELETE_TASK:
+                intent.setAction(ACTION_TASK_CANCEL_DELETE);
+                intent.putExtra(EXTRA_TASK_ID, targetTaskId);
+                requestCode = NOTIFICATION_CANCEL_DELETE_REQUEST_BASE + targetTaskId;
+                break;
+            case PAUSE_CONNECTION:
+                intent.setAction(ACTION_CONNECTION_PAUSE);
+                intent.putExtra(EXTRA_CONNECTION_ID, connectionId);
+                requestCode = NOTIFICATION_CONN_PAUSE_REQUEST_BASE + connectionId;
+                break;
+            case RESUME_CONNECTION:
+                intent.setAction(ACTION_CONNECTION_RESUME);
+                intent.putExtra(EXTRA_CONNECTION_ID, connectionId);
+                requestCode = NOTIFICATION_CONN_RESUME_REQUEST_BASE + connectionId;
+                break;
+            case CANCEL_KEEP_CONNECTION:
+                intent.setAction(ACTION_CONNECTION_CANCEL_KEEP);
+                intent.putExtra(EXTRA_CONNECTION_ID, connectionId);
+                requestCode = NOTIFICATION_CONN_CANCEL_KEEP_REQUEST_BASE + connectionId;
+                break;
+            case CANCEL_DELETE_CONNECTION:
+                intent.setAction(ACTION_CONNECTION_CANCEL_DELETE);
+                intent.putExtra(EXTRA_CONNECTION_ID, connectionId);
+                requestCode = NOTIFICATION_CONN_CANCEL_DELETE_REQUEST_BASE + connectionId;
+                break;
+            default:
+                throw new IllegalArgumentException("not a notification button: " + kind);
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(this, requestCode, intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        }
+        return PendingIntent.getService(this, requestCode, intent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     /**
@@ -2261,75 +2629,21 @@ public class ServerService extends Service implements ServiceConnection {
     // 通知栏进度（正在发送/接收 xx%）
     // ------------------------------------------------------------------
 
-    /** 上次进度帧 post 的时刻（elapsedRealtime；0 表示当前没有在跟进度） */
-    private long progressNotifyAt;
     /** 速率采样：上次采样的累计已传字节 / 时刻 / 一阶平滑后的速率 */
     private long sampleBytes;
     private long sampleAt;
     private long sampleSpeed;
-    /** 通知栏现在贴的是不是「正在发送/接收 xx%」：传完时靠它触发一次回落到常驻文案 */
-    private volatile boolean progressShown;
     /**
      * 通知上一次贴出去时，contentIntent 落在哪个任务（-1 = 落在主界面）。
      *
-     * <p>没有进度可显示的时候（准备中 / 排队中 / 等电脑连接）通知本来是<b>不刷</b>的 —— 这是为省电，
-     * 每 50ms 无脑 notify 会掉帧、发烫。但「点通知该落到哪个任务的面板」是会变的：
+     * <p>没有进度可显示的时候（准备中 / 排队中 / 等电脑连接）通知不重复刷 —— 这是为省电，
+     * 内容没变就不该反复 notify（见 {@link TransferNotification.RefreshGate}）。
+     * 但「点通知该落到哪个任务的面板」是会变的：
      * 新任务刚建好的那一瞬间，通知还挂着服务启动时那条「点开主页」的 contentIntent，
      * 用户点它看到的就是 App 主页（报的「点通知仍打开主页」另一条路）。
-     * 所以记下最后一次贴出去的目标，目标一变就补刷一帧。
+     * 现在目标(taskId)和按钮都进了帧签名，一变就会立刻补刷一帧。
      */
     private volatile int lastNotifiedTaskId = Integer.MIN_VALUE;
-
-    /**
-     * 通知栏要显示的一条传输：哪个方向、当前文件、已传多少、速率。
-     *
-     * <p>发送和接收不会同时进行（一次会话只有一个传输线程），{@link #currentTransferView()}
-     * 挑"当下有活动的那一路"，两者都空就是没有传输。
-     */
-    private static final class TransferView {
-        /** 分享发送任务的 taskId；-1 = 不是任务（电脑推送 / 双窗口「← 复制」那两路） */
-        final int taskId;
-        final boolean sending;
-        final String name;
-        final long done;
-        final long total;
-        final long speed;
-        /** 参与聚合的任务数（1 = 单个任务或者不是任务） */
-        final int taskCount;
-        /** 多任务时的展开明细（每行一个任务：文件名 · 百分比 · 各自的速率） */
-        final String multiDetail;
-        /** 这个任务现在是暂停着（用户按的暂停 / 为了给别的任务让路而停住） */
-        final boolean paused;
-
-        TransferView(boolean sending, String name, long done, long total, long speed) {
-            this(-1, sending, name, done, total, speed, 1, "", false);
-        }
-
-        TransferView(int taskId, boolean sending, String name, long done, long total, long speed,
-                     int taskCount, String multiDetail) {
-            this(taskId, sending, name, done, total, speed, taskCount, multiDetail, false);
-        }
-
-        TransferView(int taskId, boolean sending, String name, long done, long total, long speed,
-                     int taskCount, String multiDetail, boolean paused) {
-            this.taskId = taskId;
-            this.sending = sending;
-            this.name = name == null ? "" : name;
-            this.done = done;
-            this.total = total;
-            this.speed = speed;
-            this.taskCount = Math.max(1, taskCount);
-            this.multiDetail = multiDetail == null ? "" : multiDetail;
-            this.paused = paused;
-        }
-
-        int percent() {
-            if (total <= 0) {
-                return 0;
-            }
-            return (int) Math.max(0, Math.min(100, done * 100 / total));
-        }
-    }
 
     /** 每个发送任务自己的速率采样（多任务并发时各算各的，不能共用一个） */
     private final java.util.Map<Integer, TaskSpeed> taskSpeeds = new java.util.HashMap<>();
@@ -2386,11 +2700,11 @@ public class ServerService extends Service implements ServiceConnection {
      * {@code sendProgress} 和 {@code blockProgress} 在每次开始传输时都会被 reset，
      * 所以"有数的那一路"就是正在传的那一路，不会把上一次传输的数字贴上来。
      */
-    private TransferView currentTransferView() {
+    private TransferNotification.View currentTransferView() {
         // 0) 分享发送任务（多任务会话表 SendTasks）：有任务在传就以任务为准 ——
         //    这条通知的 contentIntent 要落到「这个任务」的面板（用户报的「点通知回不到任务1」）。
         //    读的是队列快照（只读）：顺序就是队列顺序 —— 正在传的在最前，排队中的跟在后面。
-        TransferView queueView = sendTaskView(SendTasks.queueSnapshot());
+        TransferNotification.View queueView = sendTaskView(SendTasks.queueSnapshot());
         if (queueView != null) {
             return queueView;
         }
@@ -2402,11 +2716,18 @@ public class ServerService extends Service implements ServiceConnection {
                 // 按块记的真值比回调里的 targetSize 更贴近"已经落盘"，取大的那个
                 done = Math.max(done, server.blockProgress.getDoneBytes());
             }
+            // 电脑推送自动拉取也是连接级传输：暂停闸门在 HFXServer 上（r22/r23 的
+            // receivePumpDrivesPauseSync / pollPeerControlWhileReceiving 负责与电脑同步）。
+            // 通知的暂停/继续按钮直接作用于这个闸门，标题/按钮反映它当前是否真的暂停。
+            boolean paused = server != null && server.isTransferPaused();
             long speed = 0;
-            for (ChannelLive channel : live.channelSnapshot()) {
-                speed += channel.speed;
+            if (!paused) {
+                for (ChannelLive channel : live.channelSnapshot()) {
+                    speed += channel.speed;
+                }
             }
-            return new TransferView(false, shortName(live.name), done, live.total, speed);
+            return TransferNotification.View.connection(live.connectionId, false,
+                    shortName(live.name), done, live.total, paused ? 0L : speed, paused);
         }
         for (HFXServer server : HFXServer.snapshot()) {
             try {
@@ -2414,18 +2735,22 @@ public class ServerService extends Service implements ServiceConnection {
                 if (!server.isTransferring()) {
                     continue;
                 }
+                boolean paused = server.isTransferPaused();
+                long shownSpeed = paused ? 0L : sampleSpeed;
                 top.weixiansen574.hybridfilexfer.core.BlockProgress.Snapshot sent =
                         server.sendProgress.snapshot();
                 if (sent.totalSize > 0 && sent.doneBytes > 0) {
-                    return new TransferView(true, shortName(server.sendProgress.currentPath()),
-                            sent.doneBytes, sent.totalSize, sampleSpeed);
+                    return TransferNotification.View.connection(server.getId(), true,
+                            shortName(server.sendProgress.currentPath()),
+                            sent.doneBytes, sent.totalSize, shownSpeed, paused);
                 }
                 // 应用内「← 复制」拉取：接收进度记在 blockProgress 上（电脑推送那条路走上面的 Live）
                 top.weixiansen574.hybridfilexfer.core.BlockProgress.Snapshot got =
                         server.blockProgress.snapshot();
                 if (got.totalSize > 0 && got.doneBytes > 0) {
-                    return new TransferView(false, shortName(server.blockProgress.currentPath()),
-                            got.doneBytes, got.totalSize, sampleSpeed);
+                    return TransferNotification.View.connection(server.getId(), false,
+                            shortName(server.blockProgress.currentPath()),
+                            got.doneBytes, got.totalSize, shownSpeed, paused);
                 }
             } catch (Throwable ignored) {
             }
@@ -2443,7 +2768,7 @@ public class ServerService extends Service implements ServiceConnection {
      * @return null = 眼下没有任务真的占着传输通道（只有准备中 / 只在排队的），
      *         通知该走原来那套「已连接 / 等待连接」的文案（和以前 transferringTasks() 的口径一致）
      */
-    private TransferView sendTaskView(java.util.List<SendTasks.TaskInfo> queue) {
+    private TransferNotification.View sendTaskView(java.util.List<SendTasks.TaskInfo> queue) {
         if (queue == null || queue.isEmpty()) {
             return null;
         }
@@ -2465,10 +2790,9 @@ public class ServerService extends Service implements ServiceConnection {
         long now = SystemClock.elapsedRealtime();
         if (shown.size() == 1) {
             SendTasks.TaskInfo info = shown.get(0);
-            boolean paused = info.state == SendTask.STATE_PAUSED
-                    || info.state == SendTask.STATE_SUSPENDED;
-            return new TransferView(info.taskId, true, shortName(info.fileName), info.doneBytes,
-                    info.totalBytes, paused ? 0L : taskSpeed(info, now), 1, "", paused);
+            boolean paused = taskPaused(info);
+            return TransferNotification.View.task(info.taskId, shortName(info.fileName),
+                    info.doneBytes, info.totalBytes, paused ? 0L : taskSpeed(info, now), paused);
         }
         long doneSum = 0L;
         long totalSum = 0L;
@@ -2476,7 +2800,8 @@ public class ServerService extends Service implements ServiceConnection {
         StringBuilder detail = new StringBuilder();
         for (int i = 0; i < shown.size(); i++) {
             SendTasks.TaskInfo info = shown.get(i);
-            long speed = taskSpeed(info, now);
+            boolean taskPaused = taskPaused(info);
+            long speed = taskPaused ? 0L : taskSpeed(info, now);
             doneSum += info.doneBytes;
             totalSum += info.totalBytes;
             speedSum += speed;
@@ -2493,19 +2818,35 @@ public class ServerService extends Service implements ServiceConnection {
                 } else {
                     detail.append("等待中（前面还有 ").append(info.aheadCount).append(" 个）");
                 }
+            } else if (taskPaused) {
+                // 用户按的暂停 / 让出通道 / 电脑端暂停共享连接：都算真的停了
+                detail.append(info.percent()).append("% · 已暂停");
             } else if (speed > 0L) {
                 detail.append(info.percent()).append('%')
                         .append(" · ").append(GlobalProgress.formatSpeed(speed));
             } else {
                 detail.append(info.percent()).append('%');
-                if (info.state != SendTask.STATE_SENDING) {
-                    detail.append(" · 已暂停");
-                }
             }
         }
         // 点通知落到队列头的那个任务（正在传的那个，队列快照已经把它排在最前）
-        return new TransferView(shown.get(0).taskId, true, "", doneSum, totalSum, speedSum,
-                shown.size(), detail.toString());
+        return TransferNotification.View.tasks(shown.get(0).taskId, doneSum, totalSum, speedSum,
+                shown.size(), detail.toString(), taskPaused(shown.get(0)));
+    }
+
+    /**
+     * 这个分享任务此刻是不是真的停着：用户暂停 / 让出通道是任务状态本身；
+     * 电脑端暂停共享连接（PAUSE_REPLY）时任务 state 仍是 SENDING，但闸门已经合上
+     * （见 {@link SendTask#isPausedByConnection()}）。通知的标题和按钮必须按后者也显示"已暂停/继续"。
+     */
+    private boolean taskPaused(SendTasks.TaskInfo info) {
+        if (info.state == SendTask.STATE_PAUSED || info.state == SendTask.STATE_SUSPENDED) {
+            return true;
+        }
+        if (info.state == SendTask.STATE_SENDING) {
+            SendTask task = SendTasks.get(info.taskId);
+            return task != null && task.isPausedByConnection();
+        }
+        return false;
     }
 
     /**
@@ -2516,7 +2857,7 @@ public class ServerService extends Service implements ServiceConnection {
      * 暂停 / 让出通道 / 排队中的一律 0：它们本来就没有数据在流动。
      */
     private long taskSpeed(SendTasks.TaskInfo info, long now) {
-        if (info.state != SendTask.STATE_SENDING) {
+        if (info.state != SendTask.STATE_SENDING || taskPaused(info)) {
             return 0L;
         }
         if (info.speed > 0L) {
@@ -2550,94 +2891,72 @@ public class ServerService extends Service implements ServiceConnection {
     }
 
     /**
-     * 全局进度每 50ms tick 一次，这里再限速成 500ms 一帧贴到通知栏。
+     * 刷新通知的唯一入口（主线程）。
      *
-     * <p><b>停止流程里一律不 post</b>（和 {@link #updateNotification()} 同一条规矩）：
-     * 否则 stopEverything() 刚 cancel 掉的前台通知会被这一帧重新贴回通知栏，
-     * 用户又得面对一条滑不掉的 ongoing 通知（刚修过的那个 bug）。
+     * <p>由 ServerService 自己的 notificationTicker 每 100ms 调一次（force=false），
+     * 也由状态变化（updateNotification）/ 通知按钮 / goForeground 调。是否真的 notify
+     * 由 {@link #notifyGate} 按帧签名、500ms 进度门闩与“进度→空闲立刻回落”的规则决定。
+     *
+     * <p>通知进度不再由 GlobalProgress（前台浮窗的 50ms ticker）带着走：应用内的进度弹窗
+     * 被点空白收起、Compose 悬浮窗是否显示，都不影响这里；它只认服务活着 + 当前有没有
+     * 传输（SendTasks / 连接级发送接收 / 电脑推送 Live）。
+     *
+     * <p><b>停止流程里一律不 post</b>（stopping 旗，和旧实现同一条规矩）：
+     * 否则 stopEverything() 刚 cancel 掉的前台通知会被下一拍重新贴回通知栏。
      */
-    void refreshProgressNotification() {
+    private void refreshNotification(boolean force) {
         if (stopping) {
             return;
         }
         long now = SystemClock.elapsedRealtime();
-        if (progressNotifyAt != 0 && now - progressNotifyAt < PROGRESS_NOTIFY_INTERVAL_MS) {
+        TransferNotification.View view;
+        try {
+            view = currentTransferView();
+        } catch (Throwable e) {
+            Log.w(TAG, "read transfer view failed", e);
             return;
         }
-        TransferView view = currentTransferView();
-        if (view == null) {
-            if (!progressShown) {
-                // 没有进度可显示：只在「点通知落到哪个任务」变了的时候补刷一帧
-                // （任务刚建好 / 排队中 → 通知的 contentIntent 必须换到那个任务的面板）
-                if (SendTasks.panelTargetTaskId() != lastNotifiedTaskId) {
-                    updateNotification();
-                }
-                return;
-            }
-            // 传输结束 / 取消 / 停止：换回原来的常驻文案（只刷这一次，之后回到"状态变了才刷"）
-            progressShown = false;
-            progressNotifyAt = 0;
-            sampleAt = 0;
-            sampleBytes = 0;
-            sampleSpeed = 0;
-            taskSpeeds.clear();
-            updateNotification();
-            return;
-        }
-        progressNotifyAt = now;
         // 任务那一路的速率是 sendTaskView 里按 taskId 各自采的，这里只兜「不是任务」的老路径
-        if (view.speed <= 0 && view.taskId <= 0) {
+        if (view != null && view.speed <= 0 && view.taskId <= 0 && !view.paused) {
             sampleTransferSpeed(view.done, now);
         }
-        updateNotification();
-    }
-
-    /**
-     * 把进度写进通知栏（仍然用同一个常驻通知、同一个渠道，只换标题/正文和进度条）。
-     *
-     * <p>标题：「正在发送文件 · 45%」；正文：「file.mp4 · 12.3 MB / 600 MB · 24.1 MB/s」。
-     * 到 100% 时不写「正在发送 99%」那种残留字面，改成「收尾中」，下一次 tick 就回到常驻文案。
-     * setOngoing(true) / setOnlyAlertOnce(true) 在外面已经设好，这些帧只改内容、不响不弹。
-     */
-    private void applyTransferProgress(NotificationCompat.Builder builder, TransferView view) {
-        if (view == null || view.total <= 0) {
+        TransferNotification.Frame frame;
+        try {
+            frame = frameFor(view);
+        } catch (Throwable e) {
+            Log.w(TAG, "build notification frame failed", e);
             return;
         }
-        int pct = view.percent();
-        String title;
-        if (view.taskCount > 1) {
-            // 多任务并发：一条通知给合计（前台服务只能有一条常驻通知，拆成多条会和
-            // 「等电脑连接」那条同时挂着，用户更分不清）。展开明细里每个任务一行、
-            // 各算各的速率；点它落到最近那个任务的面板，其它任务的面板各自的窗口都在跑。
-            title = view.taskCount + " 个任务 · " + pct + "%"
-                    + (pct < 100 && view.speed > 0 ? " · " + GlobalProgress.formatSpeed(view.speed) : "");
-        } else {
-            String base = view.sending ? "正在发送文件" : getString(R.string.notification_receiving);
-            if (pct >= 100) {
-                title = base + " · 收尾中";
-            } else if (view.paused) {
-                title = "已暂停 · " + pct + "%";
-            } else {
-                title = base + " · " + pct + "%";
+        String signature = frame.signature();
+        boolean hasProgress = frame.hasProgress;
+        if (!notifyGate.shouldPost(signature, hasProgress, now, force)) {
+            return;
+        }
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (manager == null) {
+                return;
             }
+            manager.notify(NOTIFICATION_ID, buildNotification(frame));
+            // notify 成功后才记账：失败/被拒时下一拍还会重试同一帧
+            notifyGate.record(signature, hasProgress, now);
+            if (!hasProgress) {
+                // 传输结束/取消/停在一半：上一单的速率采样清干净，下一单从 0 起算
+                sampleAt = 0;
+                sampleBytes = 0;
+                sampleSpeed = 0;
+                taskSpeeds.clear();
+            }
+            // 总通知刷新的同时把「每任务一条」的子通知对齐（内容没变的子通知不发）
+            syncTaskNotifications();
+        } catch (Throwable e) {
+            Log.w(TAG, "updateNotification failed", e);
         }
-        StringBuilder detail = new StringBuilder();
-        if (!view.name.isEmpty()) {
-            detail.append(view.name).append(" · ");
-        }
-        detail.append(GlobalProgress.formatSize(Math.min(view.done, view.total)))
-                .append(" / ")
-                .append(GlobalProgress.formatSize(view.total));
-        if (pct < 100 && view.speed > 0) {
-            detail.append(" · ").append(GlobalProgress.formatSpeed(view.speed));
-        }
-        // 多任务时正文保持合计，展开（BigText）里给每个任务各自一行
-        String bigText = view.multiDetail.isEmpty() ? detail.toString() : view.multiDetail;
-        builder.setContentTitle(title)
-                .setContentText(detail.toString())
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(bigText))
-                .setProgress(100, pct, false);
-        progressShown = true;
+    }
+
+    /** 旧入口名保留：GlobalProgress 已不再调用它，委托给服务自己的刷新闸门 */
+    void refreshProgressNotification() {
+        refreshNotification(false);
     }
 
     /** 文件名部分（通知栏那一条横排放不下整条路径） */
@@ -2660,12 +2979,16 @@ public class ServerService extends Service implements ServiceConnection {
      * 不撤的话通知栏会一直挂着一堆「已完成」的条目，还得用户手动划。
      */
     private volatile java.util.Set<Integer> taskNotifyIds = java.util.Collections.emptySet();
+    /** 每个任务子通知上次成功 notify 时的内容签名（按通知 id）：没变就不重复发 */
+    private final java.util.Map<Integer, String> taskNotifySignatures = new ConcurrentHashMap<>();
 
     /**
-     * 把「每个任务一条通知」和任务队列对齐：还在的更新内容、新出现的贴出去、收尾的撤掉。
+     * 把「每个任务一条通知」和任务队列对齐：内容真的变了的才更新、新出现的贴出去、收尾的撤掉。
      *
-     * <p>调用点就是总通知刷新的那几处（进度帧 500ms 一帧 / 通知按钮 / 服务进前台），
-     * 对同一个 id 反复 notify 是幂等的，{@code setOnlyAlertOnce(true)} 保证不响不弹。
+     * <p>以前每帧（500ms）把队列里每个任务都重新 notify 一遍，多任务时一帧就是 1+N 次入队；
+     * 系统对每包通知入队有速率上限，多任务并发时很容易整帧被丢，连总通知的进度一起消失。
+     * 现在按 {@link TransferNotification#taskChildSignature} 去重：同一个 id 只有状态、
+     * 字节、速率、队列位次真的变了才 notify；没变的一律不发。
      *
      * <p>只有「还在队列里、且没收尾」的任务才占一条子通知：收尾的结果在面板里能看到，
      * 通知栏留着只会越堆越多（用户的诉求是「每个<b>传输任务</b>占一条」）。
@@ -2686,10 +3009,20 @@ public class ServerService extends Service implements ServiceConnection {
             }
             int id = NOTIFY_ID_TASK_BASE + info.taskId;
             alive.add(id);
-            try {
-                manager.notify(id, buildTaskNotification(info, order));
-            } catch (Throwable e) {
-                Log.w(TAG, "贴任务通知失败 taskId=" + info.taskId, e);
+            boolean pausedByConnection = info.state == SendTask.STATE_SENDING && taskPaused(info);
+            long shownSpeed = pausedByConnection ? 0L : info.speed;
+            String signature = TransferNotification.taskChildSignature(
+                    info.taskId, info.state, info.doneBytes, info.totalBytes,
+                    shownSpeed, info.aheadCount, pausedByConnection)
+                    + "\u001f" + order;
+            if (!signature.equals(taskNotifySignatures.get(id))) {
+                try {
+                    manager.notify(id, buildTaskNotification(info, order));
+                    // 只有 notify 成功才记签名：失败时下一拍还会重试
+                    taskNotifySignatures.put(id, signature);
+                } catch (Throwable e) {
+                    Log.w(TAG, "贴任务通知失败 taskId=" + info.taskId, e);
+                }
             }
             order++;
         }
@@ -2699,12 +3032,18 @@ public class ServerService extends Service implements ServiceConnection {
                 if (!alive.contains(id)) {
                     try {
                         manager.cancel(id);
+                        taskNotifySignatures.remove(id);
                     } catch (Throwable e) {
                         Log.w(TAG, "撤任务通知失败 id=" + id, e);
                     }
                 }
             }
             taskNotifyIds = alive;
+            for (Integer id : new ArrayList<>(taskNotifySignatures.keySet())) {
+                if (!alive.contains(id)) {
+                    taskNotifySignatures.remove(id);
+                }
+            }
         }
     }
 
@@ -2721,6 +3060,7 @@ public class ServerService extends Service implements ServiceConnection {
             }
         }
         taskNotifyIds = java.util.Collections.emptySet();
+        taskNotifySignatures.clear();
     }
 
     /**
@@ -2737,6 +3077,8 @@ public class ServerService extends Service implements ServiceConnection {
         boolean suspended = info.state == SendTask.STATE_SUSPENDED;
         boolean preparing = info.state == SendTask.STATE_PREPARING;
         boolean queued = info.isQueued();
+        // 电脑端暂停共享连接：任务 state 仍是 SENDING，但闸门已合上（见 SendTask#isPausedByConnection）
+        boolean pausedByConnection = sending && taskPaused(info);
 
         String name = shortName(info.fileName);
         StringBuilder text = new StringBuilder();
@@ -2751,6 +3093,8 @@ public class ServerService extends Service implements ServiceConnection {
             text.append("已暂停");
         } else if (suspended) {
             text.append("已让出通道（暂停着）");
+        } else if (pausedByConnection) {
+            text.append("已暂停");
         } else {
             text.append(sending ? "正在发送" : "正在接收");
         }
@@ -2760,7 +3104,7 @@ public class ServerService extends Service implements ServiceConnection {
                 text.append(" · ").append(GlobalProgress.formatSize(Math.min(info.doneBytes, info.totalBytes)))
                         .append(" / ").append(GlobalProgress.formatSize(info.totalBytes));
             }
-            if (sending && info.speed > 0) {
+            if (sending && !pausedByConnection && info.speed > 0) {
                 text.append(" · ").append(GlobalProgress.formatSpeed(info.speed));
             }
         }
@@ -2792,9 +3136,10 @@ public class ServerService extends Service implements ServiceConnection {
         }
         boolean live = sending || paused || suspended;
         if (live) {
-            builder.addAction(0, paused || suspended ? "继续" : "暂停", taskActionIntent(
-                    paused || suspended ? ACTION_TASK_RESUME : ACTION_TASK_PAUSE,
-                    paused || suspended ? NOTIFICATION_RESUME_REQUEST_BASE : NOTIFICATION_PAUSE_REQUEST_BASE,
+            boolean showResume = paused || suspended || pausedByConnection;
+            builder.addAction(0, showResume ? "继续" : "暂停", taskActionIntent(
+                    showResume ? ACTION_TASK_RESUME : ACTION_TASK_PAUSE,
+                    showResume ? NOTIFICATION_RESUME_REQUEST_BASE : NOTIFICATION_PAUSE_REQUEST_BASE,
                     info.taskId));
         }
         builder.addAction(0, "取消（保留）", taskActionIntent(
@@ -2804,20 +3149,19 @@ public class ServerService extends Service implements ServiceConnection {
         return builder.build();
     }
 
+    /**
+     * 状态变化（STATE_* / 接口上线 / 其它旧调用点）触发的刷新：同样走统一闸门，
+     * 内容没变就不重复 notify；停止流程由 {@link #refreshNotification(boolean)} 的 stopping 挡住。
+     */
     private void updateNotification() {
-        // 「停止流程开始后一律不 post：onDestroy 阶段 post 出去的通知没人再撤」
-        if (stopping) {
-            return;
-        }
-        try {
-            NotificationManager manager = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-            if (manager != null) {
-                manager.notify(NOTIFICATION_ID, buildNotification());
-            }
-            // 总通知刷新的同时把「每任务一条」的子通知也对齐（同一帧、同一份快照）
-            syncTaskNotifications();
-        } catch (Throwable e) {
-            Log.w(TAG, "updateNotification failed", e);
+        // setState 也会从监听/握手/会话线程调用（见 STATE_CONNECTING/STATE_STOPPED 等），
+        // 而 notifyGate、taskSpeeds、taskNotifySignatures 与 100ms 心跳都只在主线程读写。
+        // 后台线程一律投递到主线程再走统一闸门，避免与心跳并发改这些非线程安全状态；
+        // 已是主线程（onStartCommand/心跳/服务回调）则同步刷新，不增加延迟。
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            refreshNotification(false);
+        } else {
+            mainHandler.post(() -> refreshNotification(false));
         }
     }
 
@@ -2836,14 +3180,20 @@ public class ServerService extends Service implements ServiceConnection {
     }
 
     private void goForeground() {
-        Notification notification = buildNotification();
         try {
+            // 先算帧：startForeground 也要用同一套内容/按钮/进度（此刻若已经在传，进度与操作按钮一起上）
+            TransferNotification.Frame frame = currentFrame();
+            long now = SystemClock.elapsedRealtime();
+            Notification notification = buildNotification(frame);
             if (Build.VERSION.SDK_INT >= 34) {
                 startForeground(NOTIFICATION_ID, notification,
                         ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
             } else {
                 startForeground(NOTIFICATION_ID, notification);
             }
+            // startForeground 也算真正贴出去了一帧：记进闸门后心跳不会立刻重复 notify 同内容；
+            // 若系统拒绝/抛异常则不记账，下一拍心跳会重试。
+            notifyGate.record(frame.signature(), frame.hasProgress, now);
             // 服务刚起 / 重启时把还活着的任务的下一条通知补回来
             // （进程被系统杀掉重启后，之前的子通知已经没了，队列里的任务还在）
             syncTaskNotifications();

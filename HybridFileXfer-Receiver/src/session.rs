@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +46,15 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// 电脑只能干等超时：界面上一直显示「已连接」，手机一直显示「等待电脑连接」，
 /// 用户看到的就是「要等一分钟才连上」。
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(12);
+/// 传输进行中，多久既没有新数据也没有任何控制帧就判定对端已失联。
+///
+/// 手机在传输期间每约 250ms 会发 PAUSE_STATE（另有每 3 秒 PING），正常接收/发送
+/// 也持续有块流动；所以 12 秒既没有数据也没有控制帧，说明旧 TCP 已经是半开死链
+/// （典型场景：手机中途切换网络/关 Wi-Fi）。以前接收线程只在等下一个块头时死等，
+/// 控制通道的 500ms 空转也不做心跳判定，界面会一直停在“正在传输 0 KB/s”，
+/// 手机早已回主页等待连接，电脑却把重试入口占住。到点主动结束会话，由引擎复位
+/// 进度并进入重连/可重试状态。
+const TRANSFER_PEER_TIMEOUT: Duration = Duration::from_secs(12);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// 取消路径上写一帧 CANCEL 的时间上限。
 ///
@@ -55,6 +64,19 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// CANCEL 只有 2 字节，只要 socket 发送缓冲还有一点空就瞬间写完 ——
 /// 正常路径上这个超时一次也用不上，它只是把「可能永远等」变成「最多等半秒」。
 const CANCEL_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
+/// 本机取消时重建开场/快路径该写哪一帧。`sending`/`receiving` 是真实控制 guard，
+/// `discard_partial` 是用户在确认框里的「不保留」选择。
+/// * 只有真实处于接收或发送方向且选了不保留才发 `CANCEL_DISCARD`；
+/// * 接收方向发它是「电脑端未保留已收到的部分」的取消原因通知（手机发件端只据此选文案，
+///   绝不删除手机源文件）；发送方向发它才是让手机接收端删除已收到的半成品；
+/// * 保留进度或没有任何方向 guard 的残留标志一律发普通 `CANCEL`。
+fn cancel_frame_opcode(sending: bool, receiving: bool, discard_partial: bool) -> i16 {
+    if discard_partial && (sending || receiving) {
+        controller::CANCEL_DISCARD
+    } else {
+        controller::CANCEL
+    }
+}
 /// 收尾时等手机端结论帧（RESULT）的总上限。
 ///
 /// 不能用「socket 读超时」当保险：手机在收尾期间每 250ms 发一帧 PAUSE_STATE，
@@ -256,6 +278,17 @@ impl Drop for WebGrant {
 pub struct Session {
     /// 本会话对应的手机串号（多设备时用于对待发送队列分流）
     pub device: String,
+    #[cfg(feature = "cpui-pilot")]
+    pub(crate) receive_observer: Option<crate::receive_terminal::Publisher>,
+    /// CPUI 试用专用的发送方向权威终态发布端。与接收回执是完全独立的通道，
+    /// 只由引擎从 EngineOptions.send_observer 显式注入；None 时不发布任何事件，
+    /// 发送流程的协议与日志行为不变。
+    #[cfg(feature = "cpui-pilot")]
+    pub(crate) send_observer: Option<crate::send_terminal::Publisher>,
+    /// CPUI 试用专用的按轮发送只读遥测发布端。与 send_terminal 回执、接收
+    /// 回执和全局 receiver::PROGRESS 都独立；None 时不发布、旧流程零变化。
+    #[cfg(feature = "cpui-pilot")]
+    pub(crate) send_progress_observer: Option<crate::send_progress::Publisher>,
     /// 控制通道读/写端：开关关着时是透明包装（= 原来的 TcpStream），打开时走记录层。
     ///
     /// 换成包装类型而不是在每处调用点分支：`Session` 里有一百多处 proto 读写，
@@ -263,6 +296,12 @@ pub struct Session {
     reader: crate::pairing::stream::CtlReader,
     writer: crate::pairing::stream::CtlWriter,
     transfers: Vec<(String, DataChannel)>,
+    /// 本会话最近一次真实收到对端数据/控制帧的单调计数。
+    ///
+    /// 传输期间由控制帧读取（poll_control_during_transfer）和各传输线程在真实读写
+    /// 到字节时递增；不把“暂停时定时喂看门狗”算进来。传输循环据此发现半开死链
+    /// （手机切网后旧 socket 既没有 FIN 也没有 RST 的情况），避免永远停在 0 KB/s。
+    activity: Arc<AtomicU64>,
     /// 会话级配对密钥，只在开关打开且握手成功时有值。
     ///
     /// 建连循环里它能从局部变量借到，可 `rebuild_transfers` 要等到「用户点取消」
@@ -319,7 +358,14 @@ pub struct Session {
     usb_forward: Option<u16>,
     /// 上一次把限速值推给手机时的代次（见 ratelimit::configured_epoch）。
     /// 轮询里发现代次变了就补发一帧 SPEED_LIMIT。
+    ///
+    /// 3.10 起这一帧承载的是**每设备**的值（[DeviceLimit]），不再是聚合值。
     limit_epoch: i64,
+    /// 这台设备的独立限速账本（3.10）。None = 只有聚合上限（standalone / 测试）。
+    ///
+    /// 传输时 [ratelimit::throttle_dual] 会同时喂聚合账本和它；握手 / SPEED_LIMIT
+    /// 帧只同步它（每设备独立，改一台不影响另一台）。
+    device_limit: Option<Arc<crate::ratelimit::DeviceLimit>>,
     /// 通道集合发生变化时的回调（发动机用它把界面上的通道数改对）。
     ///
     /// 为什么需要它：手机切换网卡之后，握手那一刻的报告是过时的，只有真连上的那几条
@@ -397,7 +443,12 @@ where
     let mut attempts = 0usize;
     lines.push((
         false,
-        format!("通道未齐：{}/{}，缺 {}", connected, total, missing.join("，")),
+        format!(
+            "通道未齐：{}/{}，缺 {}",
+            connected,
+            total,
+            missing.join("，")
+        ),
     ));
     for name in missing {
         let channel_started = Instant::now();
@@ -478,7 +529,9 @@ const MAX_BATCH_RECONNECTS: u8 = 3;
 const STABLE_SESSION: Duration = Duration::from_secs(30);
 
 fn bump_batch_reconnect_streak() -> u8 {
-    BATCH_RECONNECT_STREAK.fetch_add(1, Ordering::Relaxed).saturating_add(1)
+    BATCH_RECONNECT_STREAK
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1)
 }
 
 fn clear_batch_reconnect_streak() {
@@ -522,7 +575,10 @@ mod batch_teardown_tests {
 
     #[test]
     fn first_batch_is_repaired_second_one_reconnects() {
-        assert!(!should_reconnect_after_batch(1, 0), "第一次整批关闭仍然修补");
+        assert!(
+            !should_reconnect_after_batch(1, 0),
+            "第一次整批关闭仍然修补"
+        );
         assert!(should_reconnect_after_batch(2, 0), "第二次整批关闭交给重连");
         assert!(should_reconnect_after_batch(3, 1), "后面的整批关闭同样重连");
     }
@@ -554,6 +610,28 @@ impl Session {
         Session::connect_with_local_port(address, port, port, home_dir, expected_interfaces)
     }
 
+    /// 3.10：带**每设备限速账本**的直连（引擎用）。
+    ///
+    /// 与 [connect] 完全同一条路，只是把这台设备的 [DeviceLimit] 带进会话 ——
+    /// 握手时电脑报它的值、SPEED_LIMIT 帧只同步它、传输时它和聚合账本一起限速。
+    /// 旧 [connect] 内部转调本方法并传 None（只有聚合上限），行为与改动前一致。
+    pub fn connect_with_device(
+        address: IpAddr,
+        port: u16,
+        home_dir: &str,
+        expected_interfaces: usize,
+        device: Arc<crate::ratelimit::DeviceLimit>,
+    ) -> io::Result<Session> {
+        Session::connect_with_local_port_device(
+            address,
+            port,
+            port,
+            home_dir,
+            expected_interfaces,
+            Some(device),
+        )
+    }
+
     /// 多设备时每台手机有独立的 adb 转发端口：`local_port` **只在控制连接本身走回环
     /// （= 我们刚从 127.0.0.1 拨过去）时**才被当作「这台设备的转发端口」用于回环通道；
     /// 走局域网 / 直连时它是手机的远端端口，回环通道按「跳过」处理（见 {@link channel_target}）。
@@ -578,7 +656,41 @@ impl Session {
         home_dir: &str,
         expected_interfaces: usize,
     ) -> io::Result<Session> {
-        match Self::connect_once(address, port, local_port, home_dir, expected_interfaces, false) {
+        // 旧构造器：给这条会话一个**匿名**的每设备账本（默认不限速）。
+        // 这样聚合值永远不会走线（聚合是纯本机概念），而旧调用点（测试 / standalone）
+        // 的行为与改动前一致：默认不限速，除非测试自己 set_configured_mb。
+        Self::connect_with_local_port_device(
+            address,
+            port,
+            local_port,
+            home_dir,
+            expected_interfaces,
+            Some(Arc::new(crate::ratelimit::DeviceLimit::new())),
+        )
+    }
+
+    /// 3.10：带每设备限速账本的版本（引擎用）。`device` 为 None 时只有聚合上限。
+    ///
+    /// 明文重连那一次（对端不认配对）同样把 device 带过去 —— 重连后照样要按这台
+    /// 设备的限速跑，不能因为重连一次就退回「只有聚合」。
+    pub fn connect_with_local_port_device(
+        address: IpAddr,
+        port: u16,
+        local_port: u16,
+        home_dir: &str,
+        expected_interfaces: usize,
+        device: Option<Arc<crate::ratelimit::DeviceLimit>>,
+    ) -> io::Result<Session> {
+        match Self::connect_once(
+            address,
+            port,
+            local_port,
+            home_dir,
+            expected_interfaces,
+            false,
+            None,
+            device.clone(),
+        ) {
             Err(err) if crate::pairing::wire::is_plaintext_fallback(&err) => {
                 // 代价说明（B 方案的已知代价，别当成 bug 修）：对端不认配对时，**每个连接周期**
                 // 都会先白撞一次 PAIR_HELLO；能主动切断首条连接的一方也可以把这条连接逼成
@@ -587,10 +699,58 @@ impl Session {
                     "{} 没有进入配对（它不认 PAIR 帧），这一次改用明文老协议重连（只重连一次，本条连接不加密）",
                     address
                 ));
-                Self::connect_once(address, port, local_port, home_dir, expected_interfaces, true)
+                Self::connect_once(
+                    address,
+                    port,
+                    local_port,
+                    home_dir,
+                    expected_interfaces,
+                    true,
+                    None,
+                    device,
+                )
             }
             other => other,
         }
+    }
+
+    pub(crate) fn connect_qr(
+        address: IpAddr,
+        port: u16,
+        home_dir: &str,
+        secret: &[u8; 32],
+    ) -> io::Result<Session> {
+        // 旧构造器：匿名每设备账本（见 connect_with_local_port 的说明）。
+        Self::connect_once(
+            address,
+            port,
+            port,
+            home_dir,
+            0,
+            false,
+            Some(secret),
+            Some(Arc::new(crate::ratelimit::DeviceLimit::new())),
+        )
+    }
+
+    /// 3.10：带每设备限速账本的扫码连接（引擎用）。
+    pub(crate) fn connect_qr_device(
+        address: IpAddr,
+        port: u16,
+        home_dir: &str,
+        secret: &[u8; 32],
+        device: Option<Arc<crate::ratelimit::DeviceLimit>>,
+    ) -> io::Result<Session> {
+        Self::connect_once(
+            address,
+            port,
+            port,
+            home_dir,
+            0,
+            false,
+            Some(secret),
+            device,
+        )
     }
 
     /// 一条连接的全部握手。**只有 `connect_with_local_port` 调它**（那里管上面那次明文重连）。
@@ -604,12 +764,22 @@ impl Session {
         home_dir: &str,
         expected_interfaces: usize,
         skip_pairing: bool,
+        qr_secret: Option<&[u8; 32]>,
+        device: Option<Arc<crate::ratelimit::DeviceLimit>>,
     ) -> io::Result<Session> {
-        let control_port = if address.is_loopback() { local_port } else { port };
+        let control_port = if address.is_loopback() {
+            local_port
+        } else {
+            port
+        };
         // 回环（USB_ADB）通道能用的端口只有「我们刚为本设备开的那个转发」，而它的判据
         // 就是控制连接本身：走 127.0.0.1 才说明 `local_port` 属于这台设备。走局域网 /
         // 直连时 `local_port` 只是手机的远端端口，拿它去拨 127.0.0.1 就是猜（见字段文档）。
-        let usb_forward = if address.is_loopback() { Some(local_port) } else { None };
+        let usb_forward = if address.is_loopback() {
+            Some(local_port)
+        } else {
+            None
+        };
         // 控制通道也一样走"绑定物理网卡"的连接：梯子/虚拟网卡抢走默认路由时
         // 连手机的第一步就会失败或绕远路
         let control = crate::netif::connect(
@@ -651,10 +821,16 @@ impl Session {
             .peer_addr()
             .map(|remote| remote.to_string())
             .unwrap_or_else(|_| format!("{}:{}", address, control_port));
-        crate::pairing::wire::preflight(&peer_device)?;
+        if qr_secret.is_none() {
+            crate::pairing::wire::preflight(&peer_device)?;
+        }
 
         let mut w = writer.try_clone()?;
-        w.write_all(proto::CLIENT_HEADER)?;
+        w.write_all(if qr_secret.is_some() {
+            b"HFXQ"
+        } else {
+            proto::CLIENT_HEADER
+        })?;
         proto::write_i32(&mut w, proto::VERSION_CODE)?;
         if !proto::read_bool(&mut reader)? {
             // 手机明确回了「版本不对」+ 它自己的版本号。这是**能力事实**，不是配对问题：
@@ -670,7 +846,10 @@ impl Session {
             let remote = proto::read_i32(&mut reader).unwrap_or(0);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                crate::pairing::wire::protocol_version_mismatch_message(proto::VERSION_CODE, remote),
+                crate::pairing::wire::protocol_version_mismatch_message(
+                    proto::VERSION_CODE,
+                    remote,
+                ),
             ));
         }
         // ---- 安全配对（PAIR）：版本判定之后、308 限速帧之前 ----
@@ -697,7 +876,14 @@ impl Session {
         // 返回值就是「这次连接要不要加密」的唯一依据（见 wire::intercept_control_handshake）：
         // 开关关着 / 对端不支持 PAIR 时它是 None，下面走明文分支；明文分支的字节与
         // 同为 319 的对端一致（结构与 3.7.1 相同，只有版本字段 309→319）。
-        let paired_keys = if skip_pairing {
+        let paired_keys = if let Some(secret) = qr_secret {
+            Some(crate::pairing::wire::intercept_qr_handshake(
+                &mut reader,
+                &peer_device,
+                HANDSHAKE_TIMEOUT,
+                secret,
+            )?)
+        } else if skip_pairing {
             // 上一次连接已经证明"对端不认配对"：这一次直接明文（一个 PAIR 字节都不发）。
             crate::pairing::wire::intercept_control_handshake_skipping_pairing(
                 &mut reader,
@@ -752,14 +938,22 @@ impl Session {
                 let write_peer = writer.peer_addr().ok();
                 let same = read_peer.is_some() && read_peer == write_peer;
                 let (rp, wp) = (
-                    read_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
-                    write_peer.map(|a| a.to_string()).unwrap_or_else(|| "?".to_string()),
+                    read_peer
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    write_peer
+                        .map(|a| a.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
                 );
                 log::info(&format!(
                     "控制通道已加密（AES-256-GCM 记录层，cid=0xFF；读句柄 {} / 写句柄 {}{}）",
                     rp,
                     wp,
-                    if same { "，同一个连接" } else { " —— 读写句柄不是同一条连接！" }
+                    if same {
+                        "，同一个连接"
+                    } else {
+                        " —— 读写句柄不是同一条连接！"
+                    }
                 ));
                 (
                     crate::pairing::stream::CtlReader::secure(reader, read_key)
@@ -776,44 +970,83 @@ impl Session {
                 crate::pairing::stream::CtlWriter::plain(writer),
             ),
         };
-        // ---- 307：双端限速协商 ----
+        // ---- 307/308：双端限速协商（每设备独立）----
         //
         // 位置刻意选在「版本匹配」之后：版本不匹配时这一对帧不交换，
         // 老版本对端看到的仍然是原来那句「版本不一致」，不会卡在一个它没见过的字段上。
         //
-        // 308 起语义变了：两端不再各报各的取 min，而是**共用一个值**。
-        //
-        // 定值的规则（两边必须一模一样，见手机端 HFXServer.negotiateLimitMbps）：
-        //   电脑这边非 0 就用电脑的；电脑填 0（= 我这端不限速）才用手机的。
-        // 定下来之后两端都存这个数、都按这个数跑，界面上显示的也是它 ——
-        // 以前是「电脑写 20、手机写 5，实际跑 5，但两边界面各写各的」。
-        let local_limit_mb = crate::ratelimit::configured_mb();
+        // 协议 319 的 SPEED_LIMIT 帧**不变**：仍是 {i16 opcode}{i32 MB/s}。
+        // 语义改成**每设备独立**：这一帧承载的是**这台设备**的限速值，不是聚合值。
+        //   * 电脑这边报这台设备的 handshake_value()（0 = 我这端不限）；
+        //   * 手机读完把它认下来的值写回来，电脑 adopt 到**这台设备**的账本。
+        // 聚合上限是纯本机概念，**永远不进这一帧**（旧构造器也给匿名每设备账本）。
+        // 每设备账本一定有值（旧构造器也会给一个匿名账本），所以这里不再有
+        // 「None → 聚合」的退化分支：聚合值**永远不走线**。
+        let local_limit_mb = device.as_ref().map(|d| d.handshake_value()).unwrap_or(0);
+        // 握手开始前这台设备的代次：用来判断「握手期间本机又改了限速」。
+        let epoch_before_handshake = device.as_ref().map(|d| d.configured_epoch()).unwrap_or(0);
         // 这三处是"配对之后的第一帧"。用 map_first_frame_error 而不是裸 ?：
         // 对端要求配对时它会立刻关连接，以前这里折成 failed to fill whole buffer，
         // 用户看不到"你的手机开了配对"。判据不成立时这个函数原样返回，一个字都不改。
         proto::write_i32(&mut writer, local_limit_mb).map_err(|e| {
             crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
         })?;
-        writer
-            .flush()
-            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
-        // 手机读完会把它认下来的共用值写回来（可能等于它自己的值）。
-        let shared_mb = proto::read_i32(&mut reader)
-            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
-        // adopt 内部含 set_limit（会 reset_window），这里不用再调一次。
-        crate::ratelimit::adopt_configured_mb(shared_mb as i64);
+        writer.flush().map_err(|e| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        })?;
+        // 手机读完会把它认下来的值写回来（可能等于它自己的值）。
+        let shared_mb = proto::read_i32(&mut reader).map_err(|e| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        })?;
+        // 采纳到这台设备的账本（不提升代次）。
+        //
+        // 校验：对端报的值钳到 0..=1000（和手机端 / config 的钳制范围一致），
+        // 负值 / 离谱值一律当 0（不限速），绝不让一个坏数字把传输堵死。
+        let shared_mb = shared_mb.clamp(0, 1000);
+        // 显式 0 的处理：手机对「电脑报 0」会回一个非零 fallback（它自己的默认值）；
+        // 若本机**显式**配了 0（device 的 configured 是 0 且本机改过），不能让它把 0
+        // 覆盖成 fallback —— 否则这台就被悄悄限速了。
+        //
+        // 另外：握手期间若本机用户又改了这台设备的限速（代次变了），说明有一个更新的
+        // 本机值正在路上（会话线程随后会 flush 一帧 SPEED_LIMIT 推给手机），此时**不**
+        // 采纳手机的旧回帧，免得把刚设的本机值悄悄抹掉。
+        // 握手是否需要在 Session 构造后**立刻补发一帧** SPEED_LIMIT（见下）。
+        let mut force_flush_after_handshake = false;
+        if let Some(d) = &device {
+            let explicit_zero = d.configured_mb() == 0 && d.is_explicit();
+            let local_changed_in_flight = d.configured_epoch() != epoch_before_handshake;
+            if explicit_zero {
+                // 本机显式 0：保留 0，不采纳手机的 fallback。
+                d.adopt_configured_mb(0);
+                // 若手机回了个非 0（它自己的默认值），必须**主动补发一帧 0** 告诉它
+                // 「我这端不限速」—— 否则手机那边会按它的 fallback 限速。
+                if shared_mb != 0 {
+                    force_flush_after_handshake = true;
+                }
+            } else if local_changed_in_flight {
+                // 握手期间本机又改了限速：保留本机值，稍后由会话线程 flush 推给手机。
+                log::info(crate::i18n::tr(
+                    "握手期间本机又改了限速，保留本机值、稍后推给手机",
+                    "limit changed locally during handshake; keeping the local value",
+                ));
+            } else {
+                d.adopt_configured_mb(shared_mb as i64);
+            }
+        }
         // limit_text 自己带单位（"5 MB/s" / "不限速"），所以格式串里不要再写 MB/s ——
         // 否则不限速时会拼出「生效 不限速 MB/s」。
         log::info(&format!(
-            "限速（两端共用）：本机 {}，手机 {}",
+            "限速（设备 {}）：本机 {}，手机 {}",
+            peer_device,
             limit_text(local_limit_mb),
             limit_text(shared_mb)
         ));
         // 这一帧已经把值对齐了。代次不用在这里记：Session 结构体就是在握手之后
         // 构造的，limit_epoch 的初值取的就是此刻的代次，刚连上不会多发一帧。
 
-        let count = proto::read_i32(&mut reader)
-            .map_err(|e| crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version))?;
+        let count = proto::read_i32(&mut reader).map_err(|e| {
+            crate::pairing::wire::map_first_frame_error(e, pairing_off, peer_version)
+        })?;
         if count <= 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -831,7 +1064,9 @@ impl Session {
             let name = proto::read_utf(&mut reader).map_err(first_exchange)?;
             let address_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let mut address_bytes = vec![0u8; address_length];
-            reader.read_exact(&mut address_bytes).map_err(first_exchange)?;
+            reader
+                .read_exact(&mut address_bytes)
+                .map_err(first_exchange)?;
             let address = ip_from_bytes(&address_bytes)?;
             let bind_length = proto::read_u8(&mut reader).map_err(first_exchange)? as usize;
             let bind = if bind_length == 0 {
@@ -938,7 +1173,10 @@ impl Session {
                 slots.push(match handle {
                     None => None,
                     Some(handle) => Some(handle.join().unwrap_or_else(|_| {
-                        Err(io::Error::new(io::ErrorKind::Other, "connect thread panicked"))
+                        Err(io::Error::new(
+                            io::ErrorKind::Other,
+                            "connect thread panicked",
+                        ))
                     })),
                 });
             }
@@ -1040,14 +1278,12 @@ impl Session {
             // 唯一决策点：开关关着时原样返回明文通道（基线行为），打开时**在这里**就把
             // 33 字节报头写出去并接管记录层。改回先握手再发，就是今天真机上那个
             // 「4 条通道全被判成静默」—— 而它只在真机上出现，单测里两边顺序一致就看不见。
-            prepared.push(Some(
-                crate::pairing::channel_open::open_transfer_channel(
-                    session_keys.as_ref(),
-                    &attempt.name,
-                    cid,
-                    stream,
-                ),
-            ));
+            prepared.push(Some(crate::pairing::channel_open::open_transfer_channel(
+                session_keys.as_ref(),
+                &attempt.name,
+                cid,
+                stream,
+            )));
             refused.push(None);
         }
 
@@ -1168,15 +1404,31 @@ impl Session {
         let expected_channels = interfaces.len();
         let mut session = Session {
             device: String::new(),
+            #[cfg(feature = "cpui-pilot")]
+            receive_observer: None,
+            #[cfg(feature = "cpui-pilot")]
+            send_observer: None,
+            #[cfg(feature = "cpui-pilot")]
+            send_progress_observer: None,
             reader,
             writer,
             transfers,
+            activity: Arc::new(AtomicU64::new(0)),
             // 手里这一份就是 rebuild_transfers 唯一的密钥来源（它拿不到 connect 的局部变量）
             pairing_keys: session_keys.clone(),
             pending_opcode: None,
             pending_receive: false,
             pending_resume: None,
-            limit_epoch: crate::ratelimit::configured_epoch(),
+            // limit_epoch 取**握手开始前**的代次：若握手期间本机又改了限速，
+            // 此刻 device 的代次已经变了 → 会话线程第一次 flush 就会把新值推给手机。
+            // 若握手时本机显式 0 被手机的 fallback 覆盖（force_flush），用哨兵 -1 强制
+            // 立刻补发一帧 0，告诉手机「我这端不限速」。
+            limit_epoch: if force_flush_after_handshake {
+                -1
+            } else {
+                epoch_before_handshake
+            },
+            device_limit: device,
             interfaces,
             _web_grant: WebGrant::new(web_ips),
             port,
@@ -1209,7 +1461,10 @@ impl Session {
     /// 界面上就该显示 2 条。以前报告用的是 interfaces，于是「显示 6 条、速度 2 条」
     /// 这个现象在用户眼里根本没有线索可查。
     pub fn channel_names(&self) -> Vec<String> {
-        self.transfers.iter().map(|(name, _)| name.clone()).collect()
+        self.transfers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     /// 会话级的「这条网卡通道该拨哪里」—— **建连、重建、补齐三处共用这一个入口**。
@@ -1544,9 +1799,7 @@ impl Session {
             if self.transfers.is_empty() {
                 // 一条可用通道都不剩：报断开，让引擎重连（重连会重新握手、重新报通道，
                 // 界面的通道数也跟着变成新的）
-                return SessionEnd::Disconnected(
-                    "all transfer channels are gone".to_string(),
-                );
+                return SessionEnd::Disconnected("all transfer channels are gone".to_string());
             }
             // 空闲时也要把「本机改了限速」推过去：这时主循环在 500ms 的读超时里转，
             // 不推的话用户改完设置要等下一次握手才同步（手机上会一直显示旧值）。
@@ -1561,9 +1814,7 @@ impl Session {
             // 我们晚回它就一直停在那儿（队列里剩下的那几个文件也就一直不开始）。
             if self.pending_receive {
                 self.pending_receive = false;
-                let _ = self
-                    .reader
-                    .set_read_timeout(Some(Duration::from_secs(120)));
+                let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
                 let result = self.handle_receive(receiver);
                 let _ = self
                     .reader
@@ -1624,9 +1875,7 @@ impl Session {
             // 这里看出来（排查 30 秒一整圈断线时靠它定位到主循环被探活按住了）。
             log::debug(&format!("控制帧: {}", id));
             // 处理指令期间用长一点的超时（手机端处理大文件需要时间）
-            let _ = self
-                .reader
-                .set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
             crate::progress::opcode(id);
             crate::progress::mark("处理控制帧");
             let result = match id {
@@ -1660,7 +1909,9 @@ impl Session {
                 other => {
                     // 不认识的控制指令就忽略（协议要求老客户端也能兼容），别断开连接，
                     // 否则新手机端 + 旧电脑端会陷入"连上-被踢-重连"的死循环
-                    let _ = self.reader.set_read_timeout(Some(Duration::from_millis(500)));
+                    let _ = self
+                        .reader
+                        .set_read_timeout(Some(Duration::from_millis(500)));
                     log::warn(&format!(
                         "{} {}（已忽略）",
                         crate::i18n::tr("收到不认识的控制指令", "unknown controller command"),
@@ -1723,7 +1974,11 @@ impl Session {
             "rebuilding the transfer channels",
         ));
         // 先把这一轮用过的通道名字记下来（下面 self.transfers 会被整个取空）。
-        let names: Vec<String> = self.transfers.iter().map(|(name, _)| name.clone()).collect();
+        let names: Vec<String> = self
+            .transfers
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
         // 旧通道必须**扔掉**，不能只 shutdown：shutdown 只发 FIN，手机端那头照样能
         // 继续往这条连接里写（FIN 只表示"我不发了"），它要写到自己的发送缓冲满了才
         // 发现 —— 真机实测这一刻要拖 4~5 秒，手机还在按满速往一条死连接里灌数据，
@@ -1743,27 +1998,34 @@ impl Session {
             let _ = stream.shutdown(std::net::Shutdown::Both);
         }
         drop(old_transfers);
-        // 整个取消过程只写**一帧** CANCEL：它是「重建握手」的开场白，不是可重复的
-        // 指令。第二次点「取消 → 保留」会被 control::cancel_receive 的幂等闸门挡掉；
-        // 等待循环里通常已经抢先把这一帧写出去了（claim_cancel_frame），这里只是兜底
+        // 整个取消过程只写**一帧**（CANCEL 或 CANCEL_DISCARD）：它是「重建握手」的开场白，
+        // 不是可重复的指令。第二次点「取消 → 保留」会被 control::cancel_receive 的幂等闸门
+        // 挡掉；等待循环里通常已经抢先把这一帧写出去了（claim_cancel_frame），这里只是兜底
         // （比如线程已经全部正常退出、等待循环没机会发现取消）。
         if crate::control::claim_cancel_frame() {
-            // 发哪一帧取决于"半截文件在哪一头"，也就是当前是哪个方向：
+            // CANCEL_DISCARD 是「取消，并且接收方丢弃自己这轮收到的半成品」：
             //   * 发送方向（电脑是发件方，半截文件在手机）：用户选了「不保留」就要
             //     让手机把它写了一半的文件和续传日志删掉 —— CANCEL_DISCARD；
-            //   * 接收方向（手机是发件方，半截文件在电脑）：绝不发 CANCEL_DISCARD，
-            //     否则手机那头会以为是"让我删东西"，把它自己的源文件删了。
-            let discard_remote =
-                crate::control::sending() && crate::control::discard_partial();
-            let opcode = if discard_remote {
-                controller::CANCEL_DISCARD
-            } else {
-                controller::CANCEL
-            };
-            if discard_remote {
+            //   * 接收方向（手机是发件方，半截文件在电脑）：用户选了「不保留」时
+            //     电脑本地仍由 finish_with(false) 删除半成品，同时也发 CANCEL_DISCARD，
+            //     让手机发件端知道「对端未保留已收到的部分」，从而显示诚实的取消文案。
+            //     该通知只影响手机发件端的提示，手机原始源文件绝不能被删除；
+            //     只有发送方向才是在要求手机接收端删除它已收到的半成品。
+            // 任一方向只要是「保留进度」就仍发普通 CANCEL。
+            let sending = crate::control::sending();
+            let receiving = crate::control::receiving();
+            let discard_selected = crate::control::discard_partial();
+            let notify_discard = discard_selected && (sending || receiving);
+            let opcode = cancel_frame_opcode(sending, receiving, discard_selected);
+            if notify_discard && sending {
                 log::warn(crate::i18n::tr(
                     "已通知手机：把没传完的文件和续传记录删掉（CANCEL_DISCARD）",
                     "the phone was told to remove the incomplete file (CANCEL_DISCARD)",
+                ));
+            } else if notify_discard {
+                log::warn(crate::i18n::tr(
+                    "已通知手机：电脑端选择不保留已收到的部分（CANCEL_DISCARD；仅告知取消原因，不删除手机源文件）",
+                    "the phone was told the computer discarded the partially received data (CANCEL_DISCARD notice; phone source files are never deleted)",
                 ));
             }
             // 兜底那一帧同样带超时：这里要是顶满 15 秒的写超时，
@@ -1882,17 +2144,16 @@ impl Session {
                 // 上发 REBUILD_REQ。等 REBUILD_ACK 回来再发，平板那边早已把这条安静连接
                 // 当成「上一轮的残留 / 静默的旧式通道」关掉（它的 classify 窗口约 100ms）——
                 // 症状是「取消后重连，通道全丢」，而单测里两边顺序一致，根本看不见。
-                let cid =
-                    match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
-                        Some(cid) => cid,
-                        None => {
-                            log::warn(&format!(
-                                "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
-                                name
-                            ));
-                            0
-                        }
-                    };
+                let cid = match crate::pairing::channel_open::transfer_cid(&all_names, &name) {
+                    Some(cid) => cid,
+                    None => {
+                        log::warn(&format!(
+                            "重建时网卡清单里找不到通道 {}，cid 兜底为 0（两端通道号可能对不上）",
+                            name
+                        ));
+                        0
+                    }
+                };
                 let mut channel = Some(crate::pairing::channel_open::open_transfer_channel(
                     self.pairing_keys.as_ref(),
                     &name,
@@ -1926,9 +2187,8 @@ impl Session {
                                 // 半个帧头：下一轮再看（此时一个字节都还没读走）
                                 Ok(n) if n < 2 => continue,
                                 Ok(_) => {
-                                    let _ = self
-                                        .reader
-                                        .set_read_timeout(Some(Duration::from_secs(45)));
+                                    let _ =
+                                        self.reader.set_read_timeout(Some(Duration::from_secs(45)));
                                     proto::read_i16(&mut self.reader)?
                                 }
                                 // 200ms 没数据：回去再看一眼 stop / deadline
@@ -2046,7 +2306,6 @@ impl Session {
         Ok(count)
     }
 
-
     /// 首连结束后「差几条通道」的补齐：**只补缺的那几条，绝不拆已连上的**。
     ///
     /// 为什么需要：真机首连经常是 7/8 —— 手机对最后一条回 false（它那边等超时了），
@@ -2143,7 +2402,11 @@ impl Session {
                 false
             }
             Ok(None) => {
-                log::debug(&format!("补齐 {}：{}ms 内没等到回执", name, COMPLETE_ACK_WINDOW.as_millis()));
+                log::debug(&format!(
+                    "补齐 {}：{}ms 内没等到回执",
+                    name,
+                    COMPLETE_ACK_WINDOW.as_millis()
+                ));
                 false
             }
             Err(e) => {
@@ -2163,7 +2426,9 @@ impl Session {
         name: &str,
         deadline: Instant,
     ) -> io::Result<Option<bool>> {
-        let _ = self.reader.set_read_timeout(Some(Duration::from_millis(200)));
+        let _ = self
+            .reader
+            .set_read_timeout(Some(Duration::from_millis(200)));
         loop {
             if self.stop_requested() {
                 return Ok(None);
@@ -2184,9 +2449,7 @@ impl Session {
                         }
                         Ok(n) if n < 2 => continue,
                         Ok(_) => {
-                            let _ = self
-                                .reader
-                                .set_read_timeout(Some(Duration::from_secs(1)));
+                            let _ = self.reader.set_read_timeout(Some(Duration::from_secs(1)));
                             proto::read_i16(&mut self.reader)?
                         }
                         Err(e) if is_timeout(&e) => continue,
@@ -2255,7 +2518,10 @@ impl Session {
             Err(e) => {
                 log::warn(&format!(
                     "{}: {}",
-                    crate::i18n::tr("重建传输通道失败", "rebuilding the transfer channels failed"),
+                    crate::i18n::tr(
+                        "重建传输通道失败",
+                        "rebuilding the transfer channels failed"
+                    ),
                     e
                 ));
                 Err(e)
@@ -2304,20 +2570,39 @@ impl Session {
     }
 
     /// 暂停状态同步：手机发它当前是否暂停，电脑回自己是否暂停。
-    /// 只有手机这一侧状态**变了**才应用到本地，避免电脑自己点的暂停被手机上报的旧状态冲掉。
+    ///
+    /// 载荷 bool 只是手机闸门的观测值，不直接等于本机暂停命令：Android 每 ~250ms
+    /// 上报自己的闸门，其中既有手机用户的真实操作，也有对电脑先前 PAUSE_REPLY 的滞后
+    /// 回声。交给 control 的确定性仲裁区分本地驱动/被动跟随，只有确认过的真实远端
+    /// 变化才会返回 `Some`；这里不再用手机上报表的 bool 直接覆盖本机新点的意图。
     fn handle_pause_state(&mut self) -> io::Result<()> {
         let phone = proto::read_bool(&mut self.reader)?;
         self.apply_pause_state(phone)
     }
 
-    /// 应用手机端的暂停状态并回报电脑自己的状态
+    /// 观测一帧手机上报的暂停状态并回报电脑自己的状态。
+    ///
+    /// 每帧仍然读掉 bool 载荷并写恰好一帧 PAUSE_REPLY；回包的值是此刻最新的本机意图
+    /// 的单飞广播命令 C（`observed.reply`），不是 `control::paused()` 的本地生效闸门 P：
+    /// 本地点击立即改 P，但 C 只确认后前进、pending 中绝不改值，所以线上只会重复旧值再
+    /// 重复新值，不会排出交替回包；等待真实远端变化确认时仍重复原稳定 C，Android 的
+    /// lastPcPaused 与该值相同时会忽略回包，不会盖掉手机用户的操作。
     fn apply_pause_state(&mut self, phone: bool) -> io::Result<()> {
-        if phone != crate::control::phone_paused() {
-            crate::control::set_phone_paused(phone);
-            crate::control::pause(phone);
+        let observed = crate::control::observe_phone_pause(phone);
+        if let Some(applied) = observed.remote_applied {
+            // 只有真实应用/确认的远端变化才报「手机端暂停/继续」；本地点击的旧回声、
+            // 手机确认本机意图、取消期间的迟到帧都不走这里，日志不再虚报手机用户操作。
             log::info(crate::i18n::tr(
-                if phone { "手机端暂停了传输" } else { "手机端继续传输" },
-                if phone { "the phone paused the transfer" } else { "the phone resumed the transfer" },
+                if applied {
+                    "手机端暂停了传输"
+                } else {
+                    "手机端继续传输"
+                },
+                if applied {
+                    "the phone paused the transfer"
+                } else {
+                    "the phone resumed the transfer"
+                },
             ));
         }
         // 302：回报带 opcode。手机端传输期间只有一个读循环（发送线程），
@@ -2326,8 +2611,11 @@ impl Session {
         // 有了这个标记，看门狗能把「卡在写 PAUSE_REPLY 里」和「写完了卡在读」分开。
         crate::progress::mark("写 PAUSE_REPLY");
         let wire_before = self.writer.bytes_sent();
+        // 必须写状态机给的广播命令 C，不能写 paused() 的 P：本地点击可能恰好发生在
+        // 观测之后、写帧之前，如果把尚未广播的新 P 直接写出去就会绕过单飞/保持窗口。
+        let reply = observed.reply;
         proto::write_i16(&mut self.writer, controller::PAUSE_REPLY)?;
-        proto::write_bool(&mut self.writer, crate::control::paused())?;
+        proto::write_bool(&mut self.writer, reply)?;
         let wire_frame = self.writer.bytes_sent().saturating_sub(wire_before);
         crate::progress::mark("PAUSE_REPLY 已写出，回到主循环");
         // 「回没回」的唯一凭据。手机每 ~250ms 一帧 PAUSE_STATE，电脑必须每帧都回；
@@ -2340,7 +2628,7 @@ impl Session {
             "已回 PAUSE_REPLY（opcode={}，电脑暂停={}，这一帧线上 {} 字节 = 载荷 3 + 开销 21×2；\
              这条通道累计已写 {} 条记录 / 线上 {} 字节；{}）",
             controller::PAUSE_REPLY,
-            crate::control::paused(),
+            reply,
             wire_frame,
             self.writer.records_sent(),
             self.writer.bytes_sent(),
@@ -2457,11 +2745,19 @@ impl Session {
                 // 308：等结论的这段时间也会收到限速同步帧，就地吃掉（不处理的话
                 // 它会被当成「帧序错位」，取消或同步一次就把会话打断）。
                 controller::SPEED_LIMIT => {
-                    let mb = proto::read_i32(&mut self.reader)?;
-                    crate::ratelimit::adopt_configured_mb(mb as i64);
-                    self.limit_epoch = crate::ratelimit::configured_epoch();
+                    let mb = proto::read_i32(&mut self.reader)?.clamp(0, 1000);
+                    match &self.device_limit {
+                        Some(d) => {
+                            d.adopt_configured_mb(mb as i64);
+                            self.limit_epoch = d.configured_epoch();
+                        }
+                        // 没有每设备账本（当前所有构造器都会给一个，正常走不到）：
+                        // 不碰聚合 —— 聚合值永远不走线，也不因对端帧而改。
+                        None => {}
+                    }
                     log::info(&format!(
-                        "限速已同步到本机（手机上改的）：{}",
+                        "限速已同步到本机（手机上改的，设备 {}）：{}",
+                        self.device,
                         limit_text(mb)
                     ));
                 }
@@ -2505,7 +2801,10 @@ impl Session {
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        format!("unexpected control frame {} while waiting for RESULT", other),
+                        format!(
+                            "unexpected control frame {} while waiting for RESULT",
+                            other
+                        ),
                     ));
                 }
             }
@@ -2573,9 +2872,7 @@ impl Session {
         if self.pending_opcode.is_some() {
             return Ok(());
         }
-        let _ = self
-            .reader
-            .set_read_timeout(Some(Duration::from_millis(2)));
+        let _ = self.reader.set_read_timeout(Some(Duration::from_millis(2)));
         // 先 peek 出足够判断"整帧到齐没有"的字节再动手。
         // 只在 peek 到 2 字节就去读 opcode 是有坑的：PAUSE_STATE 是 opcode + 1 字节参数，
         // 参数可能还在下一个 TCP 片段里 —— 那时读出 opcode、等 300ms 超时、把 opcode
@@ -2595,9 +2892,7 @@ impl Session {
             Err(e) => return Err(e),
         };
         let Some(available) = available else {
-            let _ = self
-                .reader
-                .set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
             return Ok(());
         };
         if available == 0 {
@@ -2610,9 +2905,7 @@ impl Session {
         }
         if available < 2 {
             // 没数据或半个指令头，下一轮再看
-            let _ = self
-                .reader
-                .set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
             return Ok(());
         }
         let id = i16::from_be_bytes([window[0], window[1]]);
@@ -2628,9 +2921,7 @@ impl Session {
         };
         if available < 2 + payload_len {
             // 帧还没到齐，等它齐了再读，绝不把半个帧吃掉
-            let _ = self
-                .reader
-                .set_read_timeout(Some(Duration::from_secs(120)));
+            let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
             return Ok(());
         }
         // 读帧体前必须把超时恢复成正常值：QUEUE_STATE 是变长帧，payload_len 落在 0，
@@ -2638,14 +2929,15 @@ impl Session {
         // 把几百字节的文件名载荷切成两段 —— 还顶着 2ms 超时去读，读到一半就超时，
         // 帧体读残缺，下一个「opcode」成了文件名的半截字节，整条控制通道当场错位。
         // 定长帧（PAUSE_STATE / SPEED_LIMIT）在上面已经确认到齐，这一步对它们没有代价。
-        let _ = self
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
         let id = proto::read_i16(&mut self.reader)?;
+        // 真正读到了一帧控制指令：记录对端活动，传输循环的失联计时器据此刷新。
+        // 同时刷新看门狗：暂停期间手机仍会每约 250ms 发 PAUSE_STATE，真正安静下来
+        // 才应该报“疑似卡住”，不能用定时喂狗把死链伪装成正常暂停。
+        self.activity.fetch_add(1, Ordering::Relaxed);
+        crate::progress::frame();
         let result = self.handle_control_frame(id);
-        let _ = self
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
         result?;
         Ok(())
     }
@@ -2662,17 +2954,23 @@ impl Session {
     /// 自己的轮询里发现代次变了再补发 —— 传输中（poll_control_during_transfer）
     /// 和空闲（主循环）都会转到这里，最迟 250ms 内发出去。
     fn flush_speed_limit(&mut self) -> io::Result<()> {
-        let epoch = crate::ratelimit::configured_epoch();
+        // 每设备独立：只看**这台设备**的代次。没有 device（正常走不到，所有构造器都给
+        // 一个匿名账本）时**不发帧**——聚合值永远不走线。
+        let Some(d) = &self.device_limit else {
+            return Ok(());
+        };
+        let epoch = d.configured_epoch();
         if epoch == self.limit_epoch {
             return Ok(());
         }
         self.limit_epoch = epoch;
-        let mb = crate::ratelimit::configured_mb();
+        let mb = d.configured_mb();
         proto::write_i16(&mut self.writer, controller::SPEED_LIMIT)?;
         proto::write_i32(&mut self.writer, mb)?;
         self.writer.flush()?;
         log::info(&format!(
-            "限速已同步给手机：{}",
+            "限速已同步给手机（设备 {}）：{}",
+            self.device,
             limit_text(mb)
         ));
         Ok(())
@@ -2680,13 +2978,21 @@ impl Session {
 
     /// 手机改了限速，推给本机：采纳它的值（不提升代次，否则会互相反弹）。
     fn handle_speed_limit(&mut self) -> io::Result<()> {
-        let mb = proto::read_i32(&mut self.reader)?;
-        crate::ratelimit::adopt_configured_mb(mb as i64);
-        // 采纳之后本机代次没变，但记一下当前代次，免得下次 flush 时
-        // 把别人给的值又当成"我改的"推回去。
-        self.limit_epoch = crate::ratelimit::configured_epoch();
+        // 校验：对端值钳到 0..=1000（与手机端 / config 一致），坏值当 0（不限速）。
+        let mb = proto::read_i32(&mut self.reader)?.clamp(0, 1000);
+        // 手机改了限速：只采纳到**这台设备**的账本（别的设备不受影响）。
+        // 采纳不提升代次，避免两端把同一个数来回推。
+        match &self.device_limit {
+            Some(d) => {
+                d.adopt_configured_mb(mb as i64);
+                self.limit_epoch = d.configured_epoch();
+            }
+            // 没有每设备账本（正常走不到）：不碰聚合，聚合值不走线。
+            None => {}
+        }
         log::info(&format!(
-            "限速已同步到本机（手机上改的）：{}",
+            "限速已同步到本机（手机上改的，设备 {}）：{}",
+            self.device,
             limit_text(mb)
         ));
         Ok(())
@@ -2827,7 +3133,10 @@ impl Session {
         };
         log::warn(&format!(
             "{} ok={} {}",
-            crate::i18n::tr("空闲时收到传输结论帧（已丢弃）", "unexpected RESULT frame while idle, dropped"),
+            crate::i18n::tr(
+                "空闲时收到传输结论帧（已丢弃）",
+                "unexpected RESULT frame while idle, dropped"
+            ),
             ok,
             message
         ));
@@ -2880,20 +3189,55 @@ impl Session {
     }
 
     fn handle_send(&mut self) -> io::Result<()> {
-        // 手机来拉了，队列清空，避免重复推送
-        let _ = crate::pending::take_for(&self.device);
-        let count = proto::read_i32(&mut self.reader)?.max(0);
-        let mut sources = Vec::with_capacity(count as usize);
-        for _ in 0..count {
-            sources.push(proto::read_utf(&mut self.reader)?);
-        }
-        let phone_dir = proto::read_utf(&mut self.reader)?;
-        let _phone_fs = proto::read_i32(&mut self.reader)?;
-        let _pc_dir = proto::read_utf(&mut self.reader)?;
-        // 306：手机紧接着回一帧"我已经有哪些块"（电脑→手机方向的断点续传）
-        let resume = self.read_resume_state()?;
+        // 只观测这一轮已经被请求的发送。回执绑定完整设备键和所属引擎代次，
+        // 不携带进度或预设结论：之后每条 early return 要么显式提交终态，要么
+        // 由 Receipt 的 Drop 保守报告 Unconfirmed（绝不会变成 Verified）。
+        #[cfg(feature = "cpui-pilot")]
+        let mut send_receipt = self
+            .send_observer
+            .as_ref()
+            .and_then(|publisher| publisher.begin(&self.device));
+        // Read-only per-round telemetry is opt-in and only ever uses the same
+        // real receipt operation as its round id. Never touches PROGRESS/SEND_TARGET.
+        #[cfg(feature = "cpui-pilot")]
+        let send_progress_publisher = self.send_progress_observer.clone();
+        #[cfg(feature = "cpui-pilot")]
+        let send_progress_round_id = send_progress_publisher
+            .as_ref()
+            .and(send_receipt.as_ref().map(|receipt| receipt.operation()));
+        // 请求前言（文件清单 / 手机目录 / 续传位图）在这里同步读入。单独收拢
+        // 它的错误：对端在请求还没送完就断开属于中断；超时或畸形请求没有产生
+        // 任何可验证的正结论，只能算 Unconfirmed，不能静默漏报。
+        let preamble = (|| -> io::Result<(Vec<String>, String, HashMap<String, Vec<u8>>)> {
+            // 手机来拉了，队列清空，避免重复推送
+            let _ = crate::pending::take_for(&self.device);
+            let count = proto::read_i32(&mut self.reader)?.max(0);
+            let mut sources = Vec::with_capacity(count as usize);
+            for _ in 0..count {
+                sources.push(proto::read_utf(&mut self.reader)?);
+            }
+            let phone_dir = proto::read_utf(&mut self.reader)?;
+            let _phone_fs = proto::read_i32(&mut self.reader)?;
+            let _pc_dir = proto::read_utf(&mut self.reader)?;
+            // 306：手机紧接着回一帧"我已经有哪些块"（电脑→手机方向的断点续传）
+            let resume = self.read_resume_state()?;
+            Ok((sources, phone_dir, resume))
+        })();
+        let (sources, phone_dir, resume) = match preamble {
+            Ok(preamble) => preamble,
+            Err(error) => {
+                #[cfg(feature = "cpui-pilot")]
+                finish_send_receipt(&mut send_receipt, classify_send_preflight_error(&error));
+                return Err(error);
+            }
+        };
 
         if self.transfers.is_empty() {
+            #[cfg(feature = "cpui-pilot")]
+            finish_send_receipt(
+                &mut send_receipt,
+                crate::send_terminal::Outcome::LocalFailure,
+            );
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 "no transfer channel available",
@@ -2906,9 +3250,10 @@ impl Session {
         ));
         // 这次发送期间允许界面暂停 / 中断；离开作用域自动清标志
         let _sending = crate::control::SendingGuard::begin();
-        // 307：限速计时窗随本次传输重新开始，避免上次设完之后积累的空闲时间
-        // 变成等额的免费流量额度（限 10MB/s、隔 90 秒再传，前 900MB 完全不睡）。
-        crate::ratelimit::reset_window();
+        // 限速账本**不**随本次传输清零：聚合账本是所有会话 / 所有方向共用的虚拟排程，
+        // 一单接一单地传时总速率必须钉在聚合上限上（旧实现每单开头 reset_window，
+        // 每单都白送一笔免费额度）。空闲时间由虚拟排程的 max(now, next) 夹掉，
+        // 不需要在这里重置。
         // 每次"手机来取文件"都重置会话计数，避免"已接收 10.41 GB"把上几次的也算进来
         crate::receiver::PROGRESS.reset();
         // 发送方向同样要登记通道名，否则明细里全是「通道 1 / 通道 2 …」。
@@ -2930,11 +3275,25 @@ impl Session {
         let mut tasks: Vec<SendTask> = Vec::new();
         let mut next_index = 0i32;
         for source in &sources {
-            collect_send_tasks(Path::new(source), &base, Path::new(source), &mut tasks, &mut next_index);
+            collect_send_tasks(
+                Path::new(source),
+                &base,
+                Path::new(source),
+                &mut tasks,
+                &mut next_index,
+            );
         }
         // 收尾算 SHA-256 用：按"这次涉及的全部文件"算，不能按过滤后的任务算 ——
         // 已经全在手机上的文件不会产生任何块任务，但它照样要参与两端比对。
         let all_files = source_files_of(&tasks);
+        // Immutable original plan (before resume filtering): only computed when
+        // a real telemetry observer and a real receipt round exist.
+        #[cfg(feature = "cpui-pilot")]
+        let send_progress_plan = if send_progress_round_id.is_some() {
+            Some(send_progress_original_plan(&tasks, &resume))
+        } else {
+            None
+        };
         if resume.is_empty() {
             if tasks.is_empty() {
                 log::warn(crate::i18n::tr("没有可发送的文件", "nothing to send"));
@@ -2953,7 +3312,10 @@ impl Session {
             });
             log::info(&format!(
                 "{} {} {} {}",
-                crate::i18n::tr("续传：跳过已有块", "resume: skipping blocks already on the phone"),
+                crate::i18n::tr(
+                    "续传：跳过已有块",
+                    "resume: skipping blocks already on the phone"
+                ),
                 skipped,
                 crate::i18n::tr("块，剩余待发", "block(s), tasks left:"),
                 tasks.len()
@@ -2999,17 +3361,85 @@ impl Session {
         }
         let sent = Arc::new(AtomicU64::new(0));
         let started = Instant::now();
+        // 只记录本轮真实观察到的中断事实，供权威回执归类；不改变原发送流程。
+        #[cfg(feature = "cpui-pilot")]
+        let mut stopped_locally = false;
+        #[cfg(feature = "cpui-pilot")]
+        let mut control_lost = false;
 
         let mut handles = Vec::with_capacity(self.transfers.len());
+        // 让写线程在“对端失联/控制通道断开”时能从暂停睡眠中及时醒来退出（活锁保护）。
+        let send_abort = Arc::new(AtomicBool::new(false));
+        // Primary telemetry guard lives for this whole real send round; Drop
+        // only publishes a neutral Stopped marker after the workers are joined.
+        #[cfg(feature = "cpui-pilot")]
+        let mut _send_progress_round = None;
+        #[cfg(feature = "cpui-pilot")]
+        let mut send_progress_reporter: Option<crate::send_progress::RoundReporter> = None;
+        #[cfg(feature = "cpui-pilot")]
+        if let (
+            Some(publisher),
+            Some(round_id),
+            Some((planned_files, planned_bytes, resumed_bytes)),
+        ) = (
+            send_progress_publisher.as_ref(),
+            send_progress_round_id,
+            send_progress_plan,
+        ) {
+            let progress_plan = crate::send_progress::RoundPlan {
+                planned_files,
+                planned_bytes,
+                resumed_bytes,
+                source_paths: sources.clone(),
+                channels: self
+                    .transfers
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect(),
+            };
+            if let Some(guard) = publisher.begin_round(round_id, &self.device, progress_plan) {
+                send_progress_reporter = Some(guard.reporter());
+                _send_progress_round = Some(guard);
+            }
+        }
         for (index, (name, stream)) in self.transfers.iter().enumerate() {
-            let stream = stream.try_clone()?;
+            let stream = match stream.try_clone() {
+                Ok(stream) => stream,
+                Err(error) => {
+                    #[cfg(feature = "cpui-pilot")]
+                    finish_send_receipt(
+                        &mut send_receipt,
+                        crate::send_terminal::Outcome::LocalFailure,
+                    );
+                    return Err(error);
+                }
+            };
             let tasks = Arc::clone(&tasks);
             let plan = Arc::clone(&plan);
             let sent = Arc::clone(&sent);
+            let device = self.device_limit.clone();
             let name = name.clone();
+            #[cfg(feature = "cpui-pilot")]
+            let progress: SendProgressHook = send_progress_reporter.clone();
+            #[cfg(not(feature = "cpui-pilot"))]
+            let progress: SendProgressHook = ();
+            let channel_activity = Arc::clone(&self.activity);
+            let channel_abort = Arc::clone(&send_abort);
             handles.push((
                 name,
-                thread::spawn(move || send_channel(stream, index, tasks, plan, sent)),
+                thread::spawn(move || {
+                    send_channel(
+                        stream,
+                        index,
+                        tasks,
+                        plan,
+                        sent,
+                        device,
+                        progress,
+                        channel_activity,
+                        channel_abort,
+                    )
+                }),
             ));
         }
 
@@ -3019,6 +3449,8 @@ impl Session {
         let mut peer_closed = 0usize;
         let mut finished = vec![false; handles.len()];
         let mut remaining = handles.len();
+        let mut peer_liveness = PeerLiveness::new(&self.activity, Instant::now());
+        let mut peer_unreachable = false;
         while remaining > 0 {
             // 点「停止」也要能打断传输：主循环这时候不转，只有这里看一眼
             if self.stop_requested() {
@@ -3026,8 +3458,23 @@ impl Session {
                     "发送中途被停止（关掉传输通道）",
                     "sending stopped midway (closing the transfer channels)",
                 ));
+                #[cfg(feature = "cpui-pilot")]
+                {
+                    stopped_locally = true;
+                }
                 self.shutdown_transfers();
                 hard_error = Some(crate::i18n::tr("已停止", "stopped").to_string());
+                break;
+            }
+            // 手机暂停后会停止读数据通道；此时发送线程可能已经阻塞在
+            // write_all，单靠 cancel 原子量无法唤醒它（实测要等约 25 秒
+            // 对端关 socket 才结束，进度窗一直停在“正在中断发送，等待收尾…”）。
+            // 与接收路径相同：取消一旦受理就 shutdown 本轮已克隆的传输 socket，
+            // 让阻塞写立刻返回；随后 join 退出线程，由既有取消/重建路径写入
+            // 唯一一帧 CANCEL/CANCEL_DISCARD 并提交真实的中断回执。只动本轮
+            // transfers，不碰 PC 源文件，也不触碰其它 Session。
+            if crate::control::cancelled() {
+                self.shutdown_transfers();
                 break;
             }
             if let Err(e) = self.poll_control_during_transfer() {
@@ -3036,7 +3483,28 @@ impl Session {
                     crate::i18n::tr("控制通道断开", "control channel closed"),
                     e
                 ));
+                #[cfg(feature = "cpui-pilot")]
+                {
+                    control_lost = true;
+                }
+                peer_unreachable = true;
+                send_abort.store(true, Ordering::Relaxed);
                 // 手机被杀 / 拔线：别让发送线程干等 120s 超时
+                self.shutdown_transfers();
+                break;
+            }
+            // 发送方向同样不能对着半开死链永远等：手机切网后控制帧和数据写进展都会停。
+            if peer_liveness.is_stale(&self.activity, TRANSFER_PEER_TIMEOUT, Instant::now()) {
+                log::warn(crate::i18n::tr(
+                    "手机长时间没有数据或控制帧，连接已断开（可能切换了网络）；结束本轮并重试",
+                    "the phone sent no data or control frames; connection lost (the network may have changed); ending this transfer and retrying",
+                ));
+                #[cfg(feature = "cpui-pilot")]
+                {
+                    control_lost = true;
+                }
+                peer_unreachable = true;
+                send_abort.store(true, Ordering::Relaxed);
                 self.shutdown_transfers();
                 break;
             }
@@ -3050,13 +3518,16 @@ impl Session {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        let _ = self
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
         for (name, handle) in handles {
             match handle.join() {
                 Ok(Ok(bytes)) => {
-                    log::info(&format!("{}: {} {}", name, crate::i18n::tr("已发送", "sent"), crate::receiver::human_bytes(bytes)));
+                    log::info(&format!(
+                        "{}: {} {}",
+                        name,
+                        crate::i18n::tr("已发送", "sent"),
+                        crate::receiver::human_bytes(bytes)
+                    ));
                 }
                 Ok(Err(e)) => {
                     // 手机端点取消时本端线程以 Interrupted 退出，这不是发送失败
@@ -3112,14 +3583,49 @@ impl Session {
         self.grace_poll_cancel(600);
         // 手机端取消只关传输通道：所有通道都是被对端关掉 / 中断退出，也算取消，
         // 哪怕 CANCEL 帧丢了（它先写 CANCEL 再关通道，两个 socket 没有先后保证）。
-        let peer_went_away = hard_error.is_none() && peer_closed > 0 && peer_closed >= channel_count;
+        let peer_went_away =
+            hard_error.is_none() && peer_closed > 0 && peer_closed >= channel_count;
+        if peer_unreachable && !crate::control::cancelled() {
+            // 控制通道失联/传输期间长时间无进展：不写结论帧、不等手机端 RESULT，
+            // 直接让会话退出，由引擎复位进度并重连/允许重试。
+            log::warn(crate::i18n::tr(
+                "发送中断：手机长时间无响应或控制通道断开，结束本轮并准备重试",
+                "send interrupted: the phone stopped responding or the control channel closed; ending this transfer and retrying",
+            ));
+            crate::receiver::PROGRESS.reset();
+            reset_send_segments();
+            #[cfg(feature = "cpui-pilot")]
+            finish_send_receipt(
+                &mut send_receipt,
+                crate::send_terminal::Outcome::Interrupted,
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "手机长时间无响应，连接已断开",
+            ));
+        }
         if crate::control::cancelled() || peer_went_away {
             // 别再去读结论帧：手机端这次传输也作废了，不会写。
             // 304：它只关了传输通道、控制通道留着，正等着我们把通道连回去。
             log::warn(crate::i18n::tr("发送已取消", "the transfer was cancelled"));
             crate::receiver::PROGRESS.reset();
             reset_send_segments();
+            #[cfg(feature = "cpui-pilot")]
+            finish_send_receipt(
+                &mut send_receipt,
+                crate::send_terminal::Outcome::Interrupted,
+            );
             return self.finish_cancelled();
+        }
+
+        // 本地停止或控制通道已在等待结论前失去：终态必然是 Interrupted，
+        // 先提交回执，别让随后可能等待 300 秒的 read_result 拖延权威终态。
+        #[cfg(feature = "cpui-pilot")]
+        if stopped_locally || control_lost {
+            finish_send_receipt(
+                &mut send_receipt,
+                crate::send_terminal::Outcome::Interrupted,
+            );
         }
 
         // 303：本端是发送方，先把自己发出去的文件算一遍指纹（和手机端算它落盘
@@ -3130,15 +3636,19 @@ impl Session {
             Vec::new()
         };
         let mut verify_error: Option<String> = None;
+        #[cfg(feature = "cpui-pilot")]
+        let mut peer_verdict: Option<PeerResult> = None;
         match self.read_result() {
             // 304：手机在等结论的窗口里取消（数据已经发完）—— 重建通道，会话不断
             Ok(peer) if peer.cancelled => {
-                log::warn(crate::i18n::tr(
-                    "发送已取消",
-                    "the transfer was cancelled",
-                ));
+                log::warn(crate::i18n::tr("发送已取消", "the transfer was cancelled"));
                 crate::receiver::PROGRESS.reset();
                 reset_send_segments();
+                #[cfg(feature = "cpui-pilot")]
+                finish_send_receipt(
+                    &mut send_receipt,
+                    crate::send_terminal::Outcome::Interrupted,
+                );
                 return self.finish_cancelled();
             }
             Ok(peer) => {
@@ -3176,6 +3686,12 @@ impl Session {
                         }
                     }
                 }
+                // The raw RESULT is kept only for the receipt classifier below.
+                // It is not a conclusion until classified against the local digests.
+                #[cfg(feature = "cpui-pilot")]
+                {
+                    peer_verdict = Some(peer);
+                }
             }
             // 对端已经没了：下面写结论会再报一次错，这里不额外放大
             Err(e) => log::warn(&format!(
@@ -3183,6 +3699,29 @@ impl Session {
                 crate::i18n::tr("读取手机端的结论失败", "reading the phone's verdict failed"),
                 e
             )),
+        }
+        // Authoritative send receipt. This runs after the existing flow has made
+        // all of its observations and before write_result: writing our own RESULT
+        // is never evidence of success. If write_result then fails, an explicit
+        // outcome already earned from peer evidence stays as classified; every
+        // other early return above has already finished or will Drop as Unconfirmed.
+        #[cfg(feature = "cpui-pilot")]
+        {
+            let interrupted = control_lost || crate::control::cancelled();
+            let outcome = classify_send_outcome(
+                stopped_locally,
+                interrupted,
+                hard_error.is_some(),
+                peer_verdict.as_ref(),
+                &mine,
+                all_files.len(),
+            );
+            debug_assert!(
+                !matches!(outcome, crate::send_terminal::Outcome::Verified)
+                    || (hard_error.is_none() && verify_error.is_none()),
+                "Verified may only be emitted when the existing flow also found matching evidence"
+            );
+            finish_send_receipt(&mut send_receipt, outcome);
         }
         match hard_error.clone().or(verify_error) {
             None => self.write_result(true, None, &[])?,
@@ -3295,7 +3834,10 @@ impl Session {
             receiver.progress.mark_resumed(path, *size, bits);
             log::info(&format!(
                 "{} {} / {} ({})",
-                crate::i18n::tr("续传：本次按已完成计的块数", "resume: blocks counted as done"),
+                crate::i18n::tr(
+                    "续传：本次按已完成计的块数",
+                    "resume: blocks counted as done"
+                ),
                 blocks,
                 crate::i18n::tr("共", "of"),
                 crate::receiver::human_bytes(*size)
@@ -3406,7 +3948,10 @@ impl Session {
                 "no transfer channel available",
             ));
         }
-        log::info(crate::i18n::tr("手机开始发送文件", "the phone is sending files"));
+        log::info(crate::i18n::tr(
+            "手机开始发送文件",
+            "the phone is sending files",
+        ));
         // 「下一单」这一单就在这里办了，记号清掉（清单接着从 pending_resume 取）
         self.pending_receive = false;
         // 新一轮开始了：把上一轮的「接收失败」清掉。
@@ -3424,6 +3969,13 @@ impl Session {
         // 排在后面就把这些标记一起清掉了，进度条又变回「大片空白 + 一串碎段」。
         crate::receiver::PROGRESS.reset();
         receiver.progress.reset();
+        // Only observe this already-started receive round. The ticket carries
+        // the exact device key and the owning engine generation, not progress.
+        #[cfg(feature = "cpui-pilot")]
+        let mut receipt = self
+            .receive_observer
+            .as_ref()
+            .and_then(|publisher| publisher.begin(&self.device));
         // 通道名必须**在** handle_resume_query 之前登记。
         //
         // reset() 会连 channels 一起清空（它是「清干净再来一轮」）。
@@ -3467,11 +4019,15 @@ impl Session {
         for (channel, (name, stream)) in self.transfers.iter().enumerate() {
             let stream = stream.try_clone()?;
             let receiver = Arc::clone(receiver);
+            let device = self.device_limit.clone();
             let name = name.clone();
             let channel = channel as u8;
+            let channel_activity = Arc::clone(&self.activity);
             handles.push((
                 name,
-                thread::spawn(move || read_transfer_channel(stream, receiver, channel)),
+                thread::spawn(move || {
+                    read_transfer_channel(stream, receiver, channel, device, channel_activity)
+                }),
             ));
         }
         let monitor_stop = Arc::new(AtomicBool::new(false));
@@ -3492,6 +4048,10 @@ impl Session {
         // 关掉通道之后开始计时的宽限期：过了它就不再等线程，带着「还有线程没退」往下走。
         // 取消 / 停止都必须有这一个上限，否则暂停态下这里就是一堵墙（见 CANCEL_JOIN_GRACE）。
         let mut grace_deadline: Option<Instant> = None;
+        // 手机切网/断线时旧 TCP 可能既没有 FIN 也没有 RST：内部循环不能无限停在 0 KB/s。
+        // 12 秒既没有新数据也没有控制帧就按断链收尾（见 TRANSFER_PEER_TIMEOUT）。
+        let mut peer_liveness = PeerLiveness::new(&self.activity, Instant::now());
+        let mut peer_lost = false;
         while remaining > 0 {
             // 点「停止」也要能打断传输（主循环这时候不转，只有这里看一眼）。
             // 和取消同一条路：先关传输通道，手机端那次阻塞的 write 才会立刻失败。
@@ -3502,11 +4062,16 @@ impl Session {
                     "接收中途被停止（关掉传输通道）",
                     "receiving stopped midway (closing the transfer channels)",
                 ));
+                #[cfg(feature = "cpui-pilot")]
+                if let Some(receipt) = receipt.take() {
+                    receipt.finish(crate::receive_terminal::Outcome::Interrupted);
+                }
                 self.shutdown_transfers();
                 // 停止同样是「通知手机端」的时刻，这一帧也必须带超时写：
                 // 手机暂停时它不读控制通道，裸 write 会顶满握手时设的 15 秒写超时。
                 if crate::control::claim_cancel_frame() {
-                    let _ = self.write_control_frame_within(controller::CANCEL, CANCEL_FRAME_TIMEOUT);
+                    let _ =
+                        self.write_control_frame_within(controller::CANCEL, CANCEL_FRAME_TIMEOUT);
                 }
                 break;
             }
@@ -3518,6 +4083,28 @@ impl Session {
                 ));
                 // 对端没打招呼就走了：别让传输线程干等 120s 超时
                 self.shutdown_transfers();
+                break;
+            }
+            // 控制帧与数据块都会推进 activity；连续 TRANSFER_PEER_TIMEOUT 没有任何进展，
+            // 说明手机已经不在这条链路上（切换网络后旧 TCP 最容易变成半开死链）。
+            if peer_liveness.is_stale(&self.activity, TRANSFER_PEER_TIMEOUT, Instant::now()) {
+                peer_lost = true;
+                let reason = crate::i18n::tr(
+                    "手机长时间没有数据或控制帧，连接已断开（可能切换了网络）",
+                    "the phone sent no data or control frames; connection lost (the network may have changed)",
+                )
+                .to_string();
+                log::warn(&format!(
+                    "{}；{} {} 秒无进展，结束本轮并重试",
+                    reason,
+                    crate::i18n::tr("等待了", "quiet for"),
+                    TRANSFER_PEER_TIMEOUT.as_secs()
+                ));
+                hard_error = Some(reason);
+                self.shutdown_transfers();
+                if grace_deadline.is_none() {
+                    grace_deadline = Some(Instant::now() + CANCEL_JOIN_GRACE);
+                }
                 break;
             }
             // 3.0.0：本地点了「取消」（control::cancel_receive）就立刻通知手机端 + 关通道。
@@ -3545,21 +4132,36 @@ impl Session {
                 // 握手时设的 15 秒写超时才回来 —— 用户在界面上看到的就是「点了取消没反应」。
                 // 写不出去只记一行日志，取消流程照旧往下走（关通道 + 重建）。
                 // claim_cancel_frame() 保证重建阶段不会再写第二帧。
+                // 接收方向：用户选了「不保留」就发 CANCEL_DISCARD 告诉手机发件端
+                // 「电脑未保留已收到的部分」；它只是取消原因通知，不是让手机删源文件。
+                // 「保留进度」仍发普通 CANCEL，与 rebuild_transfers 的兜底选择一致。
                 if crate::control::claim_cancel_frame() {
                     let started = Instant::now();
-                    if self.write_control_frame_within(controller::CANCEL, CANCEL_FRAME_TIMEOUT) {
+                    let sending = crate::control::sending();
+                    let receiving = crate::control::receiving();
+                    let discard_partial = crate::control::discard_partial();
+                    let discard_notice = receiving && discard_partial;
+                    let opcode = cancel_frame_opcode(sending, receiving, discard_partial);
+                    if self.write_control_frame_within(opcode, CANCEL_FRAME_TIMEOUT) {
                         log::warn(&format!(
                             "{}（写信令 {} ms）",
-                            crate::i18n::tr(
-                                "已通知手机端取消（CANCEL 帧已发出）",
-                                "the phone has been told about the cancel (CANCEL sent)",
-                            ),
+                            if discard_notice {
+                                crate::i18n::tr(
+                                    "已通知手机端：电脑端不保留已收到的部分（CANCEL_DISCARD 帧已发出，不删除手机源文件）",
+                                    "the phone was told the computer discarded the partially received data (CANCEL_DISCARD sent; phone source files are kept)",
+                                )
+                            } else {
+                                crate::i18n::tr(
+                                    "已通知手机端取消（CANCEL 帧已发出）",
+                                    "the phone has been told about the cancel (CANCEL sent)",
+                                )
+                            },
                             started.elapsed().as_millis()
                         ));
                     } else {
                         log::warn(crate::i18n::tr(
-                            "CANCEL 帧没写出去（手机端可能没在读控制通道），继续走重建",
-                            "the CANCEL frame could not be written (the phone may not be reading the control channel); going on with the rebuild",
+                            "取消帧没写出去（手机端可能没在读控制通道），继续走重建",
+                            "the cancel frame could not be written (the phone may not be reading the control channel); going on with the rebuild",
                         ));
                     }
                 }
@@ -3599,9 +4201,7 @@ impl Session {
                 thread::sleep(Duration::from_millis(10));
             }
         }
-        let _ = self
-            .reader
-            .set_read_timeout(Some(Duration::from_secs(120)));
+        let _ = self.reader.set_read_timeout(Some(Duration::from_secs(120)));
         // 等各通道线程退出，但**整段有上限**：grace_deadline 是取消 / 停止那一刻算好的
         // （正常传完时没有它，也不会有线程没退），过了它还没退的线程就脱离 join 继续跑。
         //
@@ -3769,15 +4369,16 @@ impl Session {
                 "cancel: keeping what already arrived (resumable)",
             ));
         }
-        match receiver.finish_with(keep_incomplete) {
-            Ok((kept, kept_bytes)) if kept > 0 => log::warn(&format!(
+        let finish_result = receiver.finish_with(keep_incomplete);
+        match &finish_result {
+            Ok((kept, kept_bytes)) if *kept > 0 => log::warn(&format!(
                 "{} {} · {}",
                 crate::i18n::tr(
                     "保留未接收完的文件（可续传）",
                     "kept incomplete files (resumable)"
                 ),
                 kept,
-                crate::receiver::human_bytes(kept_bytes)
+                crate::receiver::human_bytes(*kept_bytes)
             )),
             Ok(_) => {}
             Err(e) => log::warn(&format!("finish(): {}", e)),
@@ -3795,6 +4396,12 @@ impl Session {
             receiver.progress.reset();
             crate::receiver::PROGRESS.reset();
             reset_send_segments();
+            #[cfg(feature = "cpui-pilot")]
+            if let Some(receipt) = receipt.take() {
+                receipt.finish(crate::receive_terminal::Outcome::Cancelled(
+                    crate::receive_terminal::CancelDisposition::ArrivedFilesKept,
+                ));
+            }
             return self.finish_cancelled();
         }
 
@@ -3813,17 +4420,34 @@ impl Session {
         };
         log::info(crate::i18n::tr("收尾：SHA-256 计算完成", "hashing done"));
 
-        if hard_error.is_none() && !aborts.is_empty() && (crate::control::cancelled() || peer_went_away)
+        if hard_error.is_none()
+            && !aborts.is_empty()
+            && (crate::control::cancelled() || peer_went_away)
         {
             // 取消：没有错，只是这次传输作废（半截文件上一步已经删掉）。
             // 不写结论帧（手机端不会读），304：把传输通道重建回来，会话不断。
-            log::warn(crate::i18n::tr(
-                "接收已取消",
-                "the transfer was cancelled",
-            ));
+            // r27：主动取消是核心已经知道并完成本轮收尾的确定终态，必须显式提交，
+            // 不能把回执留给 Drop 按 Unconfirmed 报告（否则用户确认“不保留/取消”后，
+            // 界面反而显示“结果未确认”）。只有本机确实取消了才报 Cancelled；单纯对端
+            // 掉线仍报 Interrupted，本地写盘收尾失败仍由下面的 hard_error 分支报 Failed。
+            let locally_cancelled = crate::control::cancelled();
+            log::warn(crate::i18n::tr("接收已取消", "the transfer was cancelled"));
             receiver.progress.reset();
             crate::receiver::PROGRESS.reset();
             reset_send_segments();
+            #[cfg(feature = "cpui-pilot")]
+            if let Some(receipt) = receipt.take() {
+                use crate::receive_terminal::Outcome;
+                if locally_cancelled {
+                    let kept = finish_result.as_ref().ok().map(|(kept, _)| *kept);
+                    receipt.finish(Outcome::Cancelled(classify_cancel_disposition(
+                        keep_incomplete,
+                        kept,
+                    )));
+                } else {
+                    receipt.finish(Outcome::Interrupted);
+                }
+            }
             return self.finish_cancelled();
         }
 
@@ -3833,6 +4457,22 @@ impl Session {
                 crate::i18n::tr("接收失败", "receiving failed"),
                 error
             ));
+            #[cfg(feature = "cpui-pilot")]
+            if let Some(receipt) = receipt.take() {
+                receipt.finish(if peer_lost {
+                    crate::receive_terminal::Outcome::Interrupted
+                } else {
+                    crate::receive_terminal::Outcome::LocalFailure
+                });
+            }
+            if peer_lost {
+                // 对端已经不在这条链路上：不往半开控制通道写失败结论帧（那会再等写超时），
+                // 直接把会话交给引擎结束：复位进度窗、发出断开/等待状态并允许重试/重连。
+                receiver.progress.reset();
+                crate::receiver::PROGRESS.reset();
+                reset_send_segments();
+                return Err(io::Error::new(io::ErrorKind::TimedOut, error));
+            }
             // 界面也要知道：失败不能亮「已完成」然后自己收起来（见 receiver::set_failure）
             crate::receiver::set_failure(&error);
             // 结论帧带 opcode，手机端 sendFiles 正循环读帧等它
@@ -3875,6 +4515,10 @@ impl Session {
                 let received = receiver.received_files();
                 clear_resume_journals(&received);
                 extract_archives(&received);
+                #[cfg(feature = "cpui-pilot")]
+                if let Some(receipt) = receipt.take() {
+                    receipt.finish(crate::receive_terminal::Outcome::Unconfirmed);
+                }
                 return Ok(());
             }
         };
@@ -3885,13 +4529,16 @@ impl Session {
         if peer.cancelled {
             // 304：数据已经收全（上面那帧结论也写出去了），手机却在这一步点了取消。
             // 按「取消后重建通道」收尾，会话不断；那帧结论会被手机的重建握手丢弃。
-            log::warn(crate::i18n::tr(
-                "接收已取消",
-                "the transfer was cancelled",
-            ));
+            log::warn(crate::i18n::tr("接收已取消", "the transfer was cancelled"));
             receiver.progress.reset();
             crate::receiver::PROGRESS.reset();
             reset_send_segments();
+            #[cfg(feature = "cpui-pilot")]
+            if let Some(receipt) = receipt.take() {
+                receipt.finish(crate::receive_terminal::Outcome::Cancelled(
+                    crate::receive_terminal::CancelDisposition::ArrivedFilesKept,
+                ));
+            }
             return self.finish_cancelled();
         }
         if let Some(message) = peer.message.clone().filter(|_| !peer.ok) {
@@ -3939,11 +4586,19 @@ impl Session {
                         clear_resume_journals(&received);
                         extract_archives(&received);
                     }
+                    #[cfg(feature = "cpui-pilot")]
+                    if let Some(receipt) = receipt.take() {
+                        receipt.finish(crate::receive_terminal::Outcome::Completed);
+                    }
                 } else {
                     log::warn(crate::i18n::tr(
                         "接收已中断",
                         "the transfer was interrupted",
                     ));
+                    #[cfg(feature = "cpui-pilot")]
+                    if let Some(receipt) = receipt.take() {
+                        receipt.finish(crate::receive_terminal::Outcome::Interrupted);
+                    }
                 }
             }
             false => {
@@ -3973,6 +4628,10 @@ impl Session {
                 if mismatch {
                     discard_received(&received);
                 }
+                #[cfg(feature = "cpui-pilot")]
+                if let Some(receipt) = receipt.take() {
+                    receipt.finish(crate::receive_terminal::Outcome::PeerRejected);
+                }
             }
         }
         Ok(())
@@ -3998,7 +4657,10 @@ fn discard_received(files: &[PathBuf]) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => log::warn(&format!(
                 "{} {}: {}",
-                crate::i18n::tr("删除校验不一致的文件失败", "cannot remove the mismatched file"),
+                crate::i18n::tr(
+                    "删除校验不一致的文件失败",
+                    "cannot remove the mismatched file"
+                ),
                 path.display(),
                 e
             )),
@@ -4048,7 +4710,11 @@ fn extract_archives(files: &[PathBuf]) {
             Some(dir) => dir.to_path_buf(),
             None => continue,
         };
-        log::info(&format!("{} {}", crate::i18n::tr("解档中：", "extracting:"), name));
+        log::info(&format!(
+            "{} {}",
+            crate::i18n::tr("解档中：", "extracting:"),
+            name
+        ));
         let status = std::process::Command::new("tar")
             .arg("-xf")
             .arg(path)
@@ -4121,6 +4787,109 @@ impl PeerResult {
             digests: Vec::new(),
             cancelled: true,
         }
+    }
+}
+
+/// Map the local receive wrap-up facts to a truthful cancellation disposition.
+///
+/// `kept` is `Some(n)` only when `Receiver::finish_with` returned normally and
+/// reported how many incomplete files it kept with refreshed resume journals.
+/// A bookkeeping error (`None`) or the keep path that retained nothing makes
+/// no specific file claim, but the cancellation itself remains established.
+#[cfg(feature = "cpui-pilot")]
+fn classify_cancel_disposition(
+    keep_incomplete: bool,
+    kept: Option<usize>,
+) -> crate::receive_terminal::CancelDisposition {
+    use crate::receive_terminal::CancelDisposition;
+    match (kept, keep_incomplete) {
+        (Some(n), true) if n > 0 => CancelDisposition::IncompleteKept,
+        (Some(_), false) => CancelDisposition::IncompleteDiscarded,
+        _ => CancelDisposition::Acknowledged,
+    }
+}
+
+/// 提交或关闭本轮发送的权威回执。取走回执后再次调用是空操作，
+/// 因此显式终态只会入队一次；没有被显式提交的回执最终由 Receipt 的 Drop
+/// 按 Unconfirmed 处理。
+#[cfg(feature = "cpui-pilot")]
+fn finish_send_receipt(
+    receipt: &mut Option<crate::send_terminal::Receipt>,
+    outcome: crate::send_terminal::Outcome,
+) {
+    if let Some(receipt) = receipt.take() {
+        receipt.finish(outcome);
+    }
+}
+
+/// 读取 REQUEST_SEND 请求前言（文件清单、手机目录、续传位图）失败时的保守归类。
+/// 对端在请求还没读完整就断开属于中断；超时 / 畸形 / 不可读的请求没有产生
+/// 任何可验证的正结论，只能算 Unconfirmed。
+#[cfg(feature = "cpui-pilot")]
+fn classify_send_preflight_error(error: &io::Error) -> crate::send_terminal::Outcome {
+    use crate::send_terminal::Outcome;
+    if is_disconnect(error) || error.kind() == io::ErrorKind::Interrupted {
+        Outcome::Interrupted
+    } else {
+        Outcome::Unconfirmed
+    }
+}
+
+/// 从 handle_send 实际观察到的事实推出唯一终态；不读取进度、字节数或 sent 计数。
+///
+/// * stopped_locally：本轮等待循环里真的看到了本机停止请求并因此拆通道。
+/// * interrupted：控制通道在收尾前丢失，或本机/对端取消标志已生效。
+/// * hard_error：发送线程返回硬错 / panic，或本机找不到可用传输通道。
+/// * peer：None 表示没有读到有效的对端 RESULT（读取失败、超时、截断）。
+/// * local_digests：本端 digest_files 对本次计划文件实际产出的指纹，可能因读盘
+///   失败而比 planned_files 少；只有完整覆盖计划文件才可能 Verified。
+/// * planned_files：all_files.len()，即按任务表应当发送并参与比对的全部文件。
+///
+/// Verified 仅在以下条件全部成立时返回：没有停止 / 中断 / 硬错；对端 RESULT
+/// 明确 ok 且不是取消；对端携带非空指纹表；本端指纹完整覆盖全部计划文件且非空；
+/// compare_digests 逐项一致。其余每一条路径都落到明确的非成功终态。
+#[cfg(feature = "cpui-pilot")]
+fn classify_send_outcome(
+    stopped_locally: bool,
+    interrupted: bool,
+    hard_error: bool,
+    peer: Option<&PeerResult>,
+    local_digests: &[FileDigest],
+    planned_files: usize,
+) -> crate::send_terminal::Outcome {
+    use crate::send_terminal::Outcome;
+    if stopped_locally || interrupted {
+        return Outcome::Interrupted;
+    }
+    if hard_error {
+        return Outcome::LocalFailure;
+    }
+    let Some(peer) = peer else {
+        // 读取 / 等待对端 RESULT 失败、超时或帧残缺：没有结论性证据。
+        return Outcome::Unconfirmed;
+    };
+    if peer.cancelled {
+        return Outcome::Interrupted;
+    }
+    if !peer.ok {
+        // 对端明确报告失败；即使它同时附带了与本端一致的指纹，也不是 Verified。
+        return Outcome::PeerRejected;
+    }
+    if peer.digests.is_empty() {
+        // 对端只说 ok 却没给任何可核对的指纹：不把口头结论当校验通过。
+        return Outcome::Unconfirmed;
+    }
+    if local_digests.len() != planned_files {
+        // 本端有文件没能算出 SHA-256：指纹表不完整，不能拿子集去宣称全部匹配。
+        return Outcome::LocalFailure;
+    }
+    if local_digests.is_empty() {
+        // 计划里没有任何文件，本端没有可信指纹可核对。
+        return Outcome::Unconfirmed;
+    }
+    match compare_digests(local_digests, &peer.digests) {
+        None => Outcome::Verified,
+        Some(_) => Outcome::VerificationFailed,
     }
 }
 
@@ -4205,15 +4974,17 @@ fn compare_digests(mine: &[FileDigest], theirs: &[FileDigest]) -> Option<String>
     }
     for (index, (a, b)) in mine.iter().zip(theirs.iter()).enumerate() {
         if a != b {
-            return Some(format!(
-                "{} {}（{} {} {} -> {}）",
-                crate::i18n::tr("第", "file"),
-                index + 1,
-                crate::i18n::tr("SHA-256 不一致", "SHA-256 mismatch"),
-                util::format_bytes(a.size),
-                crate::i18n::tr("对端", "remote"),
-                hex32(&b.sha256)
-            ) + &format!(" {}/{}", hex32(&a.sha256), hex32(&b.sha256)));
+            return Some(
+                format!(
+                    "{} {}（{} {} {} -> {}）",
+                    crate::i18n::tr("第", "file"),
+                    index + 1,
+                    crate::i18n::tr("SHA-256 不一致", "SHA-256 mismatch"),
+                    util::format_bytes(a.size),
+                    crate::i18n::tr("对端", "remote"),
+                    hex32(&b.sha256)
+                ) + &format!(" {}/{}", hex32(&a.sha256), hex32(&b.sha256)),
+            );
         }
     }
     None
@@ -4230,6 +5001,35 @@ fn hex32(bytes: &[u8; 32]) -> String {
 enum ChannelEnd {
     Eof,
     RemoteAbort(String),
+}
+
+/// 传输期间判断对端是否已经失联（见 TRANSFER_PEER_TIMEOUT）。
+///
+/// 只看真实活动计数是否前进：没有新数据/控制帧时不会因为本端定时醒来就刷新；
+/// 时钟由调用方传入，离线单测可以确定性地验证边界，不需要真的睡 12 秒。
+struct PeerLiveness {
+    last_tick: u64,
+    last_seen_at: Instant,
+}
+
+impl PeerLiveness {
+    fn new(activity: &AtomicU64, now: Instant) -> Self {
+        Self {
+            last_tick: activity.load(Ordering::Relaxed),
+            last_seen_at: now,
+        }
+    }
+
+    /// 本轮检查：活动计数前进过就刷新时刻并返回 false；否则到时限返回 true。
+    fn is_stale(&mut self, activity: &AtomicU64, timeout: Duration, now: Instant) -> bool {
+        let tick = activity.load(Ordering::Relaxed);
+        if tick != self.last_tick {
+            self.last_tick = tick;
+            self.last_seen_at = now;
+            return false;
+        }
+        now.saturating_duration_since(self.last_seen_at) >= timeout
+    }
 }
 
 /// 传输通道的读包了一层：每次读最多等 TRANSFER_POLL，回来先看一眼「取消」。
@@ -4276,14 +5076,17 @@ struct TransferReader<'a, R: ChannelIo + ?Sized> {
     stream: &'a mut R,
     stall: Duration,
     last_progress: Instant,
+    /// 会话级真实活动计数：每读到真实字节就递增，供传输循环的失联监视器观察。
+    activity: &'a AtomicU64,
 }
 
 impl<'a, R: ChannelIo + ?Sized> TransferReader<'a, R> {
-    fn new(stream: &'a mut R, stall: Duration) -> Self {
+    fn new(stream: &'a mut R, stall: Duration, activity: &'a AtomicU64) -> Self {
         TransferReader {
             stream,
             stall,
             last_progress: Instant::now(),
+            activity,
         }
     }
 
@@ -4310,6 +5113,7 @@ impl<R: ChannelIo + ?Sized> Read for TransferReader<'_, R> {
                 Ok(n) => {
                     if n > 0 {
                         self.last_progress = Instant::now();
+                        self.activity.fetch_add(1, Ordering::Relaxed);
                         // 数据通道上收到字节也算「会话还活着」：看门狗盯的是 LAST_FRAME，
                         // 而大文件传输期间控制通道本来就安静（1 GiB 要 10 秒，一个控制帧都没有），
                         // 不在这里喂它，每传一个大文件都会误报一行「会话疑似卡住」（实测 85 次）。
@@ -4336,6 +5140,8 @@ fn read_transfer_channel(
     mut stream: DataChannel,
     receiver: Arc<Receiver>,
     channel: u8,
+    device: Option<Arc<crate::ratelimit::DeviceLimit>>,
+    activity: Arc<AtomicU64>,
 ) -> io::Result<ChannelEnd> {
     let mut buffer = vec![0u8; BLOCK_SIZE as usize];
     loop {
@@ -4355,22 +5161,23 @@ fn read_transfer_channel(
                             .to_string(),
                     ))
                 }
-                Ok(_) => {}
+                Ok(n) => {
+                    if n > 0 {
+                        // 暂停时不再由本线程定时喂看门狗：只有缓冲区里真的还有对端字节
+                        // 才算活动；手机端的 PAUSE_STATE 控制帧由会话线程计入 activity。
+                        activity.fetch_add(1, Ordering::Relaxed);
+                        crate::progress::frame();
+                    }
+                }
                 Err(ref e) if is_timeout(e) => {}
                 Err(e) if is_disconnect(&e) => {
                     return Ok(ChannelEnd::RemoteAbort(
-                        crate::i18n::tr(
-                            "手机端断开了连接",
-                            "the phone closed the connection",
-                        )
-                        .to_string(),
+                        crate::i18n::tr("手机端断开了连接", "the phone closed the connection")
+                            .to_string(),
                     ))
                 }
                 Err(e) => return Err(e),
             }
-            // 暂停是用户主动按的，不是卡住：这条线程还活着（peek 在探活），
-            // 每圈喂一次看门狗，免得「暂停 30 秒」被误报成会话卡死。
-            crate::progress::frame();
             thread::sleep(TRANSFER_POLL);
         }
         if crate::control::cancelled() {
@@ -4383,7 +5190,10 @@ fn read_transfer_channel(
             // 以前这里只置了个本地标志就返回：要等 join、等 finish_with 写完续传日志、
             // 等 rebuild_transfers 里才 shutdown —— 实测那几秒手机还在继续发数据。
             let _ = stream.shutdown(std::net::Shutdown::Both);
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled by user",
+            ));
         }
         // 等下一帧的帧头：用短超时的 peek 轮询，每一圈都看一眼「取消」。
         //
@@ -4399,7 +5209,10 @@ fn read_transfer_channel(
             if crate::control::cancelled() {
                 // 和下面那段「取消必须关通道」同一个道理：先让手机那次阻塞的 write 失败
                 let _ = stream.shutdown(std::net::Shutdown::Both);
-                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"));
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "cancelled by user",
+                ));
             }
             match stream.peek(&mut head) {
                 // 对端把这条通道关了（手机取消 / 断线）：报给上层，别在这里转圈
@@ -4425,7 +5238,7 @@ fn read_transfer_channel(
         }
         // 帧头已经在缓冲区里了（上面 peek 确认过），从这里开始整帧都走取消感知的读：
         // 帧体最大 1 MiB，手机暂停就是停在块中间，裸 read_exact 会把这一等变成 120 秒。
-        let mut reader = TransferReader::new(&mut stream, TRANSFER_STALL);
+        let mut reader = TransferReader::new(&mut stream, TRANSFER_STALL, &activity);
         let header = match proto::read_i16(&mut reader) {
             Ok(h) => h,
             Err(e) => {
@@ -4486,6 +5299,10 @@ fn read_transfer_channel(
                     modified_ms,
                     &buffer[..length],
                 )?;
+                // 接收方向也计入限速：手机发来的字节同样占聚合账本（聚合 = 本机上传+下载
+                // 的实际总量），并按这台设备的账本限速。放在 write_block 之后 ——
+                // 这一块确实已经收下并落盘，进度就该认它。
+                crate::ratelimit::throttle_dual(device.as_deref(), length);
             }
             transfer::FOLDER => {
                 let _file_index = proto::read_i32(&mut reader)?;
@@ -4495,25 +5312,24 @@ fn read_transfer_channel(
             }
             transfer::EOF => return Ok(ChannelEnd::Eof),
             transfer::END_OF_INTERRUPTED => {
-                return Ok(ChannelEnd::RemoteAbort(crate::i18n::tr(
-                    "传输被其他通道中断",
-                    "interrupted because another channel failed",
-                )
-                .to_string()))
+                return Ok(ChannelEnd::RemoteAbort(
+                    crate::i18n::tr(
+                        "传输被其他通道中断",
+                        "interrupted because another channel failed",
+                    )
+                    .to_string(),
+                ))
             }
             transfer::END_OF_READ_ERROR => {
-                return Ok(ChannelEnd::RemoteAbort(crate::i18n::tr(
-                    "手机读取文件时出错",
-                    "the phone failed to read a file",
-                )
-                .to_string()))
+                return Ok(ChannelEnd::RemoteAbort(
+                    crate::i18n::tr("手机读取文件时出错", "the phone failed to read a file")
+                        .to_string(),
+                ))
             }
             transfer::END_OF_WRITE_ERROR => {
-                return Ok(ChannelEnd::RemoteAbort(crate::i18n::tr(
-                    "写入文件时出错",
-                    "writing the file failed",
-                )
-                .to_string()))
+                return Ok(ChannelEnd::RemoteAbort(
+                    crate::i18n::tr("写入文件时出错", "writing the file failed").to_string(),
+                ))
             }
             other => {
                 // 顺手把后续字节抓出来：能看出对端到底发了什么（错误帧？控制帧？半截块？）
@@ -4521,12 +5337,14 @@ fn read_transfer_channel(
                 let n = reader.peek(&mut tail).unwrap_or(0);
                 log::error(&format!(
                     "ch{}: unexpected transfer frame {} tail={:02x?}",
-                    channel, other, &tail[..n]
+                    channel,
+                    other,
+                    &tail[..n]
                 ));
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unexpected transfer frame {}", other),
-                ))
+                ));
             }
         }
     }
@@ -4681,12 +5499,56 @@ fn remove_recursive(path: &std::path::Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_frame_opcode_sends_discard_for_receive_discard_and_keeps_cancel_for_keep() {
+        // 接收方向（手机发件、电脑收件）选「不保留」：通知手机发件端，pc 本地仍由
+        // Receiver::finish_with(false) 删除半成品。
+        assert_eq!(
+            cancel_frame_opcode(false, true, true),
+            controller::CANCEL_DISCARD,
+            "receive + discard must send the existing CANCEL_DISCARD notice"
+        );
+        // 发送方向原逻辑不变：电脑发件、手机收件时由 CANCEL_DISCARD 让手机删半成品。
+        assert_eq!(
+            cancel_frame_opcode(true, false, true),
+            controller::CANCEL_DISCARD
+        );
+        // 保留进度两方向都仍是普通 CANCEL。
+        assert_eq!(cancel_frame_opcode(false, true, false), controller::CANCEL);
+        assert_eq!(cancel_frame_opcode(true, false, false), controller::CANCEL);
+        // 没有真实方向 guard 的残留 discard 标志不能把停止/其他路径变成丢弃指令。
+        assert_eq!(cancel_frame_opcode(false, false, true), controller::CANCEL);
+    }
+
+    #[test]
+    fn secure_qr_uses_distinct_header_and_does_not_retry_in_plaintext() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = server.local_addr().unwrap();
+        let peer = thread::spawn(move || {
+            let (mut first, _) = server.accept().unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header = [0; 4];
+            first.read_exact(&mut header).unwrap();
+            assert_eq!(&header, b"HFXQ");
+            assert_eq!(proto::read_i32(&mut first).unwrap(), proto::VERSION_CODE);
+            // 旧对端可能不认识 HFXQ，直接关连接；不允许再拨一次 HFXC。
+            drop(first);
+            server.set_nonblocking(true).unwrap();
+            server
+        });
+        assert!(Session::connect_qr(endpoint.ip(), endpoint.port(), ".", &[9; 32]).is_err());
+        let listener = peer.join().unwrap();
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+    }
     use crate::proto::transfer;
     use std::net::TcpListener;
 
     fn temp_dir(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("hfx-session-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hfx-session-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -4743,6 +5605,17 @@ mod tests {
         blocks: Vec<Block>,
         home_dir: String,
         expect_ok: bool,
+    ) -> thread::JoinHandle<()> {
+        spawn_mock_phone_with_reply(listener, folder, blocks, home_dir, expect_ok, Some(true))
+    }
+
+    fn spawn_mock_phone_with_reply(
+        listener: TcpListener,
+        folder: String,
+        blocks: Vec<Block>,
+        home_dir: String,
+        expect_ok: bool,
+        peer_ok: Option<bool>,
     ) -> thread::JoinHandle<()> {
         thread::spawn(move || {
             let (control, _) = listener.accept().unwrap();
@@ -4960,15 +5833,56 @@ mod tests {
             }
             if expect_ok {
                 // 电脑端会读手机端的"读文件结论"，成功后这条通道才收得干净
+                let Some(peer_ok) = peer_ok else {
+                    control.shutdown(std::net::Shutdown::Write).unwrap();
+                    return;
+                };
                 proto::write_i16(&mut cw, controller::RESULT).unwrap();
-                proto::write_bool(&mut cw, true).unwrap();
+                proto::write_bool(&mut cw, peer_ok).unwrap();
                 proto::write_i32(&mut cw, 0).unwrap();
+                if !peer_ok {
+                    proto::write_utf(&mut cw, "mock phone rejected the transfer").unwrap();
+                }
             }
             proto::write_i16(&mut cw, controller::SHUTDOWN).unwrap();
             // 别立刻关 socket：电脑端还要读走 SHUTDOWN。马上 drop 这一端会被当成
             // "连接被重置"（10054），测试就会偶发地变红。
             thread::sleep(Duration::from_millis(150));
         })
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    fn attach_mock_receive_observer(
+        session: &mut Session,
+        generation: u64,
+    ) -> crate::receive_terminal::Subscription {
+        let (publisher, subscription) = crate::receive_terminal::channel(generation, 8);
+        session.receive_observer = Some(publisher);
+        subscription
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    fn assert_mock_receive_receipt(
+        subscription: &mut crate::receive_terminal::Subscription,
+        generation: u64,
+        device: &str,
+        outcome: crate::receive_terminal::Outcome,
+    ) {
+        use crate::receive_terminal::Kind;
+        let batch = subscription.drain();
+        assert!(!batch.loss);
+        assert_eq!(batch.generation, generation);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].kind, Kind::Started);
+        assert_eq!(batch.events[1].kind, Kind::Finished(outcome));
+        for (i, event) in batch.events.iter().enumerate() {
+            assert_eq!(event.device, device);
+            assert_eq!(event.generation, generation);
+            assert_eq!(event.sequence, i as u64 + 1);
+            assert_ne!(event.operation, 0);
+            assert_eq!(event.operation, batch.events[0].operation);
+        }
+        assert!(subscription.drain().events.is_empty());
     }
 
     /// 这几个用例都会跑握手，握手会写全局的限速（ratelimit），
@@ -5023,32 +5937,38 @@ mod tests {
             }
         }
 
-        // 308：本机配置 7，mock 手机报 0（不限速）→ 共用值必须是 7，
+        // 每设备限速：本机给这台设备配 7，mock 手机报 0（不限速）→ 共用值必须是 7，
         // 而且电脑要真的采纳它（连上就生效，不等第一块数据）。
         PUSHED_LIMITS.lock().unwrap().clear();
         // 309：队列登记表是进程级的，先清干净再断言 mock 推来的那一帧
         crate::queue::clear("MOCK-QUEUE-PHONE");
-        crate::ratelimit::set_configured_mb(7);
+        // 每设备账本：本机显式配 7（走 device，不再动聚合）。
+        let dev = crate::ratelimit::device_limit("MOCK-QUEUE-PHONE");
+        dev.set_configured_mb(7);
         let server = spawn_mock_phone(listener, folder_path.clone(), blocks, home.clone());
-        let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        let mut session =
+            Session::connect_with_device(IpAddr::from([127, 0, 0, 1]), port, &home, 0, dev.clone())
+                .unwrap();
         // 串号是队列登记表的键（会话里用 self.device 入库，界面用设备串号查）
         session.device = "MOCK-QUEUE-PHONE".to_string();
+        #[cfg(feature = "cpui-pilot")]
+        let mut receipts = attach_mock_receive_observer(&mut session, 7);
         assert_eq!(session.interface_names(), "USB_ADB, wlan0");
         assert_eq!(
-            crate::ratelimit::configured_mb(),
+            dev.configured_mb(),
             7,
             "两端共用值应当是电脑配置值（本机非 0 以本机为准）"
         );
-        let epoch_after_connect = crate::ratelimit::configured_epoch();
+        let epoch_after_connect = dev.configured_epoch();
         assert_eq!(
-            crate::ratelimit::limit(),
+            dev.limit(),
             7 * 1024 * 1024,
             "采纳共用值之后要立即对发送路径生效"
         );
         // 连上之后用户在电脑上把限速改成 11：会话线程要主动推给手机
         // （mock 那边会断言收到 SPEED_LIMIT + 11）。
-        crate::ratelimit::set_configured_mb(11);
-        let epoch_after_local_change = crate::ratelimit::configured_epoch();
+        dev.set_configured_mb(11);
+        let epoch_after_local_change = dev.configured_epoch();
         assert_eq!(
             epoch_after_local_change,
             epoch_after_connect + 1,
@@ -5066,13 +5986,13 @@ mod tests {
         // mock 在握手之后推了一帧 SPEED_LIMIT 9（手机那边改的）：它是在 run() 的
         // 主循环里被吃掉的，所以断言必须放在 run 之后。
         assert_eq!(
-            crate::ratelimit::configured_mb(),
+            dev.configured_mb(),
             9,
             "SPEED_LIMIT 帧应当被就地采纳（而不是当成帧序错位断开）"
         );
-        assert_eq!(crate::ratelimit::limit(), 9 * 1024 * 1024);
+        assert_eq!(dev.limit(), 9 * 1024 * 1024);
         assert_eq!(
-            crate::ratelimit::configured_epoch(),
+            dev.configured_epoch(),
             epoch_after_local_change,
             "采纳对端推来的值不得提升代次，否则两端会互相把同一个数推个没完"
         );
@@ -5099,6 +6019,64 @@ mod tests {
         assert_eq!(std::fs::read(&big_path).unwrap(), big);
         assert_eq!(std::fs::read(&small_path).unwrap(), small);
         assert!(std::path::Path::new(&folder_path).is_dir());
+        #[cfg(feature = "cpui-pilot")]
+        assert_mock_receive_receipt(
+            &mut receipts,
+            7,
+            &session.device,
+            crate::receive_terminal::Outcome::Completed,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn receive_receipt_distinguishes_phone_rejection_from_missing_confirmation() {
+        use crate::receive_terminal::Outcome;
+        let _serial = rate_serial();
+        for (generation, peer_ok, outcome) in [
+            (9, Some(false), Outcome::PeerRejected),
+            (10, None, Outcome::Unconfirmed),
+        ] {
+            let dir = temp_dir(&format!("receive-receipt-{generation}"));
+            let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+            let target = dir.join("observed.txt");
+            let payload = b"observed test payload";
+            let blocks = vec![Block {
+                path: target.to_string_lossy().into_owned(),
+                modified_ms: 1_700_000_000_000,
+                total_size: payload.len() as u64,
+                index: 0,
+                data: payload.to_vec(),
+            }];
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = spawn_mock_phone_with_reply(
+                listener,
+                home.clone(),
+                blocks,
+                home.clone(),
+                true,
+                peer_ok,
+            );
+            let mut session =
+                Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+            session.device = "MOCK-RECEIPT-PHONE".to_owned();
+            let mut receipts = attach_mock_receive_observer(&mut session, generation);
+            let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+            let stop = Arc::new(AtomicBool::new(false));
+            let end = session.run(&receiver, &stop);
+            server.join().unwrap();
+            assert!(
+                match peer_ok {
+                    Some(false) => matches!(end, SessionEnd::Shutdown),
+                    None => matches!(end, SessionEnd::Disconnected(_)),
+                    _ => false,
+                },
+                "unexpected mock session exit for reply {peer_ok:?}"
+            );
+            assert_mock_receive_receipt(&mut receipts, generation, &session.device, outcome);
+            assert_eq!(std::fs::read(target).unwrap(), payload);
+        }
     }
 
     /// 电脑推文件时**手机端是接收方**。这块按 HFXServer 的收端时序写：
@@ -5148,6 +6126,23 @@ mod tests {
         }
     }
 
+    /// 模拟手机在收完块之后回哪一帧 RESULT，供发送方向权威回执的真实路径用例使用。
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MockSendVerdict {
+        /// 真实正向：ok + 按收到的块重建出的文件 SHA-256 指纹表。
+        DigestOk,
+        /// 矛盾帧：ok=false 却附带与真实文件一致的指纹，用来钉住 peer.ok 是必需条件。
+        RejectedWithDigest,
+        /// 对端说 ok，但指纹表为空：没有可核对的证据。
+        OkWithoutDigest,
+        /// 对端说 ok，但指纹的 SHA-256 与本端不一致（大小 / 数量相同）。
+        MismatchedDigest,
+        /// 对端明确拒绝（ok=false，无指纹，带失败原因）。
+        Rejected,
+        /// 只写了 RESULT 的 opcode 就半关写方向：结论帧残缺，读取失败。
+        TruncatedResult,
+    }
+
     /// 假的"收文件的手机"：电脑推给它的块全收下，回一帧自己的 RESULT，再读电脑的结论。
     fn spawn_mock_phone_receiving(
         listener: TcpListener,
@@ -5155,6 +6150,24 @@ mod tests {
         phone_dir: String,
         pc_dir: String,
         home_dir: String,
+    ) -> thread::JoinHandle<(Vec<SentBlock>, bool)> {
+        spawn_mock_phone_receiving_with_verdict(
+            listener,
+            sources,
+            phone_dir,
+            pc_dir,
+            home_dir,
+            MockSendVerdict::DigestOk,
+        )
+    }
+
+    fn spawn_mock_phone_receiving_with_verdict(
+        listener: TcpListener,
+        sources: Vec<String>,
+        phone_dir: String,
+        pc_dir: String,
+        home_dir: String,
+        verdict: MockSendVerdict,
     ) -> thread::JoinHandle<(Vec<SentBlock>, bool)> {
         thread::spawn(move || {
             let (control, _) = listener.accept().unwrap();
@@ -5253,12 +6266,48 @@ mod tests {
                 let _ = std::fs::remove_file(&path);
                 digest
             };
-            proto::write_i16(&mut cw, controller::RESULT).unwrap();
-            proto::write_bool(&mut cw, true).unwrap();
-            proto::write_i32(&mut cw, 1).unwrap();
-            proto::write_i64(&mut cw, digest.size as i64).unwrap();
-            cw.write_all(&digest.sha256).unwrap();
-            cw.flush().unwrap();
+            match verdict {
+                MockSendVerdict::DigestOk | MockSendVerdict::RejectedWithDigest => {
+                    proto::write_i16(&mut cw, controller::RESULT).unwrap();
+                    proto::write_bool(&mut cw, verdict == MockSendVerdict::DigestOk).unwrap();
+                    proto::write_i32(&mut cw, 1).unwrap();
+                    proto::write_i64(&mut cw, digest.size as i64).unwrap();
+                    cw.write_all(&digest.sha256).unwrap();
+                    if verdict == MockSendVerdict::RejectedWithDigest {
+                        // ok=false 的 RESULT 在指纹表之后必须带失败原因。
+                        proto::write_utf(&mut cw, "mock phone rejected the transfer").unwrap();
+                    }
+                }
+                MockSendVerdict::OkWithoutDigest => {
+                    proto::write_i16(&mut cw, controller::RESULT).unwrap();
+                    proto::write_bool(&mut cw, true).unwrap();
+                    proto::write_i32(&mut cw, 0).unwrap();
+                }
+                MockSendVerdict::MismatchedDigest => {
+                    let mut bad = digest;
+                    bad.sha256[0] ^= 0xff;
+                    proto::write_i16(&mut cw, controller::RESULT).unwrap();
+                    proto::write_bool(&mut cw, true).unwrap();
+                    proto::write_i32(&mut cw, 1).unwrap();
+                    proto::write_i64(&mut cw, bad.size as i64).unwrap();
+                    cw.write_all(&bad.sha256).unwrap();
+                }
+                MockSendVerdict::Rejected => {
+                    proto::write_i16(&mut cw, controller::RESULT).unwrap();
+                    proto::write_bool(&mut cw, false).unwrap();
+                    proto::write_i32(&mut cw, 0).unwrap();
+                    proto::write_utf(&mut cw, "mock phone rejected the transfer").unwrap();
+                }
+                MockSendVerdict::TruncatedResult => {
+                    // 只有 opcode，没有 ok / count / 指纹；半关写方向让电脑读到 EOF。
+                    proto::write_i16(&mut cw, controller::RESULT).unwrap();
+                    cw.flush().unwrap();
+                    control.shutdown(std::net::Shutdown::Write).unwrap();
+                }
+            }
+            if verdict != MockSendVerdict::TruncatedResult {
+                cw.flush().unwrap();
+            }
 
             // 电脑的结论帧必须在通道收完 EOF 之后才来（先关通道再写结论，手机会判失败）
             assert_eq!(
@@ -5268,6 +6317,10 @@ mod tests {
             );
             let pc_ok = proto::read_bool(&mut cr).unwrap();
             let pc_digests = proto::read_i32(&mut cr).unwrap();
+            if !pc_ok {
+                // 电脑的失败结论后面跟 UTF 原因；读干净再收尾。
+                let _ = proto::read_utf(&mut cr);
+            }
             (blocks, pc_ok && pc_digests == 0)
         })
     }
@@ -5339,6 +6392,368 @@ mod tests {
         assert_eq!(rebuilt, payload, "按块拼回来的内容要和源文件逐字节一致");
     }
 
+    #[cfg(feature = "cpui-pilot")]
+    fn attach_mock_send_observer(
+        session: &mut Session,
+        generation: u64,
+    ) -> crate::send_terminal::Subscription {
+        let (publisher, subscription) = crate::send_terminal::channel(generation, 16);
+        session.send_observer = Some(publisher);
+        subscription
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    fn assert_mock_send_receipt(
+        subscription: &mut crate::send_terminal::Subscription,
+        generation: u64,
+        device: &str,
+        outcome: crate::send_terminal::Outcome,
+    ) {
+        use crate::send_terminal::Kind;
+        let batch = subscription.drain();
+        assert!(!batch.loss, "one observed send round must not lose events");
+        assert_eq!(batch.generation, generation);
+        assert_eq!(
+            batch.events.len(),
+            2,
+            "one Started followed by one Finished"
+        );
+        assert_eq!(batch.events[0].kind, Kind::Started);
+        assert_eq!(batch.events[1].kind, Kind::Finished(outcome));
+        for (i, event) in batch.events.iter().enumerate() {
+            assert_eq!(event.device, device);
+            assert_eq!(event.generation, generation);
+            assert_eq!(event.sequence, i as u64 + 1);
+            assert_eq!(event.operation, batch.events[0].operation);
+            assert_ne!(event.operation, 0);
+        }
+        assert!(subscription.drain().events.is_empty());
+        if outcome != crate::send_terminal::Outcome::Verified {
+            assert!(batch.events.iter().all(|event| !matches!(
+                event.kind,
+                Kind::Finished(crate::send_terminal::Outcome::Verified)
+            )));
+        }
+    }
+
+    /// 经真实 Session::run 主循环触发一次 handle_send，并断言它发布的唯一权威终态。
+    /// 所有变体都让 mock 手机正常读走传输通道的 EOF，并读走电脑最后写出的 RESULT：
+    /// expect_pc_ok 描述的是电脑那帧本地结论，它本身绝不能决定回执是否为 Verified。
+    #[cfg(feature = "cpui-pilot")]
+    fn observe_real_handle_send_receipt(
+        generation: u64,
+        verdict: MockSendVerdict,
+        expected: crate::send_terminal::Outcome,
+        expect_pc_ok: bool,
+    ) {
+        let dir = temp_dir(&format!("send-receipt-{generation}"));
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        let payload: Vec<u8> = (0..1503u32).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+        let source = dir.join("observed.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let source_path = source.to_string_lossy().to_string();
+        let phone_dir = "/sdcard/Download/HybridFileXfer".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = spawn_mock_phone_receiving_with_verdict(
+            listener,
+            vec![source_path],
+            phone_dir,
+            home.clone(),
+            home.clone(),
+            verdict,
+        );
+        let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        let device = format!("MOCK-SEND-RECEIPT-{generation}-{}", std::process::id());
+        session.device = device.clone();
+        let mut receipts = attach_mock_send_observer(&mut session, generation);
+
+        // 必须走真实 run/serve 路径：serve 先读走 REQUEST_SEND 的 opcode，再调用
+        // handle_send；直接调 handle_send 会把 opcode 的两个字节当成载荷读，
+        // 同时也会跳过 serve 安装 stop 标志、设置读超时等必要准备。
+        let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = session.run(&receiver, &stop);
+        let (_blocks, pc_ok) = server.join().expect("mock phone thread must finish");
+
+        // mock 读完电脑的 RESULT 后挂断；真实主循环在 handle_send 返回后
+        // 观察到这次断线，因此会话以 Disconnected 收场。
+        assert!(
+            matches!(end, SessionEnd::Disconnected(_)),
+            "real run/serve loop should drive handle_send for {verdict:?} and then observe the mock phone hanging up"
+        );
+        assert_eq!(
+            pc_ok, expect_pc_ok,
+            "local PC RESULT for {verdict:?} must stay observable but is not receipt evidence"
+        );
+        assert_mock_send_receipt(&mut receipts, generation, &device, expected);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    fn attach_mock_send_progress_observer(
+        session: &mut Session,
+        generation: u64,
+        capacity: usize,
+    ) -> crate::send_progress::Subscription {
+        let (publisher, subscription) = crate::send_progress::channel(generation, capacity);
+        session.send_progress_observer = Some(publisher);
+        subscription
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn original_send_progress_plan_keeps_pre_resume_totals_and_counts_real_resume_baseline() {
+        let total = BLOCK_SIZE * 2 + 123;
+        let tasks = vec![
+            SendTask::Folder {
+                file_index: 0,
+                dest: "/phone/sub".to_owned(),
+                modified_ms: 1,
+            },
+            SendTask::Block {
+                file_index: 1,
+                dest: "/phone/sub/a.bin".to_owned(),
+                modified_ms: 1,
+                total_size: total,
+                index: 0,
+                length: BLOCK_SIZE as u32,
+                host_path: PathBuf::from("a.bin"),
+            },
+            SendTask::Block {
+                file_index: 1,
+                dest: "/phone/sub/a.bin".to_owned(),
+                modified_ms: 1,
+                total_size: total,
+                index: 1,
+                length: BLOCK_SIZE as u32,
+                host_path: PathBuf::from("a.bin"),
+            },
+            SendTask::Block {
+                file_index: 1,
+                dest: "/phone/sub/a.bin".to_owned(),
+                modified_ms: 1,
+                total_size: total,
+                index: 2,
+                length: 123,
+                host_path: PathBuf::from("a.bin"),
+            },
+        ];
+        let mut resume: HashMap<String, Vec<u8>> = HashMap::new();
+        resume.insert("/phone/sub/a.bin".to_owned(), vec![0b0000_0101]);
+        resume.insert("/phone/unrelated.bin".to_owned(), vec![0xff]);
+        assert_eq!(
+            send_progress_original_plan(&tasks, &resume),
+            (1, total, BLOCK_SIZE + 123),
+            "folder is not a planned file; original total is before resume filtering; only present real blocks count as baseline"
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_publishes_private_cumulative_progress_with_receipt_round_id_and_neutral_stop(
+    ) {
+        use crate::send_progress::{EventKind, RoundPlan};
+        let _serial = rate_serial();
+        let dir = temp_dir("send-progress-observed");
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+        let payload: Vec<u8> = (0..(BLOCK_SIZE as usize * 2 + 123))
+            .map(|index| ((index * 29 + 7) % 251) as u8)
+            .collect();
+        let source = dir.join("progress payload.bin");
+        std::fs::write(&source, &payload).unwrap();
+        let source_path = source.to_string_lossy().to_string();
+        let phone_dir = "/sdcard/Download/HybridFileXfer".to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = spawn_mock_phone_receiving(
+            listener,
+            vec![source_path.clone()],
+            phone_dir,
+            home.clone(),
+            home.clone(),
+        );
+        let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        let device = format!("MOCK-SEND-PROGRESS-{}", std::process::id());
+        session.device = device.clone();
+        let generation = 301u64;
+        let mut receipts = attach_mock_send_observer(&mut session, generation);
+        let mut progress = attach_mock_send_progress_observer(&mut session, generation, 64);
+        let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let end = session.run(&receiver, &stop);
+        let (blocks, pc_ok) = server.join().expect("mock phone thread must finish");
+        assert!(matches!(end, SessionEnd::Disconnected(_)));
+        assert!(pc_ok);
+        let expected_blocks = (payload.len() as u64).div_ceil(BLOCK_SIZE);
+        assert_eq!(blocks.len() as u64, expected_blocks);
+
+        let receipt_batch = receipts.drain();
+        assert!(!receipt_batch.loss);
+        assert_eq!(receipt_batch.events.len(), 2);
+        assert_eq!(receipt_batch.events[0].operation, 1);
+        assert_eq!(receipt_batch.events[0].device, device);
+
+        let batch = progress.drain();
+        assert_eq!(batch.generation, generation);
+        assert!(!batch.loss, "capacity fits this real round");
+        assert_eq!(batch.events.len() as u64, expected_blocks + 2);
+        let mut plan_seen: Option<RoundPlan> = None;
+        let mut samples = Vec::new();
+        let mut stopped_last = false;
+        let mut previous_sequence = 0u64;
+        for (index, event) in batch.events.iter().enumerate() {
+            assert_eq!(event.generation, generation);
+            assert_eq!(
+                event.round_id, 1,
+                "same round id as the real receipt operation"
+            );
+            assert_eq!(event.round_id, receipt_batch.events[0].operation);
+            assert_eq!(event.device, device);
+            if index > 0 {
+                assert_eq!(event.sequence, previous_sequence + 1);
+            }
+            previous_sequence = event.sequence;
+            match &event.kind {
+                EventKind::Started(plan) => {
+                    assert!(index == 0);
+                    plan_seen = Some(plan.clone());
+                }
+                EventKind::Progress(sample) => {
+                    assert!(index > 0 && !stopped_last);
+                    samples.push(sample.clone());
+                }
+                EventKind::Stopped => {
+                    stopped_last = true;
+                    assert_eq!(index + 1, batch.events.len());
+                }
+            }
+        }
+        assert!(
+            stopped_last,
+            "guard Drop emits only a neutral Stopped marker last"
+        );
+        let plan = plan_seen.expect("Started carried immutable plan");
+        assert_eq!(plan.planned_files, 1);
+        assert_eq!(plan.planned_bytes, payload.len() as u64);
+        assert_eq!(
+            plan.resumed_bytes, 0,
+            "fresh mock transfer has no resume baseline"
+        );
+        assert_eq!(
+            plan.channels,
+            vec!["USB_ADB".to_owned(), "wlan0".to_owned()]
+        );
+        assert_eq!(
+            plan.source_paths,
+            vec![source_path.clone()],
+            "CPUI-only send plan preserves the real local source root for history reveal"
+        );
+        assert_eq!(samples.len() as u64, expected_blocks);
+        let mut previous_written = 0u64;
+        for sample in &samples {
+            assert!(sample.written_bytes > previous_written);
+            previous_written = sample.written_bytes;
+            assert_eq!(
+                sample.channels.iter().map(|c| c.written_bytes).sum::<u64>(),
+                sample.written_bytes
+            );
+            assert_eq!(
+                sample
+                    .channels
+                    .iter()
+                    .map(|c| c.blocks_written)
+                    .sum::<u64>(),
+                sample.blocks_written
+            );
+        }
+        let last = samples.last().expect("real progress samples");
+        assert_eq!(last.written_bytes, payload.len() as u64);
+        assert_eq!(last.blocks_written, expected_blocks);
+        let file = last.current_file.as_ref().expect("actual written file");
+        assert!(file.dest.ends_with("progress payload.bin"));
+        assert_eq!(file.done_bytes, payload.len() as u64);
+        assert_eq!(file.total_bytes, payload.len() as u64);
+        assert_eq!(file.done_blocks, expected_blocks);
+        assert_eq!(file.total_blocks, expected_blocks);
+        assert!(progress.drain().events.is_empty());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_verifies_only_peer_ok_with_matching_nonempty_digests() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            201,
+            MockSendVerdict::DigestOk,
+            crate::send_terminal::Outcome::Verified,
+            true,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_peer_ok_without_digest_is_unconfirmed_not_verified() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            202,
+            MockSendVerdict::OkWithoutDigest,
+            crate::send_terminal::Outcome::Unconfirmed,
+            true,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_mismatched_digest_is_verification_failed() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            203,
+            MockSendVerdict::MismatchedDigest,
+            crate::send_terminal::Outcome::VerificationFailed,
+            false,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_explicit_rejection_is_peer_rejected() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            204,
+            MockSendVerdict::Rejected,
+            crate::send_terminal::Outcome::PeerRejected,
+            true,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_rejection_with_matching_digest_is_still_peer_rejected() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            205,
+            MockSendVerdict::RejectedWithDigest,
+            crate::send_terminal::Outcome::PeerRejected,
+            true,
+        );
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn real_handle_send_truncated_result_is_unconfirmed() {
+        let _serial = rate_serial();
+        observe_real_handle_send_receipt(
+            206,
+            MockSendVerdict::TruncatedResult,
+            crate::send_terminal::Outcome::Unconfirmed,
+            true,
+        );
+    }
+
     /// 2026-11-17：手机端把同一块发了两遍、漏了另一块 ——
     /// 文件大小照样等于声明大小（set_len 预先占满），收到的字节数也"刚好"，
     /// 但内容是坏的。这就是 NEXT-TODO 第 11 条「大小一致、SHA-256 不一致」。
@@ -5372,9 +6787,15 @@ mod tests {
                 data: vec![9u8; BLOCK_SIZE as usize],
             },
         ];
-        let server = spawn_mock_phone_expecting(listener, home.clone(), blocks, home.clone(), false);
+        let server =
+            spawn_mock_phone_expecting(listener, home.clone(), blocks, home.clone(), false);
 
         let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
+        #[cfg(feature = "cpui-pilot")]
+        let mut receipts = {
+            session.device = "MOCK-HOLE-PHONE".to_owned();
+            attach_mock_receive_observer(&mut session, 8)
+        };
         let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
         let stop = Arc::new(AtomicBool::new(false));
         match session.run(&receiver, &stop) {
@@ -5399,12 +6820,19 @@ mod tests {
         let bitmap = &raw[32..];
         assert_eq!(bitmap[0] & 0b0000_0001, 1, "第 0 块是收到的");
         assert_eq!(bitmap[0] & 0b0000_0010, 0, "第 1 块必须留着让重传补");
+        #[cfg(feature = "cpui-pilot")]
+        assert_mock_receive_receipt(
+            &mut receipts,
+            8,
+            &session.device,
+            crate::receive_terminal::Outcome::LocalFailure,
+        );
     }
 
     /// 这一轮的核心验收：取消之后手机立刻开「下一单」，不许把重建和会话搞死。
     ///
     /// 复现真机 06:54:45 的时序（逐字对应日志里那三条「意外的控制帧」）：
-    ///   1. 电脑点了「取消」→ rebuild_transfers 发出 CANCEL，等 REBUILD_ACK；
+    ///   1. 电脑点了「取消 · 不保留」→ rebuild_transfers 发出 CANCEL_DISCARD，等 REBUILD_ACK；
     ///   2. 手机端（多选排队）不发 ACK，先发 REQUEST_RECEIVE(10)，
     ///      紧跟一帧 RESUME_QUERY(28)，载荷是下一单的整份文件清单；
     ///   3. 再回 REBUILD_ACK。
@@ -5473,11 +6901,13 @@ mod tests {
             );
             assert_eq!(proto::read_utf(&mut cr).unwrap(), home_for_mock);
 
-            // ---- 电脑点了「取消」：重建的敲门砖是 CANCEL ----
+            // ---- 电脑点了「取消 · 不保留」：重建的敲门砖是 CANCEL_DISCARD ----
+            // 本用例是接收方向（手机发件、电脑收件）且 set_discard_partial(true)：
+            // 通知手机发件端「电脑未保留已收到的部分」，同时仍只有这一帧。
             assert_eq!(
                 next_opcode(&mut cr),
-                controller::CANCEL,
-                "重建开始时应先发出一帧 CANCEL"
+                controller::CANCEL_DISCARD,
+                "接收方向选不保留时，重建开始应发出一帧 CANCEL_DISCARD"
             );
 
             // ---- 手机端立刻开下一单，全部插在 REBUILD_ACK 之前 ----
@@ -5566,18 +6996,28 @@ mod tests {
         crate::control::reset();
         let mut session = Session::connect(IpAddr::from([127, 0, 0, 1]), port, &home, 0).unwrap();
         session.device = "MOCK-NEXT-TASK-PHONE".to_string();
-        // 界面上点「取消 · 不保留」= 先记选择，再置取消标志（见 control::cancel_receive）
-        crate::control::set_discard_partial(true);
-        crate::control::cancel();
-
-        let rebuilt = match session.rebuild_transfers() {
-            Ok(count) => count,
-            Err(e) => panic!("手机端开下一单不该让重建失败（真机就是这儿断的）：{}", e),
+        // 界面上点「取消 · 不保留」= 先记选择，再置取消标志（见 control::cancel_receive）。
+        // 这是接收方向，必须有真实的接收 guard：control 发送帧的选择同时看
+        // sending()/receiving() 与 discard_partial()，不能用残留标志伪造方向。
+        let rebuilt = {
+            let _receiving = crate::control::ReceivingGuard::begin();
+            crate::control::set_discard_partial(true);
+            assert!(
+                crate::control::cancel_receive(crate::control::CancelChoice::Discard),
+                "接收方向选择不保留必须被受理"
+            );
+            match session.rebuild_transfers() {
+                Ok(count) => count,
+                Err(e) => panic!("手机端开下一单不该让重建失败（真机就是这儿断的）：{}", e),
+            }
         };
         assert_eq!(rebuilt, 2, "两条通道都该重建回来");
 
         // 这两帧必须已经读走并记下来 —— 留在流里就是下一条帧的头被读歪
-        assert!(session.pending_receive, "REQUEST_RECEIVE 要记下来交给主循环");
+        assert!(
+            session.pending_receive,
+            "REQUEST_RECEIVE 要记下来交给主循环"
+        );
         let pending = match session.pending_resume.as_ref() {
             Some(entries) => entries.clone(),
             None => panic!("RESUME_QUERY 的载荷必须已经被读进来"),
@@ -5591,7 +7031,9 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         match session.run(&receiver, &stop) {
             SessionEnd::Shutdown => {}
-            SessionEnd::Disconnected(reason) => panic!("会话不该断（真机就是这个症状）：{}", reason),
+            SessionEnd::Disconnected(reason) => {
+                panic!("会话不该断（真机就是这个症状）：{}", reason)
+            }
             SessionEnd::Stopped => panic!("unexpected stop"),
         }
         server.join().unwrap();
@@ -5716,18 +7158,36 @@ mod tests {
             // 让电脑那条通道先把帧头读进去、停在帧体上，再让暂停生效（时序才确定）
             thread::sleep(Duration::from_millis(150));
 
-            // ---- 手机点了暂停：电脑回 PAUSE_REPLY 就说明它已经应用了 ----
-            proto::write_i16(&mut cw, controller::PAUSE_STATE).unwrap();
-            proto::write_bool(&mut cw, true).unwrap();
-            assert_eq!(
-                next_opcode(&mut cr),
-                controller::PAUSE_REPLY,
-                "暂停之后电脑端要回 PAUSE_REPLY"
-            );
-            assert!(
-                proto::read_bool(&mut cr).unwrap(),
-                "电脑端应当已经跟着暂停（否则下面这一轮就不是暂停态下的取消）"
-            );
+            // ---- 手机点了暂停：按真实心跳节拍重复上报自己的闸门 ----
+            //
+            // PC 现在用确定性仲裁：被动跟随下，真实手机暂停要连续多拍（3 拍）且跨过
+            // 确认窗口（500ms）才生效；等待确认期间回原稳定 C=false，Android 的
+            // lastPcPaused 与它相同会忽略，不会盖掉手机本地按下的暂停。旧测试只发
+            // 一帧就要求立刻暂停，那是回声振荡修复前的行为。这里按真实 ~250ms 节拍
+            // 发到电脑确认为止：前两拍回 false（手机忽略），第三拍才回 true。
+            for beat in 0..crate::control::REMOTE_CONFIRM_BEATS {
+                proto::write_i16(&mut cw, controller::PAUSE_STATE).unwrap();
+                proto::write_bool(&mut cw, true).unwrap();
+                assert_eq!(
+                    next_opcode(&mut cr),
+                    controller::PAUSE_REPLY,
+                    "暂停之后电脑端每帧都要回 PAUSE_REPLY"
+                );
+                let reply = proto::read_bool(&mut cr).unwrap();
+                if beat + 1 < crate::control::REMOTE_CONFIRM_BEATS {
+                    assert!(
+                        !reply,
+                        "远端暂停确认期间必须保持原稳定 PC 状态 false，不能提前覆盖手机本地操作"
+                    );
+                    // 略大于一个心跳周期，保证第三拍时距首拍已跨过 500ms 确认窗口。
+                    thread::sleep(Duration::from_millis(260));
+                } else {
+                    assert!(
+                        reply,
+                        "连续多拍确认后电脑端应当已经跟着暂停（否则下面这一轮就不是暂停态下的取消）"
+                    );
+                }
+            }
             // 从这里开始电脑端确实处于「手机已暂停」：传输线程停在暂停等待里，
             // 手机这边也不读控制通道 —— 正是取消会卡死的那个状态。
             paused_flag.store(true, Ordering::SeqCst);
@@ -5785,10 +7245,7 @@ mod tests {
             crate::control::receiving(),
             "接收应当已经开始（否则取消点不下去，这个用例就没意义了）"
         );
-        assert!(
-            crate::control::paused(),
-            "手机上报的暂停必须已经应用到本地"
-        );
+        assert!(crate::control::paused(), "手机上报的暂停必须已经应用到本地");
 
         // ---- 用户点「取消 · 保留进度」（界面上先记选择、再置取消标志）----
         let started = Instant::now();
@@ -5839,6 +7296,190 @@ mod tests {
             total
         );
         crate::control::reset();
+    }
+
+    // ---- 每设备限速：改 A 只推 A，不广播给 B（真实两条 mock 会话）----
+
+    /// 最小控制通道 mock：走完握手（到 buffer handshake），之后**只读**控制帧，
+    /// 把收到的每一帧 SPEED_LIMIT 的值记进 `received`（共享 Vec）。
+    ///
+    /// 不建传输通道、不发文件：本用例只验证「限速同步帧只发给这台设备」。
+    /// 电脑端主循环空闲时每 500ms 会 flush_speed_limit 一次，所以改完 device 后
+    /// 等一小会儿，mock 就能读到那一帧。
+    fn spawn_control_only_mock(
+        listener: TcpListener,
+        received: Arc<Mutex<Vec<i32>>>,
+        stop: Arc<AtomicBool>,
+    ) -> thread::JoinHandle<()> {
+        thread::spawn(move || {
+            let (control, _) = listener.accept().unwrap();
+            control
+                .set_read_timeout(Some(Duration::from_millis(200)))
+                .unwrap();
+            control
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut cr: &TcpStream = &control;
+            let mut cw: &TcpStream = &control;
+            let mut header = [0u8; 4];
+            cr.read_exact(&mut header).unwrap();
+            assert_eq!(&header, proto::CLIENT_HEADER);
+            assert_eq!(proto::read_i32(&mut cr).unwrap(), proto::VERSION_CODE);
+            proto::write_bool(&mut cw, true).unwrap();
+            // 限速协商：读电脑报的值，回「共用值」（本机 0 → 用电脑的）。
+            let pc_limit = proto::read_i32(&mut cr).unwrap();
+            let shared = crate::ratelimit::shared_value(pc_limit as i64, 0) as i32;
+            proto::write_i32(&mut cw, shared).unwrap();
+            // 一条回环网卡 → 一条传输通道（本用例不真连它，只把握手走完）。
+            proto::write_i32(&mut cw, 1).unwrap();
+            proto::write_utf(&mut cw, "USB_ADB").unwrap();
+            proto::write_u8(&mut cw, 4).unwrap();
+            cw.write_all(&[127, 0, 0, 1]).unwrap();
+            proto::write_u8(&mut cw, 0).unwrap();
+            // 传输通道握手：电脑会拨一条过来。
+            let (transfer, _) = listener.accept().unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            assert!(!proto::read_utf(&mut cr).unwrap().is_empty());
+            proto::write_bool(&mut cw, true).unwrap();
+            // buffer handshake
+            proto::write_i32(&mut cw, 512).unwrap();
+            assert!(proto::read_bool(&mut cr).unwrap());
+            proto::write_bool(&mut cw, true).unwrap();
+            assert_eq!(
+                proto::read_i32(&mut cr).unwrap(),
+                proto::current_file_system()
+            );
+            let _home = proto::read_utf(&mut cr).unwrap();
+            // 握手完成。之后只读控制帧，记录 SPEED_LIMIT；读到 EOF / stop 就退出。
+            let _ = transfer;
+            while !stop.load(Ordering::Relaxed) {
+                match proto::read_i16(&mut cr) {
+                    Ok(code) => {
+                        if code == controller::SPEED_LIMIT {
+                            if let Ok(mb) = proto::read_i32(&mut cr) {
+                                received.lock().unwrap().push(mb);
+                            }
+                        } else if code == controller::PING {
+                            // 忽略
+                        } else {
+                            // 其它帧（本用例不该出现）——读掉可能的载荷就退出，避免卡死。
+                        }
+                    }
+                    Err(ref e) if is_timeout(e) => {}
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    /// 两条真实会话 A / B，各自一个 DeviceLimit。改 A 的限速 → 只有 A 收到 SPEED_LIMIT，
+    /// B 一帧都收不到；聚合值（configured_mb）不受影响。
+    #[test]
+    fn per_device_limit_only_syncs_the_edited_device() {
+        let _serial = rate_serial();
+        // 聚合值保持 0（本用例只关心每设备，不引入聚合干扰）。
+        crate::ratelimit::set_configured_mb(0);
+
+        let dir = temp_dir("per-device-limit");
+        let home = util::normalize_dir(&dir).to_string_lossy().to_string();
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let listener_b = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+
+        let recv_a = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let recv_b = Arc::new(Mutex::new(Vec::<i32>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mock_a = spawn_control_only_mock(listener_a, Arc::clone(&recv_a), Arc::clone(&stop));
+        let mock_b = spawn_control_only_mock(listener_b, Arc::clone(&recv_b), Arc::clone(&stop));
+
+        let dev_a = crate::ratelimit::device_limit("PER-DEV-A");
+        let dev_b = crate::ratelimit::device_limit("PER-DEV-B");
+        // 两台初始都显式 0（不限速）。
+        dev_a.set_configured_mb(0);
+        dev_b.set_configured_mb(0);
+
+        let mut session_a = Session::connect_with_device(
+            IpAddr::from([127, 0, 0, 1]),
+            port_a,
+            &home,
+            0,
+            dev_a.clone(),
+        )
+        .unwrap();
+        session_a.device = "PER-DEV-A".to_string();
+        let mut session_b = Session::connect_with_device(
+            IpAddr::from([127, 0, 0, 1]),
+            port_b,
+            &home,
+            0,
+            dev_b.clone(),
+        )
+        .unwrap();
+        session_b.device = "PER-DEV-B".to_string();
+
+        let receiver = Arc::new(Receiver::new(util::normalize_dir(&dir)));
+        let stop_a = Arc::clone(&stop);
+        let stop_b = Arc::clone(&stop);
+        let recv_a_run = Arc::clone(&receiver);
+        let recv_b_run = Arc::clone(&receiver);
+        let run_a = thread::spawn(move || {
+            let _ = session_a.run(&recv_a_run, &stop_a);
+        });
+        let run_b = thread::spawn(move || {
+            let _ = session_b.run(&recv_b_run, &stop_b);
+        });
+
+        // 让两条会话进入空闲主循环（会每 500ms flush 一次）。
+        thread::sleep(Duration::from_millis(400));
+        // 清掉握手期间可能已经推过的帧（初始都 0，一般没有）。
+        recv_a.lock().unwrap().clear();
+        recv_b.lock().unwrap().clear();
+
+        // 先把**聚合**值改成 7：聚合是纯本机概念，改了它**绝不能**往任何一台手机发帧。
+        crate::ratelimit::set_configured_mb(7);
+        thread::sleep(Duration::from_millis(700));
+        assert!(
+            recv_a.lock().unwrap().is_empty(),
+            "聚合值改动不该发给 A；实际 {:?}",
+            recv_a.lock().unwrap()
+        );
+        assert!(
+            recv_b.lock().unwrap().is_empty(),
+            "聚合值改动不该发给 B；实际 {:?}",
+            recv_b.lock().unwrap()
+        );
+
+        // 再改 **A** 的每设备限速到 13：只有 A 该收到恰好一帧 SPEED_LIMIT 13。
+        dev_a.set_configured_mb(13);
+        thread::sleep(Duration::from_millis(900));
+
+        let a_frames = recv_a.lock().unwrap().clone();
+        let b_frames = recv_b.lock().unwrap().clone();
+        let agg_before_reset = crate::ratelimit::configured_mb();
+
+        // 收尾：停两条会话。
+        stop.store(true, Ordering::Relaxed);
+        let _ = run_a.join();
+        let _ = run_b.join();
+        let _ = mock_a.join();
+        let _ = mock_b.join();
+        crate::ratelimit::set_configured_mb(0);
+
+        assert_eq!(
+            a_frames,
+            vec![13],
+            "A 改了每设备限速，A 必须收到恰好 [13]（聚合 7 不得混进来）；实际 {:?}",
+            a_frames
+        );
+        assert!(
+            b_frames.is_empty(),
+            "B 没被改，绝不能收到任何 SPEED_LIMIT（不广播）；实际 {:?}",
+            b_frames
+        );
+        // 聚合值不受每设备改动影响（收尾前仍是 7）。
+        assert_eq!(agg_before_reset, 7, "聚合值不该被每设备改动带偏");
     }
 }
 // ---------------- 发送方向（电脑 -> 手机） ----------------
@@ -5951,21 +7592,90 @@ fn collect_send_tasks(
 }
 
 /// 一个通道的发送循环：按分段计划不断领任务，全部发完就写 EOF
+#[cfg(feature = "cpui-pilot")]
+type SendProgressHook = Option<crate::send_progress::RoundReporter>;
+#[cfg(not(feature = "cpui-pilot"))]
+type SendProgressHook = ();
+
+/// Original immutable send plan before resume filtering plus the real resume
+/// baseline bytes for those original files. Read-only; never publishes.
+#[cfg(feature = "cpui-pilot")]
+fn send_progress_original_plan(
+    tasks: &[SendTask],
+    resume: &HashMap<String, Vec<u8>>,
+) -> (u64, u64, u64) {
+    let mut seen = std::collections::HashSet::new();
+    let mut files = 0u64;
+    let mut bytes = 0u64;
+    let mut resumed = 0u64;
+    for task in tasks {
+        let SendTask::Block {
+            file_index,
+            dest,
+            total_size,
+            ..
+        } = task
+        else {
+            continue;
+        };
+        if !seen.insert(*file_index) {
+            continue;
+        }
+        files = files.saturating_add(1);
+        bytes = bytes.saturating_add(*total_size);
+        let Some(bits) = resume.get(dest) else {
+            continue;
+        };
+        let total = *total_size;
+        let blocks = if total == 0 {
+            0
+        } else {
+            total.div_ceil(BLOCK_SIZE)
+        };
+        let mut index = 0u64;
+        while index < blocks {
+            let present = bits
+                .get((index / 8) as usize)
+                .is_some_and(|byte| (byte & (1u8 << (index % 8))) != 0);
+            if present {
+                let offset = index.saturating_mul(BLOCK_SIZE);
+                let len = total.saturating_sub(offset).min(BLOCK_SIZE);
+                resumed = resumed.saturating_add(len);
+            }
+            index += 1;
+        }
+    }
+    (files, bytes, resumed)
+}
+
 fn send_channel(
     mut stream: DataChannel,
     me: usize,
     tasks: Arc<Vec<SendTask>>,
     plan: Arc<Mutex<SendPlan>>,
     sent: Arc<AtomicU64>,
+    device: Option<Arc<crate::ratelimit::DeviceLimit>>,
+    progress: SendProgressHook,
+    activity: Arc<AtomicU64>,
+    abort: Arc<AtomicBool>,
 ) -> io::Result<u64> {
     let mut written = 0u64;
     loop {
-        // 暂停：原地等（手上的 1MB 写完后停）；中断：直接退出，对端会看到断线
-        while crate::control::paused() && !crate::control::cancelled() {
+        // 暂停：原地等（手上的 1MB 写完后停）；中断/失联：直接退出，对端会看到断线
+        while crate::control::paused()
+            && !crate::control::cancelled()
+            && !abort.load(Ordering::Relaxed)
+        {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        if abort.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "peer unreachable"));
+        }
         if crate::control::cancelled() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled by user"));
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled by user",
+            ));
         }
         let next = {
             let mut guard = plan.lock().unwrap();
@@ -5975,7 +7685,16 @@ fn send_channel(
             taken
         };
         let Some(index) = next else { break };
-        written += send_task(&mut stream, &tasks[index], &sent, me as u8)?;
+        written += send_task(
+            &mut stream,
+            &tasks[index],
+            &sent,
+            me as u8,
+            device.as_deref(),
+            &progress,
+        )?;
+        // 每成功发出一块都算真实对端活动（用于传输循环的失联判定）。
+        activity.fetch_add(1, Ordering::Relaxed);
     }
     use std::io::Write as _;
     proto::write_i16(&mut stream, transfer::EOF)?;
@@ -6004,6 +7723,8 @@ fn send_task<W: Write>(
     task: &SendTask,
     sent: &AtomicU64,
     channel: u8,
+    device: Option<&crate::ratelimit::DeviceLimit>,
+    progress: &SendProgressHook,
 ) -> io::Result<u64> {
     match task {
         SendTask::Folder {
@@ -6058,6 +7779,15 @@ fn send_task<W: Write>(
             proto::write_i32(stream, crc32fast::hash(&buffer) as i32)?;
             stream.write_all(&buffer)?;
             stream.flush()?;
+            // Per-round CPUI telemetry: only real payload bytes that were just
+            // written and flushed to the local socket count. Never folders,
+            // planned bytes, phone-disk receipts or success.
+            #[cfg(feature = "cpui-pilot")]
+            if let Some(reporter) = progress.as_ref() {
+                reporter.record_written(channel, dest, *total_size, u64::from(*length));
+            }
+            #[cfg(not(feature = "cpui-pilot"))]
+            let _ = progress;
             // 发送方向同样要喂看门狗：LAST_FRAME 只在控制通道有帧时才刷新，而
             // 限速 10MB/s 推 100MB 要整整 10 秒，控制通道一个帧都没有，
             // 于是每推一个大文件就误报一行「会话疑似卡住：已经 10.x 秒没有任何新帧」
@@ -6066,13 +7796,7 @@ fn send_task<W: Write>(
             crate::progress::frame();
 
             sent.fetch_add(*length as u64, Ordering::Relaxed);
-            crate::receiver::PROGRESS.mark_sent(
-                channel,
-                dest,
-                *index,
-                *total_size,
-                *length as u64,
-            );
+            crate::receiver::PROGRESS.mark_sent(channel, dest, *index, *total_size, *length as u64);
             // 307：限速。每一块写完之后才睡（和手机端 SendFileCall 里那次调用对称）。
             //
             // 放在 mark_sent **之后**：这一块确实已经出去了，进度就该认它；
@@ -6080,7 +7804,7 @@ fn send_task<W: Write>(
             //
             // 多通道共享同一个全局账本，所以 N 条通道并发跑出来的是**总**速率 = 上限，
             // 不是每条各一份（后者实测限 1MB/s 能跑到 ~60MB/s）。
-            crate::ratelimit::throttle(*length as usize);
+            crate::ratelimit::throttle_dual(device, *length as usize);
             Ok(*length as u64)
         }
     }
@@ -6135,10 +7859,7 @@ fn publish_segments(plan: &SendPlan) {
     segs.sort_by_key(|s| s.0);
     const MAX_SEGMENTS: usize = 32;
     if segs.len() > MAX_SEGMENTS {
-        let total: usize = segs
-            .iter()
-            .map(|(s, e, _)| e.saturating_sub(*s))
-            .sum();
+        let total: usize = segs.iter().map(|(s, e, _)| e.saturating_sub(*s)).sum();
         let done: usize = segs
             .iter()
             .map(|(s, e, c)| c.saturating_sub(*s).min(e.saturating_sub(*s)))
@@ -6404,7 +8125,10 @@ mod control_stream_fixture {
                 .unwrap();
             let mut log: Vec<u8> = Vec::new();
             {
-                let mut cr = Recorder { inner: &control, log: &mut log };
+                let mut cr = Recorder {
+                    inner: &control,
+                    log: &mut log,
+                };
                 let mut cw: &TcpStream = &control;
                 let mut header = [0u8; 4];
                 cr.read_exact(&mut header).unwrap();
@@ -6447,12 +8171,7 @@ mod control_stream_fixture {
         // 127.0.0.1 的记号，这条通道会被直接跳过，然后本用例以「没有传输通道」的形式
         // 偶发变红 —— 那跟基线一个字节都没关系。基线用例只要结果确定，所以先清掉。
         unreachable_channels().lock().unwrap().clear();
-        let session = Session::connect(
-            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            port,
-            &home,
-            1,
-        );
+        let session = Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 1);
         assert!(
             session.is_ok(),
             "明文会话没跑通，录制无意义：{:?}",
@@ -6634,8 +8353,10 @@ mod secure_session_e2e {
         let phone = thread::spawn(move || {
             let rng = SystemRandom::new();
             let (mut sock, _) = listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            sock.set_write_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
+            sock.set_write_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
 
             let mut header = [0u8; 4];
             sock.read_exact(&mut header).unwrap();
@@ -6661,8 +8382,15 @@ mod secure_session_e2e {
             let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
             let keys = kdf::derive(&z, &transcript).unwrap();
             let sig = phone_identity.sign(&transcript, &rng).unwrap();
-            sock.write_all(&message::Confirm { sig, err: message::ERR_NONE }.encode().unwrap())
-                .unwrap();
+            sock.write_all(
+                &message::Confirm {
+                    sig,
+                    err: message::ERR_NONE,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
             match message::read_message(&mut sock).unwrap() {
                 message::Incoming::Confirm(_) => {}
                 other => panic!("手机侧应当收到电脑的 CONFIRM，实际 {}", other.kind()),
@@ -6703,11 +8431,18 @@ mod secure_session_e2e {
                 cids.push(BindHeader::decode(&raw).unwrap().cid);
             }
             cids.sort_unstable();
-            assert_eq!(cids, vec![0u8, 1u8], "两条通道的 cid 必须是清单里的下标 0 和 1");
+            assert_eq!(
+                cids,
+                vec![0u8, 1u8],
+                "两条通道的 cid 必须是清单里的下标 0 和 1"
+            );
 
             // 报头都到齐了，现在才轮到控制通道那两帧往返（顺序仍按清单）。
             for name in names {
-                assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
+                assert!(
+                    proto::read_bool(&mut cr).unwrap(),
+                    "电脑应当说「通道连上了」"
+                );
                 assert_eq!(proto::read_utf(&mut cr).unwrap(), name);
                 proto::write_bool(&mut cw, true).unwrap();
                 cw.flush().unwrap();
@@ -6734,16 +8469,11 @@ mod secure_session_e2e {
         let (header_count, seen_home) = phone.join().unwrap();
         assert_eq!(header_count, 2, "两条通道的报头都得出去");
         assert_eq!(seen_home, home, "握手后面的帧没乱");
-        assert!(
-            session.is_ok(),
-            "两条通道都该建起来：{:?}",
-            session.err()
-        );
+        assert!(session.is_ok(), "两条通道都该建起来：{:?}", session.err());
     }
 
     #[test]
     fn pairing_on_makes_the_whole_session_encrypted() {
-
         let _serial = rate_serial();
         crate::ratelimit::set_configured_mb(0);
 
@@ -6820,10 +8550,8 @@ mod secure_session_e2e {
             }
 
             // ---- 从这一行起，控制通道上的每个字节都必须是记录 ----
-            let read_key =
-                RecordKey::new(&keys.c2s, keys.nprefix_c2s, CONTROL_CID, 0).unwrap();
-            let write_key =
-                RecordKey::new(&keys.s2c, keys.nprefix_s2c, CONTROL_CID, 1).unwrap();
+            let read_key = RecordKey::new(&keys.c2s, keys.nprefix_c2s, CONTROL_CID, 0).unwrap();
+            let write_key = RecordKey::new(&keys.s2c, keys.nprefix_s2c, CONTROL_CID, 1).unwrap();
             let mut cr = RecordReader::new(
                 Tee {
                     inner: sock.try_clone().unwrap(),
@@ -6874,7 +8602,10 @@ mod secure_session_e2e {
             let bind = BindHeader::decode(&bind_raw).unwrap();
 
             // 报头已经在路上，现在才轮到控制通道那次「通道连上了吗」的往返。
-            assert!(proto::read_bool(&mut cr).unwrap(), "电脑应当说「通道连上了」");
+            assert!(
+                proto::read_bool(&mut cr).unwrap(),
+                "电脑应当说「通道连上了」"
+            );
             assert_eq!(proto::read_utf(&mut cr).unwrap(), "USB_ADB");
             proto::write_bool(&mut cw, true).unwrap();
             cw.flush().unwrap();
@@ -6901,7 +8632,15 @@ mod secure_session_e2e {
                 "PAUSE_STATE 的回帧 opcode 必须是 PAUSE_REPLY"
             );
             let pc_paused = proto::read_bool(&mut cr).expect("PAUSE_REPLY 后面跟着电脑的暂停状态");
-            (cr.into_inner().log, bind, keys, seen_home, pc_limit, shared, pc_paused)
+            (
+                cr.into_inner().log,
+                bind,
+                keys,
+                seen_home,
+                pc_limit,
+                shared,
+                pc_paused,
+            )
         });
 
         // ---- 电脑侧：走生产路径（`enabled()` + `pairing_dir()`）----
@@ -6931,12 +8670,14 @@ mod secure_session_e2e {
 
         // 手机发了一帧 PAUSE_STATE，电脑必须当场回 PAUSE_REPLY（走的就是生产路径）。
         let mut session = session.expect("加密会话没跑通（配对开着时 connect 必须成功）");
+        // 观测入口有全局仲裁状态：先清回初始一致态，避免别的用例留下半截确认候选。
+        crate::control::reset();
         session
             .handle_pause_state()
             .expect("PAUSE_STATE 必须得到应答（读了载荷却不回帧，平板就永远等下去）");
-        // 这一帧把本机暂停态也改了（手机说它暂停了），跑完复位，别污染并行用例。
-        crate::control::set_phone_paused(false);
-        crate::control::pause(false);
+        // 新仲裁下第一拍手机暂停只是候选（不立即改 P/C），无论是否应用，跑完 reset
+        // 清掉观测镜像/候选/计时，别把半截确认状态带到别的用例。
+        crate::control::reset();
 
         let (raw, bind, keys, seen_home, pc_limit, shared, pc_paused) = phone.join().unwrap();
         // 回帧里那个 bool 是「电脑自己的暂停态」，它的值取决于全局暂停标志（别的用例也会动），
@@ -6958,7 +8699,10 @@ mod secure_session_e2e {
         );
 
         // ③ 传输通道：HFXT 报头 + 由**这一轮**握手的 prk 派生的 kcommit
-        assert_eq!(bind.cid, 0, "cid 必须是网卡清单下标（0），不是 transfers 里的位置");
+        assert_eq!(
+            bind.cid, 0,
+            "cid 必须是网卡清单下标（0），不是 transfers 里的位置"
+        );
         assert_eq!(
             bind.kcommit,
             kdf::kcommit(&keys.prk, 0, b"USB_ADB").unwrap(),
@@ -7161,7 +8905,8 @@ mod secure_session_e2e {
         let _ = std::fs::create_dir_all(&home_dir);
         let home = util::normalize_dir(&home_dir).to_string_lossy().to_string();
         // Session 没有 Debug，不能 unwrap_err()；这里只关心它是不是被拒了。
-        let err = match Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0) {
+        let err = match Session::connect(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port, &home, 0)
+        {
             Ok(_) => panic!("这台设备已经被叫停，不该连上"),
             Err(e) => e,
         };
@@ -7200,10 +8945,7 @@ mod secure_session_e2e {
         std::fs::create_dir_all(&dir).unwrap();
         let trust_path = dir.join(TRUST_FILE);
         let _ = std::fs::remove_file(&trust_path);
-        TrustStore::empty()
-            .with_path(trust_path)
-            .save()
-            .unwrap();
+        TrustStore::empty().with_path(trust_path).save().unwrap();
 
         let reported: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -7319,10 +9061,7 @@ mod secure_session_e2e {
         std::fs::create_dir_all(&dir).unwrap();
         let trust_path = dir.join(TRUST_FILE);
         let _ = std::fs::remove_file(&trust_path);
-        TrustStore::empty()
-            .with_path(trust_path)
-            .save()
-            .unwrap();
+        TrustStore::empty().with_path(trust_path).save().unwrap();
         // 显式确认「没有 --pair」；顺手清掉可能残留的一次性请求。
         wire::set_pairing_mode(false);
 
@@ -7450,7 +9189,8 @@ mod secure_session_e2e {
         let pair_phone = thread::spawn(move || {
             let rng = SystemRandom::new();
             let (mut sock, _) = pair_listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             sock.set_write_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut header = [0u8; 4];
@@ -7504,7 +9244,9 @@ mod secure_session_e2e {
         wire::request_pairing();
         let pair_home = std::env::temp_dir().join("hfx-old-phone-after-pairing-pair");
         let _ = std::fs::create_dir_all(&pair_home);
-        let pair_home = util::normalize_dir(&pair_home).to_string_lossy().to_string();
+        let pair_home = util::normalize_dir(&pair_home)
+            .to_string_lossy()
+            .to_string();
         unreachable_channels().lock().unwrap().clear();
         let _paired = Session::connect(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -7529,7 +9271,9 @@ mod secure_session_e2e {
         let old_phone = thread::spawn(move || {
             // 第 1 条连接：版本交换之后把 PAIR_HELLO 当垃圾 → 直接关（真机现象）。
             let (mut first, _) = old_listener.accept().unwrap();
-            first.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            first
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
             let mut header = [0u8; 4];
             first.read_exact(&mut header).unwrap();
             assert_eq!(&header, proto::CLIENT_HEADER);
@@ -7561,7 +9305,8 @@ mod secure_session_e2e {
             };
             old_listener.set_nonblocking(false).unwrap();
             sock.set_nonblocking(false).unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             sock.set_write_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut reader = sock.try_clone().unwrap();
@@ -7639,7 +9384,10 @@ mod secure_session_e2e {
             plain_second_connection,
             "老设备的第二条连接没有发生：本机没有改明文重连（第一条失败之后把它当成「开关不一致」拉黑了）"
         );
-        assert!(!extra_connection, "重连超过了两次：说明重试不是「最多一次」");
+        assert!(
+            !extra_connection,
+            "重连超过了两次：说明重试不是「最多一次」"
+        );
         // 这一次失败**不许**被记成"用户叫停/对端拒绝"：
         //   * 记进 PAIRING_STOPPED → 下次重连连试都不试（也是"只能重启"的一种）；
         //   * 变成 PermissionDenied → engine 把它记进 BlockedDevices，同样只能重启。
@@ -7688,7 +9436,8 @@ mod secure_session_e2e {
             // 第一条在配对窗口里（HELLO 带 FLAG_REQUEST_PAIRING），第二条是窗口关掉后的自动重连。
             for round in 0..2 {
                 let (mut sock, _) = tablet_listener.accept().unwrap();
-                sock.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
                 sock.set_write_timeout(Some(Duration::from_secs(10)))
                     .unwrap();
                 let mut header = [0u8; 4];
@@ -7698,7 +9447,11 @@ mod secure_session_e2e {
                 proto::write_bool(&mut sock, true).unwrap();
                 let hello = match message::read_message(&mut sock).unwrap() {
                     message::Incoming::Hello(raw) => raw,
-                    other => panic!("第 {} 条：应当收到 PAIR_HELLO，实际 {}", round + 1, other.kind()),
+                    other => panic!(
+                        "第 {} 条：应当收到 PAIR_HELLO，实际 {}",
+                        round + 1,
+                        other.kind()
+                    ),
                 };
                 if round == 0 {
                     assert_eq!(
@@ -7731,7 +9484,8 @@ mod secure_session_e2e {
 
             // 第三条：窗口关掉之后的那一次明文重连，必须是一条完整的明文会话。
             let (sock, _) = tablet_listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             sock.set_write_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut reader = sock.try_clone().unwrap();
@@ -7790,7 +9544,9 @@ mod secure_session_e2e {
         let tablet_device = format!("127.0.0.1:{}", tablet_port);
         let window_home = std::env::temp_dir().join("hfx-tablet-in-window");
         let _ = std::fs::create_dir_all(&window_home);
-        let window_home = util::normalize_dir(&window_home).to_string_lossy().to_string();
+        let window_home = util::normalize_dir(&window_home)
+            .to_string_lossy()
+            .to_string();
         unreachable_channels().lock().unwrap().clear();
         let in_window = Session::connect(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -7814,7 +9570,8 @@ mod secure_session_e2e {
         let pair_phone = thread::spawn(move || {
             let rng = SystemRandom::new();
             let (mut sock, _) = pair_listener.accept().unwrap();
-            sock.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            sock.set_read_timeout(Some(Duration::from_secs(20)))
+                .unwrap();
             sock.set_write_timeout(Some(Duration::from_secs(20)))
                 .unwrap();
             let mut header = [0u8; 4];
@@ -7823,7 +9580,10 @@ mod secure_session_e2e {
             proto::write_bool(&mut sock, true).unwrap();
             let hello = match message::read_message(&mut sock).unwrap() {
                 message::Incoming::Hello(raw) => raw,
-                other => panic!("配对手机收到的第一条应当是 PAIR_HELLO，实际 {}", other.kind()),
+                other => panic!(
+                    "配对手机收到的第一条应当是 PAIR_HELLO，实际 {}",
+                    other.kind()
+                ),
             };
             assert_eq!(hello.value.flags, message::FLAG_REQUEST_PAIRING);
             let (eph_private, eph_public) = ecdh::generate(&rng).unwrap();
@@ -7857,7 +9617,9 @@ mod secure_session_e2e {
         });
         let pair_home = std::env::temp_dir().join("hfx-tablet-pair-second");
         let _ = std::fs::create_dir_all(&pair_home);
-        let pair_home = util::normalize_dir(&pair_home).to_string_lossy().to_string();
+        let pair_home = util::normalize_dir(&pair_home)
+            .to_string_lossy()
+            .to_string();
         unreachable_channels().lock().unwrap().clear();
         let _paired = Session::connect(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -7876,7 +9638,9 @@ mod secure_session_e2e {
         // === ③ 平板重连：必须连上（PAIR 被拒一次 → 明文重连一次） ===
         let retry_home = std::env::temp_dir().join("hfx-tablet-after-window");
         let _ = std::fs::create_dir_all(&retry_home);
-        let retry_home = util::normalize_dir(&retry_home).to_string_lossy().to_string();
+        let retry_home = util::normalize_dir(&retry_home)
+            .to_string_lossy()
+            .to_string();
         unreachable_channels().lock().unwrap().clear();
         let after = Session::connect(
             IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -7899,7 +9663,6 @@ mod secure_session_e2e {
         );
     }
 }
-
 
 #[cfg(test)]
 mod complete_channel_tests {
@@ -7961,7 +9724,11 @@ mod complete_channel_tests {
                 name
             );
         }
-        assert_eq!(calls.get("wlan0#4").copied().unwrap_or(0), 3, "首连 1 + 补齐 2");
+        assert_eq!(
+            calls.get("wlan0#4").copied().unwrap_or(0),
+            3,
+            "首连 1 + 补齐 2"
+        );
         let total_calls: usize = calls.values().sum();
         assert_eq!(total_calls, 10, "8 首连 + 2 次补齐");
         assert_ne!(total_calls, 16, "整盘重来会是 16 次");
@@ -7974,7 +9741,9 @@ mod complete_channel_tests {
             texts
         );
         assert!(
-            texts.iter().any(|t| t.starts_with("补齐 wlan0#4 … 成功（第 2 次")),
+            texts
+                .iter()
+                .any(|t| t.starts_with("补齐 wlan0#4 … 成功（第 2 次")),
             "要有逐条的补齐结果：{:?}",
             texts
         );
@@ -8157,7 +9926,14 @@ mod usb_forward_tests {
         // 回环地址不受网段判据影响（它本来就不走网卡）
         let empty: Vec<Ipv4Addr> = Vec::new();
         assert_eq!(
-            plan_channel(&iface("USB_ADB", loopback()), 5740, Some(5750), &empty, &cache).unwrap(),
+            plan_channel(
+                &iface("USB_ADB", loopback()),
+                5740,
+                Some(5750),
+                &empty,
+                &cache
+            )
+            .unwrap(),
             "127.0.0.1:5750".parse().unwrap()
         );
     }
@@ -8448,5 +10224,384 @@ mod usb_forward_tests {
             "adb 会话两条 USB_ADB 都必须连上（真机 6/6 那条路径）"
         );
         assert_eq!(ok_rx.try_recv().unwrap(), 2, "两条通道都要真的连上转发端口");
+    }
+}
+
+/// 发送方向权威回执的纯判定表。不碰网络、全局取消标志或进度：每条规则都由
+/// 观察到的事实直接决定，真实 handle_send 的 loopback 用例另行验证接线。
+#[cfg(all(test, feature = "cpui-pilot"))]
+mod send_receipt_tests {
+    use super::{
+        classify_cancel_disposition, classify_send_outcome, classify_send_preflight_error,
+        finish_send_receipt, FileDigest, PeerResult,
+    };
+    use crate::send_terminal::Outcome;
+
+    fn digest(tag: u8, size: u64) -> FileDigest {
+        FileDigest {
+            size,
+            sha256: [tag; 32],
+        }
+    }
+
+    fn peer_ok(digests: Vec<FileDigest>) -> PeerResult {
+        PeerResult {
+            ok: true,
+            message: None,
+            digests,
+            cancelled: false,
+        }
+    }
+
+    fn peer_rejected(digests: Vec<FileDigest>) -> PeerResult {
+        PeerResult {
+            ok: false,
+            message: Some("mock phone rejected the transfer".to_owned()),
+            digests,
+            cancelled: false,
+        }
+    }
+
+    fn peer_cancelled() -> PeerResult {
+        PeerResult {
+            ok: false,
+            message: None,
+            digests: Vec::new(),
+            cancelled: true,
+        }
+    }
+
+    fn observed(peer: Option<&PeerResult>, local: &[FileDigest], planned: usize) -> Outcome {
+        classify_send_outcome(false, false, false, peer, local, planned)
+    }
+
+    #[test]
+    fn explicit_send_receipt_is_committed_once_and_never_rewritten_by_drop() {
+        let (publisher, mut subscription) = crate::send_terminal::channel(88, 8);
+        let mut receipt = Some(publisher.begin("opaque-device").expect("empty channel"));
+        finish_send_receipt(&mut receipt, Outcome::Verified);
+        assert!(
+            receipt.is_none(),
+            "explicit commit consumes the receipt exactly once"
+        );
+        // A later explicit finish on the already-consumed slot is a no-op, and dropping
+        // the empty slot cannot append a second terminal event.
+        finish_send_receipt(&mut receipt, Outcome::Unconfirmed);
+        drop(receipt);
+        let batch = subscription.drain();
+        assert!(!batch.loss);
+        assert_eq!(batch.generation, 88);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].kind, crate::send_terminal::Kind::Started);
+        assert_eq!(
+            batch.events[1].kind,
+            crate::send_terminal::Kind::Finished(Outcome::Verified)
+        );
+        assert!(subscription.drain().events.is_empty());
+
+        // An uncommitted receipt is closed out only as Unconfirmed by its Drop.
+        let mut abandoned = Some(publisher.begin("opaque-device").expect("second operation"));
+        drop(abandoned.take());
+        assert!(abandoned.is_none());
+        let dropped = subscription.drain();
+        assert!(!dropped.loss);
+        assert_eq!(dropped.events.len(), 2);
+        assert_eq!(dropped.events[0].operation, 2);
+        assert_eq!(dropped.events[0].sequence, 3);
+        assert_eq!(dropped.events[1].sequence, 4);
+        assert_eq!(
+            dropped.events[1].kind,
+            crate::send_terminal::Kind::Finished(Outcome::Unconfirmed)
+        );
+    }
+
+    #[test]
+    fn verified_is_the_only_positive_and_needs_peer_ok_with_matching_nonempty_digests() {
+        let all = [
+            Outcome::Verified,
+            Outcome::PeerRejected,
+            Outcome::VerificationFailed,
+            Outcome::LocalFailure,
+            Outcome::Interrupted,
+            Outcome::Unconfirmed,
+        ];
+        assert_eq!(
+            all.iter()
+                .filter(|outcome| **outcome == Outcome::Verified)
+                .count(),
+            1
+        );
+
+        let local = [digest(1, 10), digest(2, 20)];
+        let matching = peer_ok(local.to_vec());
+        assert_eq!(
+            observed(Some(&matching), &local, 2),
+            Outcome::Verified,
+            "peer ok + non-empty complete local digest + exact match"
+        );
+
+        // 大小相同、SHA-256 不同。
+        let mut wrong_hash = local.to_vec();
+        wrong_hash[1].sha256[7] ^= 0x01;
+        assert_eq!(
+            observed(Some(&peer_ok(wrong_hash)), &local, 2),
+            Outcome::VerificationFailed
+        );
+
+        // SHA-256 相同、字节数不同。
+        let mut wrong_size = local.to_vec();
+        wrong_size[0].size += 1;
+        assert_eq!(
+            observed(Some(&peer_ok(wrong_size)), &local, 2),
+            Outcome::VerificationFailed
+        );
+
+        // 对端少报一个文件的指纹 / 多报一个文件的指纹。
+        assert_eq!(
+            observed(Some(&peer_ok(vec![local[0]])), &local, 2),
+            Outcome::VerificationFailed
+        );
+        let mut extra = local.to_vec();
+        extra.push(digest(3, 30));
+        assert_eq!(
+            observed(Some(&peer_ok(extra)), &local, 2),
+            Outcome::VerificationFailed
+        );
+
+        // 顺序不同不等于同一个指纹表：沿用现有 compare_digests 的逐项比较。
+        let reversed = vec![local[1], local[0]];
+        assert_eq!(
+            observed(Some(&peer_ok(reversed)), &local, 2),
+            Outcome::VerificationFailed
+        );
+    }
+
+    #[test]
+    fn peer_rejection_is_peer_rejected_even_when_attached_digests_match_local() {
+        let local = [digest(7, 70)];
+        let contradictory = peer_rejected(local.to_vec());
+        assert_eq!(
+            observed(Some(&contradictory), &local, 1),
+            Outcome::PeerRejected,
+            "peer.ok == false must dominate matching digests"
+        );
+        assert_eq!(
+            observed(Some(&peer_rejected(Vec::new())), &local, 1),
+            Outcome::PeerRejected
+        );
+    }
+
+    #[test]
+    fn peer_ok_without_digest_or_unreadable_verdict_is_unconfirmed_not_success() {
+        let local = [digest(1, 10)];
+        assert_eq!(
+            observed(Some(&peer_ok(Vec::new())), &local, 1),
+            Outcome::Unconfirmed,
+            "verbal ok without any digest is not evidence"
+        );
+        assert_eq!(
+            observed(None, &local, 1),
+            Outcome::Unconfirmed,
+            "read_result error / timeout / truncated RESULT"
+        );
+        assert_eq!(observed(None, &[], 0), Outcome::Unconfirmed);
+        assert_eq!(
+            observed(Some(&peer_ok(Vec::new())), &[], 0),
+            Outcome::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn incomplete_local_digest_cannot_be_upgraded_by_a_matching_subset() {
+        // 计划两个文件，其中一个本端读盘 / 算哈希失败：只剩第二个的指纹。
+        // 对端也只回这一个相同指纹时 compare_digests 会返回 None，但证据不完整。
+        let only_second = [digest(2, 20)];
+        let partial_peer = peer_ok(only_second.to_vec());
+        assert_eq!(
+            observed(Some(&partial_peer), &only_second, 2),
+            Outcome::LocalFailure,
+            "a matching subset must never become Verified for an incomplete local digest"
+        );
+        assert_eq!(
+            observed(Some(&peer_ok(vec![digest(1, 10)])), &[], 1),
+            Outcome::LocalFailure
+        );
+        // 没有任何计划文件时，对端凭空给的指纹也不是本端可核对的证据。
+        assert_eq!(
+            observed(Some(&peer_ok(vec![digest(1, 10)])), &[], 0),
+            Outcome::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn hard_error_is_local_failure_while_local_stop_or_cancel_is_interrupted() {
+        let local = [digest(1, 10)];
+        let ok = peer_ok(local.to_vec());
+        assert_eq!(
+            classify_send_outcome(false, false, true, Some(&ok), &local, 1),
+            Outcome::LocalFailure,
+            "a hard channel error blocks Verified even if a peer verdict later matches"
+        );
+        assert_eq!(
+            classify_send_outcome(
+                false,
+                false,
+                true,
+                Some(&peer_rejected(Vec::new())),
+                &local,
+                1
+            ),
+            Outcome::LocalFailure
+        );
+        assert_eq!(
+            classify_send_outcome(true, false, false, Some(&ok), &local, 1),
+            Outcome::Interrupted,
+            "local stop observed by the send loop"
+        );
+        assert_eq!(
+            classify_send_outcome(true, false, true, Some(&ok), &local, 1),
+            Outcome::Interrupted,
+            "local stop sets the stopped hard error; it is still an interruption"
+        );
+        assert_eq!(
+            classify_send_outcome(false, true, false, Some(&ok), &local, 1),
+            Outcome::Interrupted,
+            "local/peer cancel flag or control-channel loss before the verdict"
+        );
+        assert_eq!(
+            classify_send_outcome(false, true, true, Some(&ok), &local, 1),
+            Outcome::Interrupted
+        );
+    }
+
+    #[test]
+    fn peer_cancel_and_transport_interruption_before_verdict_are_interrupted() {
+        let local = [digest(1, 10)];
+        assert_eq!(
+            observed(Some(&peer_cancelled()), &local, 1),
+            Outcome::Interrupted
+        );
+        assert_eq!(
+            classify_send_outcome(false, true, false, None, &[], 0),
+            Outcome::Interrupted,
+            "control channel lost while waiting for verdict"
+        );
+        assert_eq!(
+            observed(Some(&peer_rejected(Vec::new())), &local, 1),
+            Outcome::PeerRejected
+        );
+        assert_eq!(
+            classify_send_outcome(
+                true,
+                false,
+                false,
+                Some(&peer_rejected(Vec::new())),
+                &local,
+                1
+            ),
+            Outcome::Interrupted,
+            "an observed local stop/cancel dominates a later peer rejection"
+        );
+    }
+
+    #[test]
+    fn request_preflight_failures_are_conservatively_classified() {
+        for kind in [
+            std::io::ErrorKind::UnexpectedEof,
+            std::io::ErrorKind::ConnectionReset,
+            std::io::ErrorKind::ConnectionAborted,
+            std::io::ErrorKind::BrokenPipe,
+            std::io::ErrorKind::NotConnected,
+            std::io::ErrorKind::Interrupted,
+        ] {
+            let error = std::io::Error::new(kind, "peer went away before request completed");
+            assert_eq!(
+                classify_send_preflight_error(&error),
+                Outcome::Interrupted,
+                "{kind:?}"
+            );
+        }
+        for kind in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::WouldBlock,
+            std::io::ErrorKind::InvalidData,
+        ] {
+            let error = std::io::Error::new(kind, "no usable request preamble");
+            assert_eq!(
+                classify_send_preflight_error(&error),
+                Outcome::Unconfirmed,
+                "{kind:?}"
+            );
+        }
+        let other = std::io::Error::new(std::io::ErrorKind::Other, "malformed request");
+        assert_eq!(classify_send_preflight_error(&other), Outcome::Unconfirmed);
+    }
+
+    #[test]
+    fn receive_cancel_disposition_reflects_only_actual_local_wrap_up() {
+        use crate::receive_terminal::CancelDisposition;
+        // User chose discard and finish_with returned normally.
+        assert_eq!(
+            classify_cancel_disposition(false, Some(0)),
+            CancelDisposition::IncompleteDiscarded
+        );
+        assert_eq!(
+            classify_cancel_disposition(false, Some(2)),
+            CancelDisposition::IncompleteDiscarded
+        );
+        // Incomplete files were actually kept with resume journals.
+        assert_eq!(
+            classify_cancel_disposition(true, Some(1)),
+            CancelDisposition::IncompleteKept
+        );
+        // Keep path retained nothing, or finish_with returned an error: the
+        // cancellation is still definite, but make no local-file claim.
+        assert_eq!(
+            classify_cancel_disposition(true, Some(0)),
+            CancelDisposition::Acknowledged
+        );
+        assert_eq!(
+            classify_cancel_disposition(true, None),
+            CancelDisposition::Acknowledged
+        );
+        assert_eq!(
+            classify_cancel_disposition(false, None),
+            CancelDisposition::Acknowledged
+        );
+    }
+}
+
+#[cfg(test)]
+mod peer_liveness_tests {
+    use super::*;
+
+    #[test]
+    fn peer_liveness_only_refreshes_on_real_activity_and_times_out() {
+        // 手机切网后旧 TCP 半开：不再有数据块也没有控制帧，必须在时限后判失联，
+        // 而不能因为本端还活着轮询就无限期显示“正在传输 0 KB/s”。
+        let activity = AtomicU64::new(0);
+        let t0 = Instant::now();
+        let mut watch = PeerLiveness::new(&activity, t0);
+        let limit = Duration::from_secs(12);
+        assert!(!watch.is_stale(&activity, limit, t0));
+        assert!(!watch.is_stale(&activity, limit, t0 + Duration::from_millis(11_999)));
+        assert!(watch.is_stale(&activity, limit, t0 + Duration::from_secs(12)));
+        assert!(watch.is_stale(&activity, limit, t0 + Duration::from_secs(30)));
+
+        // 真正收到了数据/控制帧：刷新时刻，不判失联。
+        activity.fetch_add(1, Ordering::Relaxed);
+        assert!(!watch.is_stale(&activity, limit, t0 + Duration::from_secs(30)));
+        assert!(!watch.is_stale(&activity, limit, t0 + Duration::from_secs(41)));
+        assert!(watch.is_stale(&activity, limit, t0 + Duration::from_secs(42)));
+        assert_eq!(TRANSFER_PEER_TIMEOUT, Duration::from_secs(12));
+    }
+
+    #[test]
+    fn transfer_peer_watch_reports_stale_after_one_update_more_than_heartbeat() {
+        // 与空闲控制通道的 HEARTBEAT_TIMEOUT 同尺度：不能比它更长，否则手机已经
+        // 回主页等待了，电脑还挂着旧传输不让重试。手机在传输期间每 ~250ms 发
+        // PAUSE_STATE，12 秒窗口足够容纳偶发抖动而不会误伤正常慢速/暂停传输。
+        assert!(TRANSFER_PEER_TIMEOUT <= HEARTBEAT_TIMEOUT);
+        assert!(TRANSFER_PEER_TIMEOUT >= Duration::from_secs(5));
     }
 }

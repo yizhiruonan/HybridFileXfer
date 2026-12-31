@@ -19,6 +19,7 @@ import androidx.savedstate.SavedStateRegistry
 import androidx.savedstate.SavedStateRegistryController
 import androidx.savedstate.SavedStateRegistryOwner
 import androidx.savedstate.setViewTreeSavedStateRegistryOwner
+import top.weixiansen574.hybridfilexfer.ProgressWindowPolicy
 import top.weixiansen574.hybridfilexfer.ServerService
 import top.weixiansen574.hybridfilexfer.compose.design.HfxDesignTheme
 import top.weixiansen574.hybridfilexfer.compose.design.HfxStyle
@@ -77,9 +78,28 @@ object GlobalTransferOverlay {
         themeMode.value = cfg.themeMode
         uiStyle.value = cfg.uiStyle
         dynamicColor.value = cfg.dynamicColor
-        // 应用在前台时进度由应用内的弹窗显示，悬浮窗没什么可画的：
+        // 先用最轻的读数观测“是否还有活动传输”，即使在应用前台/紧凑窗可见/被用户关闭时也要跑：
+        // 这样真正的新一轮传输（空闲→活动）才能清掉上一轮的关闭抑制，用户重新点通知/回到应用
+        // 显示进度窗时也会显式 reopen（见 TransferProgressActivity / HfxApp / TransferScreen）。
+        val now = System.currentTimeMillis()
+        val send = sendSnapshot?.takeIf {
+            it.xferActive && now - sendAt < 2500
+        }
+        val recvActive = try {
+            ServerService.currentTransfer() != null
+        } catch (_: Throwable) {
+            false
+        }
+        ProgressWindowPolicy.observeTransfer(recvActive || send != null)
+
+        // 用户主动关闭过当前这次传输的进度窗后，后台不得再把无遮罩的全局悬浮窗自动弹出来；
+        // 只关显示、传输继续（通知栏和重新点通知仍可看进度）。
+        // 应用在前台时进度由应用内的弹窗显示；连接级紧凑进度窗（点通知打开的）显示期间同理：
+        // 它自己就是那张卡片，全局悬浮窗再叠一张只会出现两张重复的进度窗。
         // 先判掉，别每 50ms 去读一遍全量进度状态（这条路以前是 250ms 一次，现在跟着主页的 50ms 走）
-        if (ServerService.appVisible) {
+        if (ServerService.appVisible || ServerService.progressWindowVisible
+            || ProgressWindowPolicy.isDismissed()
+        ) {
             hide()
             return
         }
@@ -87,9 +107,6 @@ object GlobalTransferOverlay {
             readProgressState(UiState())
         } catch (_: Throwable) {
             UiState()
-        }
-        val send = sendSnapshot?.takeIf {
-            it.xferActive && System.currentTimeMillis() - sendAt < 2500
         }
         // 电脑推送（后台接收）优先级最高：那份快照本来就是按块统计的真值
         val active = recv.xferActive || send != null
@@ -120,6 +137,15 @@ object GlobalTransferOverlay {
             false
         }
         return overlayAllowed
+    }
+
+    /**
+     * 用户点悬浮窗卡片上的关闭按钮：只收起这张窗，并记住本轮传输不要再自动弹；
+     * 传输本身继续。只有新一轮传输、重新点通知或回应用看到应用内进度窗才恢复显示。
+     */
+    internal fun dismissForCurrentTransfer() {
+        ProgressWindowPolicy.dismissCurrentTransfer()
+        hide()
     }
 
     fun hide() {
@@ -170,9 +196,12 @@ object GlobalTransferOverlay {
                 ) {
                     ReceiveProgressPanel(
                         state = state.value,
-                        onDismiss = { hide() },
+                        // 悬浮窗没有 Activity 的返回栈/点外关闭，必须有自己的关闭入口；
+                        // 只关显示并抑制本轮自动重弹，绝不在这里暂停或取消传输。
+                        onDismiss = { dismissForCurrentTransfer() },
                         sending = sending.value,
                         bare = true,
+                        showWindowClose = true,
                     )
                 }
             }

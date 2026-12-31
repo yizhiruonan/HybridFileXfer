@@ -94,6 +94,7 @@ pub enum Mode {
     ConnectOnly,
     /// 用户显式发起（界面「配对手机」/ CLI --pair）：允许 65s 的人工确认（手机侧 60s + 5s 宽限）。
     RequestPairing,
+    QrPairing,
 }
 
 impl Mode {
@@ -102,11 +103,12 @@ impl Mode {
         match self {
             Mode::ConnectOnly => 0,
             Mode::RequestPairing => FLAG_REQUEST_PAIRING,
+            Mode::QrPairing => QR_PAIR_FLAG,
         }
     }
 
     fn wants_pairing(self) -> bool {
-        self == Mode::RequestPairing
+        self != Mode::ConnectOnly
     }
 }
 
@@ -256,7 +258,21 @@ pub fn pc_handshake<H: Handshaker>(
     rng: &SystemRandom,
     on_sas: SasObserver<'_>,
 ) -> PairResult<Established> {
-    match run(io, device, identity, trust, mode, timeouts, rng, on_sas) {
+    pc_handshake_inner(io, device, identity, trust, mode, timeouts, rng, on_sas, None)
+}
+
+pub(crate) fn pc_qr_handshake<H: Handshaker>(
+    io: &mut H, device: &str, identity: &Identity, trust: &TrustStore,
+    timeouts: &Timeouts, rng: &SystemRandom, secret: &[u8; 32],
+) -> PairResult<Established> {
+    pc_handshake_inner(io, device, identity, trust, Mode::QrPairing, timeouts, rng, None, Some(secret))
+}
+
+fn pc_handshake_inner<H: Handshaker>(
+    io: &mut H, device: &str, identity: &Identity, trust: &TrustStore, mode: Mode,
+    timeouts: &Timeouts, rng: &SystemRandom, on_sas: SasObserver<'_>, qr_secret: Option<&[u8; 32]>,
+) -> PairResult<Established> {
+    match run(io, device, identity, trust, mode, timeouts, rng, on_sas, qr_secret) {
         Ok(done) => Ok(done),
         Err(err) => {
             // 顺序不能反：先尽力把 ABORT 送出去，再礼让关连接。反了就是"先 RST 后送信"。
@@ -301,7 +317,11 @@ fn run<H: Handshaker>(
     timeouts: &Timeouts,
     rng: &SystemRandom,
     on_sas: SasObserver<'_>,
+    qr_secret: Option<&[u8; 32]>,
 ) -> PairResult<Established> {
+    if (mode == Mode::QrPairing) != qr_secret.is_some() {
+        return Err(PairError::BadRecord);
+    }
     // 上一次连接里用户点过「取消」的话，那个请求已经没意义了：每次握手开始时清掉，
     // 否则第一个 200ms 轮询就会把这一次也顺手打断（"点一次取消，之后再也配不上"）。
     //
@@ -361,6 +381,12 @@ fn run<H: Handshaker>(
         return Err(PairError::from_code(reply.value.err));
     }
 
+    if (qr_secret.is_some() && reply.value.flags != QR_PAIR_FLAG)
+        || (qr_secret.is_none() && reply.value.flags & QR_PAIR_FLAG != 0)
+    {
+        return Err(PairError::BadRecord);
+    }
+
     // ---- 第三步：ECDH + 转录 + 派生（全是本地计算，不占超时预算） ----
     //
     // 先做 ECDH 再做验签：ecdh::agree 会拒掉"不在曲线上的公钥"，这比一次验签便宜，
@@ -413,7 +439,7 @@ fn run<H: Handshaker>(
     // **平板弹框显示 六位码 000909，电脑上一直是 `------`**，用户没有任何东西可比。
     // 只要进入了配对轮，两块屏就必须出现同一串数字，这是 SAS 唯一能起作用的形式；
     // 与「本端信不信它」无关（本端信任它只说明这一头没有中间人风险，另一头仍然要核对）。
-    if !trusted || pairing_round {
+    if qr_secret.is_none() && (!trusted || pairing_round) {
         crate::log::info(&format!(
             "配对码 {}（手机上显示的数字必须与它一致；一致才在手机上确认）",
             keys.sas_code
@@ -424,7 +450,7 @@ fn run<H: Handshaker>(
     }
 
     // ---- 第四步：CONFIRM 互换（A2 / P2） ----
-    let wait = if trusted && !pairing_round {
+    let wait = if qr_secret.is_some() || (trusted && !pairing_round) {
         timeouts.auth_confirm
     } else {
         timeouts.pair_pending
@@ -432,7 +458,8 @@ fn run<H: Handshaker>(
     io.set_rw_timeout(wait)?;
 
     // 自己的签名先发出去，再把读留给对端（双端都"先写后读"，见文件头第 1 条）。
-    let my_signature = identity.sign(&transcript, rng)?;
+    let my_proof = qr_secret.map(|key| qr_signature_input(key, b'C', &transcript));
+    let my_signature = identity.sign(my_proof.as_ref().unwrap_or(&transcript), rng)?;
     io.write_all(&Confirm { sig: my_signature, err: ERR_NONE }.encode()?)?;
     io.flush()?;
     crate::log::debug(&format!(
@@ -484,7 +511,8 @@ fn run<H: Handshaker>(
     }
     // 关键一步（IS-8）：用对端**长期**公钥验它对 T 的签名。
     // 不验这一步，整个握手就退化成了"对面随便给了个公钥"，配对等于没做。
-    identity::verify(&peer_public, &transcript, &confirm.value.sig)?;
+    let peer_proof = qr_secret.map(|key| qr_signature_input(key, b'S', &transcript));
+    identity::verify(&peer_public, peer_proof.as_ref().unwrap_or(&transcript), &confirm.value.sig)?;
     crate::log::debug("配对：对端 CONFIRM 验签通过（身份密钥确属该指纹）");
 
     Ok(Established {
@@ -495,6 +523,17 @@ fn run<H: Handshaker>(
         peer_ephemeral: reply.value.eph_pub,
         newly_paired: !trusted,
     })
+}
+
+const QR_PAIR_FLAG: u16 = 0x0002;
+
+fn qr_signature_input(secret: &[u8; 32], role: u8, transcript: &[u8; 32]) -> [u8; 32] {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret);
+    let mut context = ring::hmac::Context::with_key(&key);
+    context.update(b"HFX QR PAIR v1");
+    context.update(&[role]);
+    context.update(transcript);
+    context.sign().as_ref().try_into().expect("SHA-256 is 32 bytes")
 }
 
 /// 发一条 ABORT（尽力而为）。
@@ -812,6 +851,61 @@ mod tests {
             trust.add(*phone.fingerprint(), "Pixel-Test", 1_700_000_000);
         }
         (pc, phone, trust)
+    }
+
+    #[test]
+    fn qr_signature_input_matches_android_vector() {
+        let to_hex = |value: [u8; 32]| value.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(to_hex(qr_signature_input(&[7; 32], b'C', &[9; 32])),
+            "bbdb56688a997d3643458a3152c84c21feecaf695f4afc2efe555807f68f85b8");
+        assert_eq!(to_hex(qr_signature_input(&[7; 32], b'S', &[9; 32])),
+            "c1bfccb089a0b2ba82faaf3df5b17932491d61d9208c656e1defb261c16f2a4c");
+    }
+
+    #[test]
+    fn qr_confirms_only_with_matching_role_and_qr_secret() {
+        for (server_secret, server_role, reply_flags, expected) in [
+            ([7; 32], b'S', QR_PAIR_FLAG, None),
+            ([8; 32], b'S', QR_PAIR_FLAG, Some(PairError::BadSignature)),
+            ([7; 32], b'C', QR_PAIR_FLAG, Some(PairError::BadSignature)),
+            ([7; 32], b'S', 0, Some(PairError::BadRecord)),
+        ] {
+            let (pc, phone, trust) = setup(false);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let rng = SystemRandom::new();
+                let Incoming::Hello(hello) = next_message(&mut socket).unwrap() else { panic!("expected HELLO") };
+                assert_eq!(hello.value.flags, QR_PAIR_FLAG);
+                let (_, eph_pub) = ecdh::generate(&rng).unwrap();
+                let reply = message::Reply {
+                    flags: reply_flags, eph_pub, stat_pub: *phone.public(),
+                    nonce: random_nonce(&rng).unwrap(), name: "QR phone".into(), err: ERR_NONE,
+                };
+                socket.write_all(&reply.encode().unwrap()).unwrap();
+                if reply_flags == 0 { return; }
+                let transcript = kdf::transcript(&hello.body, &reply.body().unwrap());
+                let Incoming::Confirm(confirm) = next_message(&mut socket).unwrap() else { panic!("expected CONFIRM") };
+                let proof = qr_signature_input(&[7; 32], b'C', &transcript);
+                identity::verify(&hello.value.stat_pub, &proof, &confirm.value.sig).unwrap();
+                assert!(identity::verify(&hello.value.stat_pub, &transcript, &confirm.value.sig).is_err());
+                let proof = qr_signature_input(&server_secret, server_role, &transcript);
+                let sig = phone.sign(&proof, &rng).unwrap();
+                socket.write_all(&Confirm { sig, err: ERR_NONE }.encode().unwrap()).unwrap();
+            });
+            let mut socket = TcpStream::connect(address).unwrap();
+            let sas = |_: &str, _: &str| panic!("QR must not show SAS");
+            let result = pc_handshake_inner(&mut socket, "qr-test", &pc, &trust, Mode::QrPairing,
+                &fast_timeouts(), &SystemRandom::new(), Some(&sas), Some(&[7; 32]));
+            server.join().unwrap();
+            match expected {
+                None => assert!(result.unwrap().newly_paired),
+                Some(err) => assert_eq!(result.unwrap_err(), err),
+            }
+            assert!(trust.is_empty());
+        }
     }
 
     /// 认证路径（已配对重连）：0 次交互、2s 级预算，两边密钥一致、签名互验通过。

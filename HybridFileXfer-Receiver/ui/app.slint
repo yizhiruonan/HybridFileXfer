@@ -151,6 +151,16 @@ component Card inherits Rectangle {
     drop-shadow-color: #10182810;
 }
 
+// Use the same CJK face for every heading glyph rather than relying on fallback.
+component DeviceCardHeading inherits Text {
+    height: 22px;
+    font-family: "Microsoft YaHei UI";
+    font-size: 12px;
+    font-weight: 700;
+    color: HfxTheme.text;
+    vertical-alignment: center;
+}
+
 component Divider inherits Rectangle {
     height: 1px;
     background: HfxTheme.divider-soft;
@@ -328,6 +338,17 @@ export struct DeviceRow {
     rate: string,
     detail: string,
     expanded: bool,
+    // 这台设备单独同步的限速（MB/s，0 = 不限速）。空串 = 这台还不能编辑
+    // （还没连上 / 占位卡片），输入框显示灰字「—」。
+    // 存成字符串而不是 int：输入框允许「还没输完」的空串 / 半截数字，
+    // 边输边转 int 会把中间态吞掉（和设置页那个框同一个理由）。
+    limit-text: string,
+    // 只有已连接的设备能改：没连上的卡片上那个框是只读的。
+    limit-editable: bool,
+    // 这台设备的会话键（ADB 串号 / 局域网或扫码的 ip:port / 指定 IP 的 ip:port），
+    // 和 config.device_speed_limits 的键、ratelimit::device_limit 的键是同一个。
+    // 提交时原样带回 Rust，Rust 用它定位是哪一台。
+    key: string,
 }
 
 export struct DevicePair {
@@ -398,6 +419,9 @@ export struct XferOp {
     flow-on: bool,
     segs: [XferSeg],
     // 展开态图表条：速度曲线 / 黑线位置 / 各通道速率行
+    chart-fill: float,
+    curve-history-end: float,
+    curve-history-y: float,
     curve-path: string,
     guide-y: float,
     rows: [XferRow],
@@ -817,7 +841,8 @@ export component AppWindow inherits Window {
     in-out property <bool> tray: true;
     // 右键「发送到」里显示「发送到手机」
     in-out property <bool> sendto: false;
-    // 本机限速（MB/s，0 = 不限速）。和手机端的设置互相协商，取非零里较小的一个。
+    // 本机**聚合**限速（MB/s，0 = 不限速）：本机全部设备合计的上限，不同步给手机。
+    // 各设备自己的限速在「设备」页每张卡片上单独设（device-limit-changed）。
     // 存成字符串而不是 int：输入框里允许「还没输完」的空串 / 半截数字，
     // 边输边转 int 会把中间态吞掉（用户输 10 时先清空，那一瞬会被当成 0 存下来）。
     in-out property <string> speed-limit-text: "0";
@@ -942,6 +967,10 @@ export component AppWindow inherits Window {
     callback tray-toggled(bool);
     callback sendto-toggled(bool);
     callback speed-limit-changed(string);
+    // 「设备」页每张卡片上那个限速框提交（回车 / 失焦）。key = 设备会话键，text = 框里的原文。
+    // 只对已连接的设备发；Rust 侧宽容解析（空串 / 乱字符当 0），写 config.device_speed_limits
+    // 并落盘，再灌进 ratelimit::device_limit(key)。
+    callback device-limit-changed(string, string);
     callback device-clicked(int);
     // 已信任设备：移除一条 / 清理同名旧记录（两步：先看清单再确认）
     callback remove-trusted(int);
@@ -1346,13 +1375,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     height: 22px;
                                     spacing: 8px;
-                                    Text {
-                                        text: "已连接的设备";
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        color: HfxTheme.text;
-                                        vertical-alignment: center;
-                                    }
+                                    DeviceCardHeading { text: "已连接的设备"; }
                                     Text {
                                         text: root.devices.length == 0 ? "" : "\{root.devices.length} 台";
                                         font-size: 11px;
@@ -1387,13 +1410,18 @@ export component AppWindow inherits Window {
                                 }
 
                                 // 有设备：一行两个小卡片（和手机端首页的卡片风格一致）
+                                //
+                                // 每张卡片多一行「限速」：这台设备单独同步的限速（MB/s，0 = 不限速）。
+                                // 只有**已连接**的设备能改（limit-editable）；没连上的卡片上那个框只读、
+                                // 显示「—」。改完按串号/端点键写进 config.device_speed_limits 并落盘。
+                                // 卡片高度 46 → 68（多一行 22），PAGE_H 的算式在 gui_slint.rs 里同步。
                                 if (root.devices.length > 0) : VerticalLayout {
                                     spacing: 6px;
                                     for p in root.device-rows : HorizontalLayout {
                                         spacing: 6px;
                                         Rectangle {
                                             horizontal-stretch: 1;
-                                            height: 46px;
+                                            height: 68px;
                                             border-radius: 10px;
                                             background: HfxTheme.page-2;
                                             VerticalLayout {
@@ -1414,11 +1442,50 @@ export component AppWindow inherits Window {
                                                     color: HfxTheme.text-2;
                                                     overflow: elide;
                                                 }
+                                                // 限速行：标签 + 输入框 + 单位
+                                                HorizontalLayout {
+                                                    height: 22px;
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "限速";
+                                                        font-size: 11px;
+                                                        color: HfxTheme.text-3;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    left-limit := LineEdit {
+                                                        width: 52px;
+                                                        text: p.left.limit-text;
+                                                        placeholder-text: "—";
+                                                        enabled: p.left.limit-editable;
+                                                        property <bool> edited-by-user: false;
+                                                        edited => { self.edited-by-user = true; }
+                                                        accepted => {
+                                                            if (self.edited-by-user) {
+                                                                self.edited-by-user = false;
+                                                                root.device-limit-changed(p.left.key, left-limit.text);
+                                                            }
+                                                            self.clear-focus();
+                                                        }
+                                                        changed has-focus => {
+                                                            if (!self.has-focus && self.edited-by-user) {
+                                                                self.edited-by-user = false;
+                                                                root.device-limit-changed(p.left.key, left-limit.text);
+                                                            }
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: "MB/s";
+                                                        font-size: 11px;
+                                                        color: HfxTheme.text-3;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
                                             }
                                         }
                                         if (p.has-right) : Rectangle {
                                             horizontal-stretch: 1;
-                                            height: 46px;
+                                            height: 68px;
                                             border-radius: 10px;
                                             background: HfxTheme.page-2;
                                             VerticalLayout {
@@ -1439,11 +1506,49 @@ export component AppWindow inherits Window {
                                                     color: HfxTheme.text-2;
                                                     overflow: elide;
                                                 }
+                                                HorizontalLayout {
+                                                    height: 22px;
+                                                    spacing: 6px;
+                                                    Text {
+                                                        text: "限速";
+                                                        font-size: 11px;
+                                                        color: HfxTheme.text-3;
+                                                        vertical-alignment: center;
+                                                    }
+                                                    right-limit := LineEdit {
+                                                        width: 52px;
+                                                        text: p.right.limit-text;
+                                                        placeholder-text: "—";
+                                                        enabled: p.right.limit-editable;
+                                                        property <bool> edited-by-user: false;
+                                                        edited => { self.edited-by-user = true; }
+                                                        accepted => {
+                                                            if (self.edited-by-user) {
+                                                                self.edited-by-user = false;
+                                                                root.device-limit-changed(p.right.key, right-limit.text);
+                                                            }
+                                                            self.clear-focus();
+                                                        }
+                                                        changed has-focus => {
+                                                            if (!self.has-focus && self.edited-by-user) {
+                                                                self.edited-by-user = false;
+                                                                root.device-limit-changed(p.right.key, right-limit.text);
+                                                            }
+                                                        }
+                                                    }
+                                                    Text {
+                                                        text: "MB/s";
+                                                        font-size: 11px;
+                                                        color: HfxTheme.text-3;
+                                                        vertical-alignment: center;
+                                                        horizontal-stretch: 1;
+                                                    }
+                                                }
                                             }
                                         }
                                         if (!p.has-right) : Rectangle {
                                             horizontal-stretch: 1;
-                                            height: 46px;
+                                            height: 68px;
                                             background: transparent;
                                         }
                                     }
@@ -1477,13 +1582,7 @@ export component AppWindow inherits Window {
                                 HorizontalLayout {
                                     height: 22px;
                                     spacing: 8px;
-                                    Text {
-                                        text: "已信任的设备";
-                                        font-size: 12px;
-                                        font-weight: 600;
-                                        color: HfxTheme.text;
-                                        vertical-alignment: center;
-                                    }
+                                    DeviceCardHeading { text: "已信任的设备"; }
                                     Text {
                                         text: root.trusted.length == 0 ? "" : "\{root.trusted.length} 台";
                                         font-size: 11px;
@@ -1836,7 +1935,7 @@ export component AppWindow inherits Window {
                                         spacing: 10px;
                                         vertical-stretch: 0;
                                         Text {
-                                            text: "限速";
+                                            text: "电脑总限速";
                                             font-size: 12px;
                                             color: HfxTheme.text-2b;
                                             vertical-alignment: center;
@@ -1863,7 +1962,7 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                         Text {
-                                            text: "MB/s（0 = 不限速；这里改了，手机端也跟着改）";
+                                            text: "MB/s（0 不限速，仅本机）";
                                             font-size: 11px;
                                             color: HfxTheme.text-3;
                                             vertical-alignment: center;
@@ -2001,7 +2100,7 @@ export component AppWindow inherits Window {
             spacing: 8px;
 
             SecondaryButton {
-                label: "配对手机…";
+                label: "配对手机";
                 clicked => { root.pair-clicked(); }
             }
             // 扫码连接（3.9）：电脑出码、手机扫。广播被掐的局域网靠它，
@@ -2451,20 +2550,8 @@ component XferOperation inherits Rectangle {
                 // 这一块和收起态那条分段条是**互斥的两套**：分段条（IDM 式一段一通道 + 白色流光）
                 // 只在收起时画，展开时整块被 if 掉；这里只有图表条，不再有任何分段竖线、也没有流光。
                 //
-                // 参考图 native-details.png 逐行量出来的结构（坐标都相对条子左上角）：
-                //   y=0        #BCBCBC 外框 1px
-                //   y=1        #E6E6E6 内侧 1px
-                //   y=2..49    #A7E591 上层（48px）：竖网格 #8EDD7B 间距 39（首个在 x=38）、
-                //              横网格 #8EDD7B 在 y=15 / 30 / 46；已完成区间里叠 #06B025 的速度曲线面积
-                //   y=50       #000000 黑基线 1px（横贯整条，不随进度）
-                //   y=51..77   #06B025 下层实心（整条宽度都是，不随进度 —— 原生就是这样）
-                //   y=78       #E6E6E6 内侧 1px
-                //   y=79       #BCBCBC 外框 1px
-                // 合计 80px。参考图里能数出 79 是因为只数到 y=78 那条内侧线；
-                // 但 y=79 那条 #BCBCBC 也是这条子的一部分（下面 y=80 就是纯白），所以这里按 80 做。
-                //
-                // 「速度: 72.9 MB/秒」那行黑字叠在上层里、基线之上、靠右（参考图墨迹 x=319..414、
-                // y=126..137，相对本条 = x 右缩 2px、y 32..43）。
+                // 外框和内侧各 1px，中间是高 76px 的图表主体。
+                // 深色面积只填已完成区；速度线横贯整个图表，和右侧标签一起随速度上下移动。
                 chart := Rectangle {
                     height: 80px;
                     // 外框用「底色 + 内嵌两块」画，不用 border-width —— 后者对子元素的坐标系
@@ -2504,7 +2591,7 @@ component XferOperation inherits Rectangle {
                         Rectangle {
                             x: 0px;
                             y: 0px;
-                            width: body.width * root.op.fill;
+                            width: body.width * root.op.chart-fill;
                             height: 100%;
                             background: HfxTheme.success-mid-2;
                         }
@@ -2513,7 +2600,7 @@ component XferOperation inherits Rectangle {
                         done-zone := Rectangle {
                             x: 0px;
                             y: 0px;
-                            width: body.width * root.op.fill;
+                            width: body.width * root.op.chart-fill;
                             height: 76px;
                             clip: true;
 
@@ -2546,25 +2633,44 @@ component XferOperation inherits Rectangle {
                                 // 暂停 → 面积换琥珀 #9D5D00（网格、黑线不变）
                                 fill: root.op.paused ? HfxTheme.warning : HfxTheme.success-bright;
                             }
+                            // 历史路径不用每帧重算；前沿小梯形与网格边界共用同一个 x，
+                            // 右上角与黑线共用同一个 y，三者一次更新。
+                            Path {
+                                x: 0px;
+                                y: 0px;
+                                width: body.width;
+                                height: body.height;
+                                fit: ImageFit.fill;
+                                viewbox-x: 0;
+                                viewbox-y: 0;
+                                viewbox-width: 1000;
+                                viewbox-height: 76;
+                                fill: root.op.paused ? HfxTheme.warning : HfxTheme.success-bright;
+                                MoveTo { x: root.op.curve-history-end * 1000; y: 76; }
+                                LineTo { x: root.op.curve-history-end * 1000; y: root.op.curve-history-y; }
+                                LineTo { x: root.op.chart-fill * 1000; y: root.op.guide-y; }
+                                LineTo { x: root.op.chart-fill * 1000; y: 76; }
+                                Close {}
+                            }
                         }
 
                         // ---- 未完成区：只有浅网格，没有面积 ----
                         undone-zone := Rectangle {
-                            x: body.width * root.op.fill;
+                            x: body.width * root.op.chart-fill;
                             y: 0px;
-                            width: body.width - body.width * root.op.fill;
+                            width: body.width - body.width * root.op.chart-fill;
                             height: 76px;
                             clip: true;
 
                             // 网格坐标还是按整条算，只是被这个容器裁掉左半截 ——
                             // 所以这里减去已完成宽度，线才能落在和已完成区同一条 x 上。
                             for i in 9 : Rectangle {
-                                x: body.width * (i + 1) / 10 - body.width * root.op.fill;
+                                x: body.width * (i + 1) / 10 - body.width * root.op.chart-fill;
                                 y: 0px;
                                 width: 1px;
                                 height: 100%;
                                 background: HfxTheme.success-soft;
-                                visible: (body.width * (i + 1) / 10) > (body.width * root.op.fill);
+                                visible: (body.width * (i + 1) / 10) > (body.width * root.op.chart-fill);
                             }
                             Rectangle { x: 0px; y: 15px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
                             Rectangle { x: 0px; y: 30px; width: 100%; height: 1px; background: HfxTheme.success-soft; }
@@ -2573,8 +2679,7 @@ component XferOperation inherits Rectangle {
                         }
 
                         // ---- 黑线：整条横贯（未完成区里也有），压在其它所有东西之上 ----
-                        // y 由 Rust 按「当前速度 / 量程」算出来，每帧都可能不同 ——
-                        // 原生实测 25 帧 y 在 7..40（相对主体）之间来回跳，速度越快线越高。
+                        // 与历史面积共用纵轴：速度越快，线越高。
                         Rectangle {
                             x: 0px;
                             y: root.op.guide-y * 1px;

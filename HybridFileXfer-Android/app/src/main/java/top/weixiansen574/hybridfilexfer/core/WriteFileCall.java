@@ -192,6 +192,37 @@ public abstract class WriteFileCall implements Callable<Void> {
     }
 
     /**
+     * 从续传日志表里挑出“还没写完”的文件：只认写盘侧的内存日志，{@code allDone()==false}。
+     *
+     * <p>这是给「取消（删除）」用的<b>权威</b>清单：不依赖调用方记的 live.name、done 计数，
+     * 也不依赖磁盘上是否还留着旧的 .hfxpart。写盘线程在一个文件所有块落齐后会立刻把它从
+     * journals 摘掉（{@code closeJournal}）或由 {@link #finish()} 清掉，因此：
+     * <ul>
+     *   <li>刚写完、日志还来不及摘的文件 allDone=true → 不在清单里（不删已完成文件）；</li>
+     *   <li>多文件之间换文件的间隙：下一个文件还没打开就不会有日志 → 不在清单里；</li>
+     *   <li>取消竞态：取清单前先等写盘线程（有界），已完成的已摘除，仍在写的才会入选。</li>
+     * </ul>
+     */
+    static List<String> selectUnfinished(java.util.Map<String, ResumeJournal> journals) {
+        if (journals == null || journals.isEmpty()) {
+            return java.util.Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        for (java.util.Map.Entry<String, ResumeJournal> entry : journals.entrySet()) {
+            ResumeJournal journal = entry.getValue();
+            if (journal != null && !journal.allDone()) {
+                out.add(entry.getKey());
+            }
+        }
+        return out;
+    }
+
+    /** 本轮尚未写完的文件路径（目标文件绝对路径）快照；已完成的不在其中 */
+    public synchronized List<String> unfinishedPaths() {
+        return selectUnfinished(journals);
+    }
+
+    /**
      * 收尾：成功传完的文件删日志；没传完的（理论上不该走到这里）留着下次续传。
      */
     public synchronized void finish() {

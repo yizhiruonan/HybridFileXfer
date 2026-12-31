@@ -42,6 +42,22 @@ public final class PairWire {
 
     /** flags 的 bit0：请求配对（用户在场，可以弹窗）。0 = 仅重连，陌生设备直接拒。 */
     public static final int FLAG_REQUEST_PAIRING = 0x0001;
+    /**
+     * flags 的 bit1：**这次连接是扫码配对**（凭二维码里带的那 32 字节密钥认证）。
+     *
+     * <p>与 bit0 是**两个正交的位**，不是它的"另一个取值"：bit0 说的是「能不能等用户核对
+     * 六位码」，bit1 说的是「这次信任的依据是一把只存在于二维码里的密钥」。所以扫码这条路
+     * 既不需要、也不允许把 bit0 当替代品 —— 六位码在扫码流程里根本不会出现
+     * （见 {@link PairHandshake.Confirmer}），也就没有可核对的东西。
+     *
+     * <p><b>线上是"精确等于"而不是"包含"</b>：两端都要求 HELLO/REPLY 的 flags 恰好等于
+     * 这一个值。用 {@code & != 0} 判定的话，一个把 bit0 和 bit1 都置上的实现对端也会放行，
+     * 而那种实现的语义是模糊的（既说"可以弹窗"又说"凭密钥"）—— 模糊的线上状态正是
+     * 中间人能利用的那一类东西，所以宁可判死。
+     */
+    public static final int FLAG_QR_PAIRING = 0x0002;
+    /** 扫码配对时 HELLO/REPLY 的 flags 必须**恰好**等于它。 */
+    public static final int QR_PAIR_FLAGS = FLAG_QR_PAIRING;
     /** err 字段的「继续」值。 */
     public static final int ERR_NONE = 0;
 

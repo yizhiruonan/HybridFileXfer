@@ -6,7 +6,7 @@
 //! 2. 没有 adb 设备 → 用局域网广播发现手机，直接连它的 IP（只要同一 WIFI）；
 //! 3. 也可以手动指定 IP。
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -51,7 +51,7 @@ pub enum ConnectMode {
     Ip(IpAddr),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct EngineOptions {
     pub mode: ConnectMode,
     pub port: u16,
@@ -66,6 +66,61 @@ pub struct EngineOptions {
     /// 已绑定具体设备（多设备会话）：不要再走"谁最近就联谁"的局域网发现回退，
     /// 否则两条会话可能抢同一台手机，互相把对方踢掉。
     pub pinned: bool,
+    /// CPUI 试用专用的进程内权威接收回执发布端。每个引擎代次只有一个
+    /// 有界通道；克隆体共享它的 FIFO/序号，显式注入到本代次建立的每个
+    /// Session。默认 Slint、CLI 与测试均为 `None`，不改变接收行为。
+    #[cfg(feature = "cpui-pilot")]
+    pub receive_observer: Option<crate::receive_terminal::Publisher>,
+    /// CPUI 试用专用的进程内发送权威终态发布端。与接收回执是完全独立的
+    /// 通道（自己的容量、FIFO 与序号）；只由生命周期层为每个真实引擎代次
+    /// 创建并注入本代 Session。默认 `None` 时不发布、不改变任何发送行为。
+    #[cfg(feature = "cpui-pilot")]
+    pub send_observer: Option<crate::send_terminal::Publisher>,
+    /// CPUI 试用专用的按轮发送只读遥测发布端（独立于全局 PROGRESS 与接收）。
+    /// 仅生命周期层为每个真实代次创建；默认 None 时零发布、零行为变化。
+    #[cfg(feature = "cpui-pilot")]
+    pub send_progress_observer: Option<crate::send_progress::Publisher>,
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("EngineOptions");
+        debug
+            .field("mode", &self.mode)
+            .field("port", &self.port)
+            .field("receive_dir", &self.receive_dir)
+            .field("device", &self.device)
+            .field("component", &self.component)
+            .field("adb_path", &self.adb_path)
+            .field("adb_search_dir", &self.adb_search_dir)
+            .field("local_port", &self.local_port)
+            .field("pinned", &self.pinned);
+        #[cfg(feature = "cpui-pilot")]
+        debug.field(
+            "receive_observer",
+            &self
+                .receive_observer
+                .as_ref()
+                .map(|_| "<receive-terminal-publisher>"),
+        );
+        #[cfg(feature = "cpui-pilot")]
+        debug.field(
+            "send_observer",
+            &self
+                .send_observer
+                .as_ref()
+                .map(|_| "<send-terminal-publisher>"),
+        );
+        #[cfg(feature = "cpui-pilot")]
+        debug.field(
+            "send_progress_observer",
+            &self
+                .send_progress_observer
+                .as_ref()
+                .map(|_| "<send-progress-publisher>"),
+        );
+        debug.finish()
+    }
 }
 
 pub type StateSink = Arc<dyn Fn(EngineState) + Send + Sync>;
@@ -206,12 +261,19 @@ pub fn run_multi(
     let mut ports = PortLedger::default();
     // 上一次已经发给界面的「配置里钉的串号没匹配上」那句话：同样的原因不重复发
     let mut pin_notice: Option<String> = None;
+    // ADB 设备串号 → (查询时间, 该设备网络接口 IP 列表)。用来识别“同一台手机
+    // 既走无线 ADB 又走局域网/扫码”造成的重复会话；5 秒缓存，避免每圈都跑 adb shell。
+    let mut adb_ip_cache: std::collections::HashMap<String, (Instant, Vec<IpAddr>)> =
+        std::collections::HashMap::new();
+    // 已记录过“跳过重复 ADB 会话”的串号，避免每 800ms 刷日志。
+    let mut duplicate_adb_logged: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
 
     // 「连接方式 = 指定 IP」在界面上是个可选项，但这里过去只走 adb 枚举：用户填了 IP
     // 也照样只连 adb 列出来的手机 —— 没有 adb 的局域网（公司/学校）等于完全用不了。
     // 指定 IP 时直接连手机自己监听的端口（和 CLI 的 --ip 同一条路），一条会话，不要 adb。
     if let ConnectMode::Ip(ip) = options.mode {
-        let key = ip.to_string();
+        let key = SocketAddr::new(ip, options.port).to_string();
         let per_device = options.clone();
         let sink: StateSink = {
             let on_state = Arc::clone(&on_state);
@@ -223,7 +285,7 @@ pub fn run_multi(
             ip,
             options.port
         ));
-        run_ip(ip, &per_device, &stop, &sink);
+        run_ip(ip, &per_device, &stop, &sink, Some(&on_state));
         on_state("", EngineState::Stopped);
         return;
     }
@@ -258,6 +320,55 @@ pub fn run_multi(
         }
         let epoch = crate::pairing::wire::pairing_epoch();
 
+        // 明确扫码优先于后台枚举，且不等待另一台设备的会话退出。
+        if running.len() < limit {
+            if let Some(peer) = take_manual_peer() {
+                let key = SocketAddr::new(peer.ip, peer.port).to_string();
+                // 同一台手机已经通过 ADB 连着时，扫码报到/局域网直连不能再开第二条
+                // 会话——否则手机把同一台电脑算成两台，电脑也多出一台重复设备。
+                let already_via_adb = running.keys().any(|key| {
+                    if let Ok(addr) = key.parse::<SocketAddr>() {
+                        addr.ip() == peer.ip
+                    } else {
+                        adb_ip_cache
+                            .get(key)
+                            .is_some_and(|(_, ips)| ips.contains(&peer.ip))
+                    }
+                });
+                if already_via_adb {
+                    log::info(&format!(
+                        "扫码配对：{} 已通过 ADB 连接，跳过重复的局域网会话",
+                        peer.ip
+                    ));
+                } else if !running.contains_key(&key) {
+                    let mut qr_options = options.clone();
+                    qr_options.device = Some(key.clone());
+                    let qr_stop = Arc::clone(&stop);
+                    let qr_state = Arc::clone(&on_state);
+                    let session_key = key.clone();
+                    running.insert(
+                        key,
+                        (
+                            thread::spawn(move || {
+                                let sink: StateSink =
+                                    Arc::new(move |state| qr_state(&session_key, state));
+                                if !matches!(
+                                    run_qr_peer(peer, &qr_options, &qr_stop, &sink),
+                                    DiscoveryAttempt::Blocked
+                                ) {
+                                    sink(EngineState::Stopped);
+                                }
+                                false
+                            }),
+                            epoch,
+                        ),
+                    );
+                }
+            }
+        }
+
+        // 本轮的 adb 设备就绪状态（下面 LAN 回退判定要用）。
+        let mut adb_has_ready_device = false;
         let adb_now = Adb::detect(&options.adb_search_dir, options.adb_path.as_deref());
         if let Some(adb) = &adb_now {
             if let Ok(devices) = adb.list_devices() {
@@ -313,7 +424,14 @@ pub fn run_multi(
                     }
                     None => pin_notice = None,
                 }
+                // 这一轮 adb 是否真的交出了可用设备（不是“机器上有没有 adb.exe”）。
+                // 手机/电脑重启后无线调试断开、adb devices 为空时，adb.exe 仍可能在 PATH 里；
+                // 旧条件 `adb_now.is_none()` 会让多设备引擎永远不进入局域网发现。
+                adb_has_ready_device = !ready.is_empty();
                 for device in ready {
+                    if running.len() >= limit {
+                        break;
+                    }
                     let serial = device.serial.clone();
                     if running.contains_key(&serial) {
                         continue;
@@ -323,6 +441,37 @@ pub fn run_multi(
                     if !should_spawn(stop.load(Ordering::Relaxed), &mut blocked, &serial, epoch) {
                         continue;
                     }
+                    // 同一台手机可能同时通过 Wi-Fi 局域网（扫码/广播）和无线 ADB 出现。
+                    // 用设备自己的非回环 IP 对照正在运行的 LAN 会话键 `ip:port`；
+                    // 命中就跳过 ADB 会话，避免重复通道和“手机显示连了 2 台电脑”。
+                    let now = Instant::now();
+                    let ips = match adb_ip_cache.get(&serial) {
+                        Some((queried_at, ips))
+                            if now.duration_since(*queried_at) < Duration::from_secs(5) =>
+                        {
+                            ips.clone()
+                        }
+                        _ => {
+                            let ips = adb.device_ips(&serial);
+                            adb_ip_cache.insert(serial.clone(), (now, ips.clone()));
+                            ips
+                        }
+                    };
+                    let already_on_lan = running.keys().any(|key| {
+                        key.parse::<SocketAddr>()
+                            .ok()
+                            .is_some_and(|addr| ips.contains(&addr.ip()))
+                    });
+                    if already_on_lan {
+                        if duplicate_adb_logged.insert(serial.clone()) {
+                            log::info(&format!(
+                                "同一台手机已通过局域网连接，跳过重复的 ADB 设备 {}",
+                                serial
+                            ));
+                        }
+                        continue;
+                    }
+                    duplicate_adb_logged.remove(&serial);
                     let mut per_device = options.clone();
                     per_device.device = Some(serial.clone());
                     // 每台手机一个独立的本机转发端口（从 5750 起），否则互相覆盖。
@@ -333,8 +482,7 @@ pub fn run_multi(
                     let sink = {
                         let on_state = Arc::clone(&on_state);
                         let serial = serial.clone();
-                        Arc::new(move |state: EngineState| on_state(&serial, state))
-                            as StateSink
+                        Arc::new(move |state: EngineState| on_state(&serial, state)) as StateSink
                     };
                     if spawned.contains(&serial) {
                         // 线程掉了又起来（设备在 adb 列表里闪、上一次 pick 失败等）：
@@ -346,7 +494,11 @@ pub fn run_multi(
                         ));
                     } else {
                         spawned.insert(serial.clone());
-                        log::info(&format!("{} {}", tr("开始连接设备", "connecting device"), serial));
+                        log::info(&format!(
+                            "{} {}",
+                            tr("开始连接设备", "connecting device"),
+                            serial
+                        ));
                     }
                     running.insert(
                         serial,
@@ -363,37 +515,48 @@ pub fn run_multi(
             }
         }
 
-        // 网络会话：adb 这条路完全用不上的时候，得有人消费「局域网发现」和
-        // 「扫码报到」进来的直连地址 —— 否则广播被掐的网络里扫码报到成功，电脑却不动。
-        // 只在**一条设备会话都没有**时起，避免和正常的 USB 会话重复连同一台手机。
+        // 普通 LAN 发现只在没有 adb 会话时回退；扫码队列始终由上面的监督者优先分派。
+        // 关键：回退看的是“这一轮有没有就绪的 adb 设备”，不是“adb.exe 是否存在”。
+        // 用户重启手机/电脑后无线调试断开，adb.exe 仍在 PATH 里但 adb devices 为空；
+        // 旧实现要求 adb_now.is_none()，结果 PC 既不连 adb，也永远不监听局域网广播。
         let manual_pending = manual_peers_pending();
         if manual_pending {
             lan_gave_up = false;
         }
-        if running.is_empty() && (adb_now.is_none() || manual_pending) && !lan_gave_up {
+        let adb_present = adb_now.is_some();
+        let adb_pinned = options
+            .device
+            .as_deref()
+            .is_some_and(|serial| !serial.trim().is_empty());
+        if should_start_lan_discovery(
+            running.len(),
+            adb_present,
+            adb_has_ready_device,
+            adb_pinned,
+            manual_pending,
+            lan_gave_up,
+        ) {
             if !spawned.contains(LAN_SESSION) {
                 spawned.insert(LAN_SESSION.to_string());
-                log::info(tr(
-                    "没有可用的 adb 设备，改用局域网（广播 + 扫码报到）",
-                    "no adb device, using LAN (discovery + QR report)",
-                ));
+                if adb_present {
+                    log::info(tr(
+                        "没有可用的 adb 设备，改用局域网广播发现",
+                        "no ready adb device, using LAN discovery",
+                    ));
+                } else {
+                    log::info(tr(
+                        "没有可用的 adb，改用局域网广播发现",
+                        "no adb executable, using LAN discovery",
+                    ));
+                }
             }
-            let mut lan_options = options.clone();
-            lan_options.device = None;
-            // 网络会话手里也是 run_auto，也可能用到本机转发端口：一并记账，
-            // 免得之后起的设备会话把它正在用的号分走。只在一条设备会话都没有时才
-            // 走到这里，账本此时是空的 —— 所以它的号照旧是配置里那个，不变。
-            lan_options.local_port = ports.allocate(LAN_SESSION, lan_options.local_port);
+            let lan_options = options.clone();
             let stop_for_lan = Arc::clone(&stop);
-            // run_auto 要的是单设备 sink：把多设备那份包一层，设备名用 LAN_SESSION
-            let sink = {
-                let on_state = Arc::clone(&on_state);
-                Arc::new(move |state: EngineState| on_state(LAN_SESSION, state)) as StateSink
-            };
+            let lan_state = Arc::clone(&on_state);
             running.insert(
                 LAN_SESSION.to_string(),
                 (
-                    thread::spawn(move || run_auto(&lan_options, &stop_for_lan, &sink)),
+                    thread::spawn(move || run_multi_lan(&lan_options, &stop_for_lan, &lan_state)),
                     epoch,
                 ),
             );
@@ -423,7 +586,7 @@ pub fn run(options: EngineOptions, stop: Arc<AtomicBool>, on_state: StateSink) {
             false
         }
         ConnectMode::Ip(ip) => {
-            run_ip(ip, &options, &stop, &on_state);
+            run_ip(ip, &options, &stop, &on_state, None);
             false
         }
     };
@@ -514,7 +677,10 @@ fn refused_headline(err: &std::io::Error) -> &'static str {
             "the peer requires pairing but pairing is off here",
         )
     } else if crate::pairing::wire::is_unpaired_device(err) {
-        tr("本机开着配对，这台设备没配过", "pairing is on but this device is not paired")
+        tr(
+            "本机开着配对，这台设备没配过",
+            "pairing is on but this device is not paired",
+        )
     } else if crate::pairing::wire::is_user_cancelled(err) {
         tr("已取消配对", "pairing was cancelled")
     } else if crate::pairing::wire::is_peer_not_in_pairing(err) {
@@ -649,7 +815,10 @@ impl AdbCycle {
         if self.start_fails == 1 {
             log::warn(&format!(
                 "{} {} {}",
-                tr("无法启动手机端接收服务：", "cannot start the phone service:"),
+                tr(
+                    "无法启动手机端接收服务：",
+                    "cannot start the phone service:"
+                ),
                 component,
                 text.lines().next().unwrap_or("")
             ));
@@ -678,7 +847,10 @@ impl AdbCycle {
                     self.app_launch_fails += 1;
                     log::warn(&format!(
                         "{} {}",
-                        tr("在手机上打开 App 也失败了：", "cannot open the app on the phone:"),
+                        tr(
+                            "在手机上打开 App 也失败了：",
+                            "cannot open the app on the phone:"
+                        ),
                         reason
                     ));
                 }
@@ -709,7 +881,11 @@ impl AdbCycle {
                 // 下次连上又会带 fresh=true 去重启手机端服务，
                 // 两台设备同时在线时会互相把对方的服务顶掉，形成连接抖动。
                 if self.last_notice.as_deref() != Some(reason.as_str()) {
-                    let message = format!("{}（{}）", tr("等待手机连接", "waiting for a phone"), reason);
+                    let message = format!(
+                        "{}（{}）",
+                        tr("等待手机连接", "waiting for a phone"),
+                        reason
+                    );
                     log::info(&message);
                     on_state(EngineState::Waiting(message));
                     self.last_notice = Some(reason);
@@ -729,7 +905,10 @@ impl AdbCycle {
         self.last_notice = None;
         self.seen = true;
 
-        if !adb.forward(&device.serial, options.local_port, options.port).unwrap_or(false) {
+        if !adb
+            .forward(&device.serial, options.local_port, options.port)
+            .unwrap_or(false)
+        {
             let message = format!(
                 "{} {}",
                 tr("adb 端口转发失败", "adb port forward failed:"),
@@ -743,7 +922,11 @@ impl AdbCycle {
         let new_device = self.fresh_sent_for.as_deref() != Some(device.serial.as_str());
         if new_device {
             self.app_hint_shown = false;
-            log::info(&format!("{} {}", tr("检测到手机", "detected phone"), device.serial));
+            log::info(&format!(
+                "{} {}",
+                tr("检测到手机", "detected phone"),
+                device.serial
+            ));
             on_state(EngineState::Waiting(format!(
                 "{} {}",
                 tr("检测到手机", "detected phone"),
@@ -763,10 +946,13 @@ impl AdbCycle {
             // 只被动重连 —— 手机上一点「启动服务」，下面这个循环一秒内就接上。
             if !self.stop_notice_shown {
                 self.stop_notice_shown = true;
-                on_state(EngineState::Waiting(tr(
-                    "手机已断开，在手机上点「启动服务」后会自动连上",
-                    "the phone disconnected; tap Start on the phone to reconnect",
-                ).to_string()));
+                on_state(EngineState::Waiting(
+                    tr(
+                        "手机已断开，在手机上点「启动服务」后会自动连上",
+                        "the phone disconnected; tap Start on the phone to reconnect",
+                    )
+                    .to_string(),
+                ));
             }
         } else {
             // 这一轮还没连上过（刚点「开始接收」/ 刚插上线）：定期把手机端服务拉起来，
@@ -789,15 +975,22 @@ impl AdbCycle {
         let deadline = Instant::now() + Duration::from_millis(3000);
         let mut last_error: Option<String> = None;
         loop {
-            match Session::connect_with_local_port(
+            match Session::connect_with_local_port_device(
                 IpAddr::from([127, 0, 0, 1]),
                 options.port,
                 options.local_port,
                 &home_dir(options),
                 0,
+                Some(crate::ratelimit::device_limit(&device.serial)),
             ) {
                 Ok(mut session) => {
                     session.device = device.serial.clone();
+                    #[cfg(feature = "cpui-pilot")]
+                    {
+                        session.receive_observer = options.receive_observer.clone();
+                        session.send_observer = options.send_observer.clone();
+                        session.send_progress_observer = options.send_progress_observer.clone();
+                    }
                     // 通道数必须跟着真连上的那几条走（见 attach_channel_sink）
                     attach_channel_sink(&mut session, on_state);
                     self.connected_once = true;
@@ -807,7 +1000,7 @@ impl AdbCycle {
                     self.app_launch_fails = 0;
                     self.app_hint_shown = false;
                     report_connected(&session, on_state);
-                    let end = run_session(&mut session, options, stop);
+                    let end = run_session(&mut session, stop);
                     // 断开后立刻把界面切成「等手机点启动服务」：不能一直显示「已连接」，
                     // 那正是用户报的「手机点停止、电脑端毫无变化」。
                     let notice = match end {
@@ -966,6 +1159,33 @@ fn lan_fallback(pinned: bool, adb_device_visible: bool) -> LanFallback {
     }
 }
 
+/// 多设备监督者这一轮要不要起「局域网广播发现」会话。
+///
+/// 真机现场（2026-12-31）：手机与电脑重启后无线调试断开，`adb.exe` 仍在 PATH 里，
+/// `adb devices` 为空；旧实现把「adb 可执行文件存在」当成「adb 这条路可用」，
+/// `adb_now.is_none()` 永远为假，多设备引擎既不连 adb、也从不进入局域网广播发现，
+/// 日志里 0 次连接尝试，手机端只能干等。
+///
+/// 判据只看「这一轮有没有真的就绪的 adb 设备 / 会话」：
+///   * `running_sessions == 0`：没有正在跑的会话（含 LAN 会话本身，防重复起）；
+///   * `adb_has_ready_device == false`：这一轮 `adb devices` 没有可用设备（或命令失败）；
+///   * 用户没有在配置里钉死某个 ADB 串号（钉死时绝不去连广播里的别的手机）；
+///   * 没有待处理的扫码直连、没有因被拒而停手。
+fn should_start_lan_discovery(
+    running_sessions: usize,
+    adb_present: bool,
+    adb_has_ready_device: bool,
+    adb_pinned: bool,
+    manual_pending: bool,
+    lan_gave_up: bool,
+) -> bool {
+    running_sessions == 0
+        && !adb_has_ready_device
+        && !(adb_present && adb_pinned)
+        && !manual_pending
+        && !lan_gave_up
+}
+
 /// 返回 `true` = 对端**明确拒绝**了这台设备（PE 2/1/4/7、被吊销、没配对），
 /// 调用方（多设备监督者）据此**不再自动重连**它 —— 见 `BlockedDevices`。
 fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) -> bool {
@@ -1025,6 +1245,14 @@ fn run_auto(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSin
             }
         }
 
+        // A pinned ADB worker reports to one serial-keyed card. The multi-device
+        // supervisor alone dispatches QR connections under their actual LAN endpoints.
+        if options.pinned {
+            if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
+                break;
+            }
+            continue;
+        }
         let lan = lan_fallback(options.pinned, adb_device_visible);
         match try_discovery(&discovery, options, stop, on_state, &mut backoff, lan) {
             DiscoveryAttempt::Ran => {
@@ -1070,6 +1298,50 @@ fn run_discovery(options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &Sta
     }
 }
 
+// The supervisor slot is not a device identity; expose the actual peer endpoint.
+fn run_multi_lan(
+    options: &EngineOptions,
+    stop: &Arc<AtomicBool>,
+    on_state: &MultiStateSink,
+) -> bool {
+    let discovery = Discovery::shared(DISCOVERY_PORT);
+    let mut backoff = Backoff::new();
+    let mut previous = None::<String>;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(peer) = discovery.best() {
+            let key = SocketAddr::new(peer.ip, peer.port).to_string();
+            if previous.as_deref() != Some(&key) {
+                if let Some(old) = previous.replace(key.clone()) {
+                    on_state(&old, EngineState::Stopped);
+                }
+                let message = format!(
+                    "{} {}:{}（{}）",
+                    tr("局域网发现手机", "found phone on LAN"),
+                    peer.ip,
+                    peer.port,
+                    peer.name
+                );
+                on_state(&key, EngineState::Waiting(message));
+            }
+            let notify = Arc::clone(on_state);
+            let sink: StateSink = Arc::new(move |state| notify(&key, state));
+            match try_connect(peer.ip, peer.port, options, stop, &sink, &mut backoff, None) {
+                DiscoveryAttempt::Blocked => return true,
+                DiscoveryAttempt::Ran => {
+                    backoff.reset();
+                    sink(EngineState::Stopped);
+                    previous = None;
+                }
+                DiscoveryAttempt::NoPeer => {}
+            }
+        }
+        if !sleep_unless_stopped(stop, Duration::from_millis(800)) {
+            break;
+        }
+    }
+    false
+}
+
 /// 用发现的手机连一次的结果。
 ///
 /// 为什么要三种而不是 bool：被手机拒绝（没配对）和「这次没连上」对调用方的要求
@@ -1081,47 +1353,69 @@ enum DiscoveryAttempt {
     Blocked,
 }
 
-/// 扫码报到之后要直连的对端：(IP, 手机监听端口)。
-///
-/// 为什么要有这条通道：平时靠 UDP 广播发现手机，可公司/学校的无线网常常把广播
-/// 或组播掐掉（AP 隔离、多 VLAN），于是电脑永远「没发现手机」。扫码等于用户亲手
-/// 把地址递给电脑，最准；引擎每一轮先看这里，再走广播发现。
-static MANUAL_PEERS: OnceLock<Mutex<Vec<(IpAddr, u16)>>> = OnceLock::new();
+/// 一次扫码授权仅交给对应的一条直连，不影响其它连接的配对开关。
+struct ManualPeer {
+    ip: IpAddr,
+    port: u16,
+    secret: [u8; 32],
+    expires: Instant,
+}
 
-fn manual_peers() -> &'static Mutex<Vec<(IpAddr, u16)>> {
+static MANUAL_PEERS: OnceLock<Mutex<Vec<ManualPeer>>> = OnceLock::new();
+
+fn manual_peers() -> &'static Mutex<Vec<ManualPeer>> {
     MANUAL_PEERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// GUI 在扫码报到成功时调用（webserve 的 /qr 回调里）。
-pub fn push_manual_peer(ip: IpAddr, port: u16) {
+pub fn push_manual_peer(ip: IpAddr, port: u16, secret: [u8; 32], expires: Instant) {
     if let Ok(mut queue) = manual_peers().lock() {
-        if !queue.iter().any(|(qip, qport)| *qip == ip && *qport == port) {
-            // 注意这里写的是"加入队列"，不是"插到最前面"：实现是 push（FIFO）。
-            // 以前那句日志说"最前面"，和代码不一致，排查时会误以为它跳过了队首。
-            log::info(&format!("扫码配对：{}:{} 加入直连队列", ip, port));
-            queue.push((ip, port));
-        }
+        queue.retain(|q| (q.ip, q.port) != (ip, port) && Instant::now() < q.expires);
+        log::info(&format!("扫码配对：{}:{} 加入安全直连队列", ip, port));
+        queue.push(ManualPeer {
+            ip,
+            port,
+            secret,
+            expires,
+        });
     }
 }
 
-/// 队列里还有没被消费的直连地址吗。
-///
-/// 给多设备监督者用：扫码报到塞进来的地址只有"某个会话线程在跑"时才会被取走，
-/// 而监督者原本只在 adb 看得见设备时才起会话 —— 于是"adb 不可用 / 手机只走 Wi-Fi"
-/// 的时候，报到成功了却没人去连（实测：2026-12-05 04:17，电脑日志停在
-/// 「插到直连队列最前面」，之后再无下文）。
 pub fn manual_peers_pending() -> bool {
-    manual_peers().lock().map(|q| !q.is_empty()).unwrap_or(false)
+    manual_peers()
+        .lock()
+        .map(|mut q| {
+            q.retain(|peer| Instant::now() < peer.expires);
+            !q.is_empty()
+        })
+        .unwrap_or(false)
 }
 
-fn take_manual_peer() -> Option<(IpAddr, u16)> {
+fn take_manual_peer() -> Option<ManualPeer> {
     manual_peers().lock().ok().and_then(|mut q| {
-        if q.is_empty() {
-            None
-        } else {
-            Some(q.remove(0))
-        }
+        q.retain(|peer| Instant::now() < peer.expires);
+        (!q.is_empty()).then(|| q.remove(0))
     })
+}
+
+fn run_qr_peer(
+    peer: ManualPeer,
+    options: &EngineOptions,
+    stop: &Arc<AtomicBool>,
+    on_state: &StateSink,
+) -> DiscoveryAttempt {
+    if stop.load(Ordering::Relaxed) || Instant::now() >= peer.expires {
+        return DiscoveryAttempt::NoPeer;
+    }
+    log::info(&format!("扫码：尝试安全连接 {}:{}", peer.ip, peer.port));
+    try_connect(
+        peer.ip,
+        peer.port,
+        options,
+        stop,
+        on_state,
+        &mut Backoff::default(),
+        Some(&peer.secret),
+    )
 }
 
 fn try_discovery(
@@ -1133,9 +1427,20 @@ fn try_discovery(
     lan: LanFallback,
 ) -> DiscoveryAttempt {
     // 扫码报到过的先连：它比广播更可信，也免得广播被掐时一直「没发现手机」
-    if let Some((ip, port)) = take_manual_peer() {
-        log::info(&format!("{} {}:{}（扫码）", tr("直接连接", "connecting to"), ip, port));
-        return try_connect(ip, port, options, stop, on_state, backoff);
+    if let Some(ManualPeer {
+        ip,
+        port,
+        secret,
+        expires: _,
+    }) = take_manual_peer()
+    {
+        log::info(&format!(
+            "{} {}:{}（扫码）",
+            tr("直接连接", "connecting to"),
+            ip,
+            port
+        ));
+        return try_connect(ip, port, options, stop, on_state, backoff, Some(&secret));
     }
     // 已绑定设备、且 adb 那条路通着：这条线程不该因为「广播里谁最近」去连别的手机
     // （那不是它负责的设备，而且会把这条线程卡进对方的会话里，见 LanFallback）。
@@ -1154,7 +1459,7 @@ fn try_discovery(
     );
     log::debug(&message);
     on_state(EngineState::Waiting(message));
-    try_connect(peer.ip, peer.port, options, stop, on_state, backoff)
+    try_connect(peer.ip, peer.port, options, stop, on_state, backoff, None)
 }
 
 /// 连一台已知地址的手机，连上就一直跑到会话结束（和广播发现那条路完全同一套）。
@@ -1165,21 +1470,64 @@ fn try_connect(
     stop: &Arc<AtomicBool>,
     on_state: &StateSink,
     backoff: &mut Backoff,
+    qr_secret: Option<&[u8; 32]>,
 ) -> DiscoveryAttempt {
-    match Session::connect(ip, port, &home_dir(options), 0) {
+    let key = SocketAddr::new(ip, port).to_string();
+    let limit = crate::ratelimit::device_limit(&key);
+    let connection = match qr_secret {
+        Some(secret) => {
+            Session::connect_qr_device(ip, port, &home_dir(options), secret, Some(limit))
+        }
+        None => Session::connect_with_device(ip, port, &home_dir(options), 0, limit),
+    };
+    match connection {
         Ok(mut session) => {
+            session.device = key;
+            #[cfg(feature = "cpui-pilot")]
+            {
+                session.receive_observer = options.receive_observer.clone();
+                session.send_observer = options.send_observer.clone();
+                session.send_progress_observer = options.send_progress_observer.clone();
+            }
             attach_channel_sink(&mut session, on_state);
             report_connected(&session, on_state);
-            let end = run_session(&mut session, options, stop);
-            if matches!(end, SessionEnd::Shutdown) {
-                on_state(EngineState::Waiting(tr(
-                    "手机端已停止服务，在手机上点「启动服务」后会自动连上",
-                    "the phone stopped the server; tap Start on the phone to reconnect",
-                ).to_string()));
+            let end = run_session(&mut session, stop);
+            match end {
+                SessionEnd::Shutdown => on_state(EngineState::Waiting(
+                    tr(
+                        "手机端已停止服务，在手机上点「启动服务」后会自动连上",
+                        "the phone stopped the server; tap Start on the phone to reconnect",
+                    )
+                    .to_string(),
+                )),
+                // 局域网/扫码直连断开（例如手机传输入中切换网络）：不能把界面留在
+                // “已连接/正在传输”。改成等待状态，让进度窗退出、界面显示可重试提示；
+                // 旧的死会话已经被 session 的超时收尾释放，不会占着同一个地址阻止重连。
+                SessionEnd::Disconnected(_) => on_state(EngineState::Waiting(
+                    if qr_secret.is_some() {
+                        tr(
+                            "手机已断开；切网后请确认手机和电脑在同一网络，再重新扫码连接",
+                            "the phone disconnected; on the new network scan the pairing code again to retry",
+                        )
+                    } else {
+                        tr(
+                            "手机已断开；切网后请确认手机和电脑在同一网络再重试",
+                            "the phone disconnected; connect both devices to the same network and retry",
+                        )
+                    }
+                    .to_string(),
+                )),
+                SessionEnd::Stopped => {}
             }
             DiscoveryAttempt::Ran
         }
         Err(e) => {
+            if qr_secret.is_some() {
+                let message = format!("扫码连接失败，请重新出码扫码：{e}");
+                log::warn(&message);
+                on_state(EngineState::Blocked(message));
+                return DiscoveryAttempt::Blocked;
+            }
             if is_permanent_refusal(&e) {
                 log::warn(&format!("{} {}: {}", refused_headline(&e), ip, e));
                 on_state(EngineState::Blocked(blocked_message(&e)));
@@ -1198,21 +1546,57 @@ fn try_connect(
     }
 }
 
-fn run_ip(ip: IpAddr, options: &EngineOptions, stop: &Arc<AtomicBool>, on_state: &StateSink) {
+fn run_ip(
+    ip: IpAddr,
+    options: &EngineOptions,
+    stop: &Arc<AtomicBool>,
+    on_state: &StateSink,
+    multi_state: Option<&MultiStateSink>,
+) {
     log::info(&format!(
         "{} {}:{}",
         tr("直接连接", "connecting to"),
         ip,
         options.port
     ));
-    on_state(EngineState::Waiting(format!("{} {}:{}", tr("连接", "connecting"), ip, options.port)));
+    on_state(EngineState::Waiting(format!(
+        "{} {}:{}",
+        tr("连接", "connecting"),
+        ip,
+        options.port
+    )));
     let mut last_warn = Instant::now() - Duration::from_secs(60);
     while !stop.load(Ordering::Relaxed) {
-        match Session::connect(ip, options.port, &home_dir(options), 0) {
+        if let Some(peer) = take_manual_peer() {
+            if let Some(notify) = multi_state {
+                let key = SocketAddr::new(peer.ip, peer.port).to_string();
+                let notify = Arc::clone(notify);
+                let sink: StateSink = Arc::new(move |state| notify(&key, state));
+                if !matches!(
+                    run_qr_peer(peer, options, stop, &sink),
+                    DiscoveryAttempt::Blocked
+                ) {
+                    sink(EngineState::Stopped);
+                }
+            } else {
+                run_qr_peer(peer, options, stop, on_state);
+            }
+            continue;
+        }
+        let key = SocketAddr::new(ip, options.port).to_string();
+        let limit = crate::ratelimit::device_limit(&key);
+        match Session::connect_with_device(ip, options.port, &home_dir(options), 0, limit) {
             Ok(mut session) => {
+                session.device = key;
+                #[cfg(feature = "cpui-pilot")]
+                {
+                    session.receive_observer = options.receive_observer.clone();
+                    session.send_observer = options.send_observer.clone();
+                    session.send_progress_observer = options.send_progress_observer.clone();
+                }
                 attach_channel_sink(&mut session, on_state);
                 report_connected(&session, on_state);
-                if matches!(run_session(&mut session, options, stop), SessionEnd::Stopped) {
+                if matches!(run_session(&mut session, stop), SessionEnd::Stopped) {
                     break;
                 }
                 if !sleep_unless_stopped(stop, Duration::from_millis(500)) {
@@ -1321,7 +1705,7 @@ fn report_connected(session: &Session, on_state: &StateSink) {
 /// 「通道 1 / 通道 2 …」，进度条也归零。只在最后一个会话退出时才清。
 static ACTIVE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
-fn run_session(session: &mut Session, options: &EngineOptions, stop: &Arc<AtomicBool>) -> SessionEnd {
+fn run_session(session: &mut Session, stop: &Arc<AtomicBool>) -> SessionEnd {
     ACTIVE_SESSIONS.fetch_add(1, Ordering::SeqCst);
     // 进度按设备分开记：主界面每台设备那一行读的是 progress_for(串号)（gui_slint.rs 设备行），
     // 以前这里一律用 with_shared —— 它的键是固定的 "default"，
@@ -1330,9 +1714,10 @@ fn run_session(session: &mut Session, options: &EngineOptions, stop: &Arc<Atomic
     // 所以这里带上串号只是把「本设备」那份接到正确的键上，全局那份和界面大卡片不受影响。
     let receiver = {
         let dir = crate::webserve::current_dir();
-        match options.device.as_deref() {
-            Some(dev) if !dev.is_empty() => Arc::new(Receiver::with_device(dir, dev)),
-            _ => Arc::new(Receiver::with_shared(dir)),
+        if session.device.is_empty() {
+            Arc::new(Receiver::with_shared(dir))
+        } else {
+            Arc::new(Receiver::with_device(dir, &session.device))
         }
     };
     let end = session.run(&receiver, stop);
@@ -1373,7 +1758,11 @@ fn run_session(session: &mut Session, options: &EngineOptions, stop: &Arc<Atomic
             SessionEnd::Shutdown
         }
         SessionEnd::Disconnected(reason) => {
-            log::warn(&format!("{} {}", tr("连接已断开：", "disconnected:"), reason));
+            log::warn(&format!(
+                "{} {}",
+                tr("连接已断开：", "disconnected:"),
+                reason
+            ));
             SessionEnd::Disconnected(reason)
         }
         SessionEnd::Stopped => SessionEnd::Stopped,
@@ -1402,6 +1791,12 @@ pub fn options_from_config(
         adb_search_dir: adb_search_dir.to_path_buf(),
         local_port: config.port,
         pinned: false,
+        #[cfg(feature = "cpui-pilot")]
+        receive_observer: None,
+        #[cfg(feature = "cpui-pilot")]
+        send_observer: None,
+        #[cfg(feature = "cpui-pilot")]
+        send_progress_observer: None,
     }
 }
 
@@ -1422,18 +1817,15 @@ mod tests {
         assert!(!manual_peers_pending(), "起手队列应该是空的");
 
         let ip: IpAddr = "192.168.3.117".parse().unwrap();
-        push_manual_peer(ip, 5740);
+        push_manual_peer(ip, 5740, [42; 32], Instant::now() + Duration::from_secs(60));
         assert!(manual_peers_pending());
 
         // 同一台手机重复报到（用户又扫了一次）不该在队列里堆两条
-        push_manual_peer(ip, 5740);
-        assert_eq!(
-            manual_peers().lock().unwrap().len(),
-            1,
-            "同一地址只留一条"
-        );
+        push_manual_peer(ip, 5740, [42; 32], Instant::now() + Duration::from_secs(60));
+        assert_eq!(manual_peers().lock().unwrap().len(), 1, "同一地址只留一条");
 
-        assert_eq!(take_manual_peer(), Some((ip, 5740)));
+        let peer = take_manual_peer().expect("pending QR peer");
+        assert_eq!((peer.ip, peer.port, peer.secret), (ip, 5740, [42; 32]));
         assert!(!manual_peers_pending(), "取走之后不该还说有待处理");
     }
 
@@ -1601,7 +1993,9 @@ mod tests {
             std::io::ErrorKind::InvalidData,
             crate::pairing::wire::protocol_version_mismatch_message(319, 309),
         );
-        assert!(crate::pairing::wire::is_protocol_version_mismatch(&mismatch));
+        assert!(crate::pairing::wire::is_protocol_version_mismatch(
+            &mismatch
+        ));
         assert!(
             !is_permanent_refusal(&mismatch),
             "版本不符被当成了永久拒绝（会按串号拉黑，换完 APK 也要重启）：{mismatch}"
@@ -1661,7 +2055,8 @@ mod tests {
         // `gives_up_after_handshake_fails` 只在"本端开着配对"时才有这一说
         crate::pairing::set_enabled_for_test(true);
 
-        let pairing_off = crate::pairing::wire::pairing_unavailable_error(Mode::RequestPairing, false);
+        let pairing_off =
+            crate::pairing::wire::pairing_unavailable_error(Mode::RequestPairing, false);
         for fails in [HANDSHAKE_FAIL_LIMIT, HANDSHAKE_FAIL_LIMIT + 10] {
             assert!(
                 !gives_up_after_handshake_fails(fails, &pairing_off),
@@ -1707,6 +2102,46 @@ mod tests {
         assert_eq!(lan_fallback(false, false), LanFallback::Full);
     }
 
+    /// 回归（2026-12-31 真机）：adb.exe 存在但 `adb devices` 为空（手机/电脑重启后
+    /// 无线调试断开）时，多设备监督者必须进入局域网广播发现，不能因为
+    /// `adb_now.is_some()` 就永远沉默。
+    #[test]
+    fn lan_discovery_starts_when_adb_exists_but_has_no_ready_device() {
+        // 现场条件：adb 可执行文件在 PATH 里，设备列表为空 → 必须走 LAN 广播发现
+        assert!(
+            should_start_lan_discovery(0, true, false, false, false, false),
+            "adb.exe 存在但没有就绪设备时没有启动局域网发现（真机日志 0 次连接尝试的根因）"
+        );
+        // 对照：机器上根本没有 adb → 照旧走 LAN
+        assert!(should_start_lan_discovery(
+            0, false, false, false, false, false
+        ));
+        // 已有会话（USB / 扫码 / LAN 自己）→ 不重复起
+        assert!(!should_start_lan_discovery(
+            1, true, false, false, false, false
+        ));
+        // 这一轮真有就绪 adb 设备 → 优先 adb，不起 LAN
+        assert!(!should_start_lan_discovery(
+            0, true, true, false, false, false
+        ));
+        // 有台账待扫码直连 → 由扫码队列处理
+        assert!(!should_start_lan_discovery(
+            0, true, false, false, true, false
+        ));
+        // 网络会话已被对端明确拒绝并停手 → 不重开
+        assert!(!should_start_lan_discovery(
+            0, true, false, false, false, true
+        ));
+        // 配置钉死 ADB 串号且 adb 存在 → 不许去连广播里的别的手机
+        assert!(!should_start_lan_discovery(
+            0, true, false, true, false, false
+        ));
+        // 没有 adb 可执行文件时，钉死的 ADB 串号不拦 LAN（与旧行为一致）
+        assert!(should_start_lan_discovery(
+            0, false, false, true, false, false
+        ));
+    }
+
     /// 线程结束之后监督者要不要重新拉起：这张真值表就是这一轮的验收条件。
     ///
     ///   * transient（对端现在没开配对 = ConnectionAborted、连接被掐、超时）→ **重起**，
@@ -1745,7 +2180,10 @@ mod tests {
         );
         let mut ledger = BlockedDevices::default();
         for round in 0..25 {
-            assert!(!finish(&mut ledger, PAD, 7, &transient), "transient 被当成了永久拒绝");
+            assert!(
+                !finish(&mut ledger, PAD, 7, &transient),
+                "transient 被当成了永久拒绝"
+            );
             assert!(
                 should_spawn(false, &mut ledger, PAD, 7),
                 "第 {} 轮扫描没给这台起线程：transient 失败之后监督者必须照既有退避重新拉起",
@@ -1822,7 +2260,10 @@ mod tests {
 
         // ③ 正常停止接收：谁都不许被自动拉起来（transient 也不行）
         let mut ledger = BlockedDevices::default();
-        assert!(!should_spawn(true, &mut ledger, PAD, 7), "停止接收之后还在自动重拉");
+        assert!(
+            !should_spawn(true, &mut ledger, PAD, 7),
+            "停止接收之后还在自动重拉"
+        );
         assert!(
             !should_spawn(true, &mut ledger, PAD, 8),
             "停止接收之后还在自动重拉（配对序号变了也一样）"
@@ -1909,5 +2350,142 @@ mod tests {
             "平板重连时 5750 已经归手机了，不能把它抢回来"
         );
         assert_eq!(ledger.port_of("phone"), Some(5750));
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn cpui_options_default_without_observer_and_cloned_options_share_generation_publisher() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut options = options_from_config(
+            &crate::config::Config::default(),
+            ConnectMode::Ip(ip),
+            Path::new("C:/hfx-isolated/bin"),
+        );
+        assert!(
+            options.receive_observer.is_none(),
+            "default engine options never observe"
+        );
+
+        let generation = 17;
+        let (publisher, mut subscription) = crate::receive_terminal::channel(generation, 4);
+        options.receive_observer = Some(publisher);
+        let cloned_for_device = options.clone();
+        assert!(format!("{cloned_for_device:?}").contains("<receive-terminal-publisher>"));
+        let receipt = cloned_for_device
+            .receive_observer
+            .as_ref()
+            .expect("cloned per-device options retain the same publisher")
+            .begin("192.0.2.10:5740")
+            .expect("original subscription is alive");
+        receipt.finish(crate::receive_terminal::Outcome::Completed);
+        let batch = subscription.drain();
+        assert!(!batch.loss);
+        assert_eq!(batch.generation, generation);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].device, "192.0.2.10:5740");
+        assert!(matches!(
+            batch.events[1].kind,
+            crate::receive_terminal::Kind::Finished(crate::receive_terminal::Outcome::Completed)
+        ));
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn cpui_send_observer_defaults_none_is_redacted_and_clones_share_generation_publisher() {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut options = options_from_config(
+            &crate::config::Config::default(),
+            ConnectMode::Ip(ip),
+            Path::new("C:/hfx-isolated/bin"),
+        );
+        assert!(
+            options.send_observer.is_none(),
+            "default engine options never observe sends"
+        );
+        assert!(
+            format!("{options:?}").contains("send_observer: None"),
+            "default options expose no send observer"
+        );
+
+        let generation = 23;
+        let (publisher, mut subscription) = crate::send_terminal::channel(generation, 4);
+        options.send_observer = Some(publisher);
+        let cloned_for_device = options.clone();
+        let rendered = format!("{cloned_for_device:?}");
+        assert!(rendered.contains("<send-terminal-publisher>"));
+        assert!(!rendered.contains("send_terminal::channel"));
+        assert!(cloned_for_device.receive_observer.is_none());
+        let receipt = cloned_for_device
+            .send_observer
+            .as_ref()
+            .expect("cloned per-device options retain the same send publisher")
+            .begin("USB-SEND-KEY")
+            .expect("original subscription is alive");
+        receipt.finish(crate::send_terminal::Outcome::LocalFailure);
+        let batch = subscription.drain();
+        assert!(!batch.loss);
+        assert_eq!(batch.generation, generation);
+        assert_eq!(batch.events.len(), 2);
+        assert_eq!(batch.events[0].operation, 1);
+        assert_eq!(batch.events[0].device, "USB-SEND-KEY");
+        assert_eq!(batch.events[0].sequence, 1);
+        assert_eq!(batch.events[1].sequence, 2);
+        assert!(matches!(
+            batch.events[1].kind,
+            crate::send_terminal::Kind::Finished(crate::send_terminal::Outcome::LocalFailure)
+        ));
+        assert!(batch.events.iter().all(|event| event.kind
+            != crate::send_terminal::Kind::Finished(crate::send_terminal::Outcome::Verified)));
+    }
+
+    #[cfg(feature = "cpui-pilot")]
+    #[test]
+    fn cpui_send_progress_observer_defaults_none_is_redacted_and_clones_share_generation_publisher()
+    {
+        let ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut options = options_from_config(
+            &crate::config::Config::default(),
+            ConnectMode::Ip(ip),
+            Path::new("C:/hfx-isolated/bin"),
+        );
+        assert!(options.send_progress_observer.is_none());
+        assert!(format!("{options:?}").contains("send_progress_observer: None"));
+        let generation = 24;
+        let (publisher, mut subscription) = crate::send_progress::channel(generation, 8);
+        options.send_progress_observer = Some(publisher);
+        let cloned_for_device = options.clone();
+        let rendered = format!("{cloned_for_device:?}");
+        assert!(rendered.contains("<send-progress-publisher>"));
+        assert!(cloned_for_device.send_observer.is_none());
+        let guard = cloned_for_device
+            .send_progress_observer
+            .as_ref()
+            .expect("cloned per-device options retain publisher")
+            .begin_round(
+                1,
+                "USB-PROGRESS-KEY",
+                crate::send_progress::RoundPlan {
+                    planned_files: 1,
+                    planned_bytes: 10,
+                    resumed_bytes: 0,
+                    channels: vec!["USB_ADB".to_owned()],
+                    source_paths: Vec::new(),
+                },
+            )
+            .expect("original subscription is alive");
+        guard.reporter().record_written(0, "a.bin", 10, 4);
+        drop(guard);
+        let batch = subscription.drain();
+        assert!(!batch.loss);
+        assert_eq!(batch.generation, generation);
+        assert_eq!(batch.events.len(), 3);
+        assert!(batch
+            .events
+            .iter()
+            .all(|event| event.device == "USB-PROGRESS-KEY"));
+        assert!(batch
+            .events
+            .iter()
+            .all(|event| event.generation == generation));
     }
 }

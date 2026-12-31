@@ -125,6 +125,24 @@ pub fn new_token() -> String {
         .collect()
 }
 
+/// 独立的 QR 认证密钥，不通过 HTTP 报到发送。
+pub fn new_pairing_secret() -> [u8; 32] {
+    let mut secret = [0; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut secret)
+        .expect("系统随机源不可用");
+    secret
+}
+
+pub fn secure_pair_url(host: std::net::Ipv4Addr, port: u16, token: &str, secret: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut url = pair_url(host, port, token);
+    url.push_str("&k=");
+    for byte in secret {
+        write!(url, "{byte:02x}").expect("写入字符串不会失败");
+    }
+    url
+}
+
 /// 拼出二维码里的连接串：`hfx://pair?h=<电脑IP>&p=<端口>&t=<令牌>`。
 ///
 /// 手机扫到它之后去 `http://h:p/qr?t=<令牌>` 报到，电脑再按报到的来源 IP 反向连手机。
@@ -144,17 +162,17 @@ pub struct PairTarget {
 pub fn parse_pair_url(text: &str) -> Result<PairTarget, String> {
     let rest = text
         .strip_prefix(PAIR_SCHEME)
-        .ok_or_else(|| format!("不是配对二维码：{text}"))?;
+        .ok_or("不是配对二维码")?;
     let query = rest
         .strip_prefix('?')
-        .ok_or_else(|| format!("配对串缺少参数：{text}"))?;
+        .ok_or("配对串缺少参数")?;
     let mut host = None;
     let mut port = None;
     let mut token = None;
     for pair in query.split('&') {
         let (key, value) = pair
             .split_once('=')
-            .ok_or_else(|| format!("参数格式不对：{pair}"))?;
+            .ok_or("参数格式不对")?;
         match key {
             "h" => {
                 host = Some(
@@ -178,7 +196,7 @@ pub fn parse_pair_url(text: &str) -> Result<PairTarget, String> {
     let port = port.ok_or("配对串缺少端口")?;
     let token = token.ok_or("配对串缺少令牌")?;
     if token.len() != TOKEN_LEN || !token.bytes().all(|b| TOKEN_ALPHABET.contains(&b)) {
-        return Err(format!("令牌不合法：{token}"));
+        return Err("令牌不合法".into());
     }
     Ok(PairTarget { host, port, token })
 }
@@ -329,6 +347,19 @@ mod tests {
         assert_eq!(grids.len(), 1, "应该正好认出一个二维码");
         let (_, content) = grids[0].decode().expect("解码失败");
         assert_eq!(content, text);
+    }
+
+    #[test]
+    fn secure_qr_payload_still_decodes() {
+        let text = secure_pair_url("192.168.255.254".parse().unwrap(), 65535, "CHR3UCTG", &[0xab; 32]);
+        assert!(text.ends_with(&format!("&k={}", "ab".repeat(32))));
+        let bitmap = render(&text, 6, QUIET_MODULES).unwrap();
+        let w = bitmap.width as usize;
+        let h = bitmap.height as usize;
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(w, h, |x, y| bitmap.rgba[(y * w + x) * 4]);
+        let grids = image.detect_grids();
+        assert_eq!(grids.len(), 1);
+        assert_eq!(grids[0].decode().unwrap().1, text);
     }
 
     /// 换底色之后，静区真的变成那个颜色，而且照样能扫出来。

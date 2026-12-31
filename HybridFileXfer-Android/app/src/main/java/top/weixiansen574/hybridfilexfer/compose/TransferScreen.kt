@@ -63,6 +63,7 @@ import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import top.weixiansen574.hybridfilexfer.R
 import top.weixiansen574.hybridfilexfer.core.bean.Directory
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo
@@ -347,10 +348,14 @@ internal fun TransferScreen(
                 xferPopupWaiting = false
                 GlobalTransferOverlay.reportSend(null)
                 // 取消和真中断要分开显示：取消是用户自己点的（或电脑端点的），别写成"传输中断"。
-                // 电脑端取消要说得清楚"未完成、可续传"——它是保留进度取消，电脑上的半截文件
-                // 和 .hfxpart 都留着，重新传同一个文件就是从断点接着传。
+                // 电脑端取消要按对端实际选择说清楚：
+                //   * 普通 CANCEL（电脑保留进度）：旧句「已传部分保留、可续传」；
+                //   * CANCEL_DISCARD（电脑未保留已收到部分）：新句「下次需重新发送、
+                //     手机原文件不受影响」。发件端只读通知选文案，绝不删除源文件。
                 message = when {
-                    server.isPeerCancelled() -> "已取消（未完成）：电脑端中断了传输，已传部分保留，可续传"
+                    server.isPeerCancelledWithDiscard() ->
+                        ctx.getString(R.string.share_peer_cancelled_discarded)
+                    server.isPeerCancelled() -> ctx.getString(R.string.share_peer_cancelled)
                     server.isTransferCancelled() -> "已取消传输"
                     else -> "传输中断"
                 }
@@ -368,6 +373,8 @@ internal fun TransferScreen(
         val fromLeft = job.fromLeft
         busy = true
         currentJob = job
+        // 新一批传输：清掉上一批“用户已关闭进度窗”的抑制，允许浮窗按正常规则显示。
+        top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.beginNewTransfer()
         statusText = if (move) "正在移动…" else "正在复制…"
         xferPopupSending = fromLeft
         xferPopupName = ""
@@ -393,9 +400,11 @@ internal fun TransferScreen(
                 }
                 // 取消时 sendFilesToRemote/Shelf 是正常返回的，靠这个标志区分
                 val cancelled = server.isTransferCancelled()
-                // 其中「电脑端点的取消」单独拿出来：它不是本机用户的操作，
-                // 文案要说清楚「未完成、可续传」，别让用户以为是自己误触
+                // 其中「电脑端点的取消」单独拿出来：它不是本机用户的操作。
+                // 普通 CANCEL 是保留进度（旧句可续传）；带 CANCEL_DISCARD 通知时
+                // 必须选不保留新句，不能伪称已传部分还能续传。
                 val peerCancelled = server.isPeerCancelled()
+                val peerCancelledWithDiscard = server.isPeerCancelledWithDiscard()
                 // 接收方向「不保留进度」：半截文件在本机，取消确认框选了不保留就在这儿删
                 // （对称的做法：发送方向是电脑端收到 CANCEL_DISCARD 后自己删）
                 if (cancelled && !fromLeft && discardReceived.getAndSet(false)) {
@@ -431,7 +440,9 @@ internal fun TransferScreen(
                     // 用户取消后这里以前无条件写"复制完成"，界面就弹「复制完成」——
                     // 实际文件只传了一半，用户还以为是电脑端的问题。
                     message = when {
-                        peerCancelled -> "已取消（未完成）：电脑端中断了传输，已传部分保留，可续传"
+                        peerCancelledWithDiscard ->
+                            ctx.getString(R.string.share_peer_cancelled_discarded)
+                        peerCancelled -> ctx.getString(R.string.share_peer_cancelled)
                         cancelled -> "已取消传输"
                         move -> "移动完成"
                         else -> "复制完成"
@@ -476,6 +487,7 @@ internal fun TransferScreen(
             // 关掉进度窗口 ≠ 不看进度：这一下把它重新打开，让用户看到「正在传」，
             // 排队的这几批挂在窗口下半部分的「任务队列」里
             xferPopup = true
+            top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.reopen()
             toast("已排队（前面还有 " + pendingJobs.size + " 批），这批传完接着发")
             return
         }
@@ -521,6 +533,8 @@ internal fun TransferScreen(
         cancelConfirm = false
         xferPopupPaused = false
         xferPopup = false
+        // 用户已取消这一轮：收尾完成前也别让后台悬浮窗再弹出来。
+        top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.dismissCurrentTransfer()
         if (xferPopupSending) {
             // 手机 → 电脑：半截文件在电脑上，交给电脑端在收尾时删
             runCatching { server.abortTransfer(!keep) }
@@ -1040,7 +1054,11 @@ internal fun TransferScreen(
                 xferLabel = server.displayName,
                 xferId = -1,
             ),
-            onDismiss = { xferPopup = false },
+            onDismiss = {
+                xferPopup = false
+                // 只收起进度弹窗，传输继续；记住用户已关闭，退后台后不得由全局悬浮窗重新弹出。
+                top.weixiansen574.hybridfilexfer.ProgressWindowPolicy.dismissCurrentTransfer()
+            },
             sending = xferPopupSending,
             // 排队的这几批画在面板下半部分；点行上的「取消」把它从队列里拿掉
             queue = queueRows,

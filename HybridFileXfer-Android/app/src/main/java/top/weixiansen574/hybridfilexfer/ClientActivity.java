@@ -284,11 +284,15 @@ public class ClientActivity extends AppCompatActivity implements ServiceConnecti
 
             @Override
             public void onIncomplete() {
-                // 电脑端主动中断 = 已取消（未完成），不是「传输异常、请返回重连」
+                // 电脑端主动中断 = 已取消（未完成），不是「传输异常、请返回重连」。
+                // 普通 CANCEL 保留旧句；带 CANCEL_DISCARD 通知时明确电脑端未保留、
+                // 下次需重新发送，手机原文件不受影响（只读通知，绝不删源文件）。
                 boolean peerCancelled = client != null && client.isPeerCancelled();
+                boolean peerDiscarded = client != null && client.isPeerCancelledWithDiscard();
+                int cancelText = peerDiscarded ? R.string.share_peer_cancelled_discarded
+                        : R.string.chuan_shu_bei_dian_nao_qu_xiao;
                 Toast.makeText(context,
-                        peerCancelled ? R.string.chuan_shu_bei_dian_nao_qu_xiao
-                                : R.string.chuan_shu_shi_fa_sheng_yi_chang,
+                        peerCancelled ? cancelText : R.string.chuan_shu_shi_fa_sheng_yi_chang,
                         Toast.LENGTH_LONG).show();
                 finish();
             }

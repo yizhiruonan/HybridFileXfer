@@ -140,7 +140,9 @@ impl BlockLedger {
     /// 最低位是这一字节里的第一块）。只有长度对得上的块才算完成。
     fn to_bits(&self) -> Vec<u8> {
         let mut bits = vec![0u8; (self.blocks() + 7) / 8];
-        for (index, (written, expected)) in self.written.iter().zip(self.expected.iter()).enumerate() {
+        for (index, (written, expected)) in
+            self.written.iter().zip(self.expected.iter()).enumerate()
+        {
             if written == expected {
                 bits[index / 8] |= 1u8 << (index % 8);
             }
@@ -274,6 +276,24 @@ pub struct XferSeg {
 /// 不会被本轮新收到的块挤成碎条。u8::MAX 已经表示「归属未知」，所以取它前一个。
 pub const OWNER_RESUMED: u8 = u8::MAX - 1;
 
+/// 一个真实属主按职责区间累计的只读快照。
+///
+/// 口径与 `segments()` 的步骤①完全一致：原始 `owners[]` runs → 未知空档按
+/// 左邻（无左邻时右邻）补全 → 压相邻同 owner；但**在**步骤②把相邻已完成
+/// 不同 owner 合并成混合 `u8::MAX` 之前按 owner 汇总。因此：
+/// `total_*` = 该 owner 负责的连续区间并集（可多段不相邻）的全部块/字节；
+/// `done_*` = 这些职责区间中完成位图已置位的块/字节。
+/// 末块按它对文件的实际字节数计。`OWNER_RESUMED`(254) 保留为独立属主；
+/// `u8::MAX`(255) 不属于任何真实 owner，不会出现在条目里。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnerBlockProgress {
+    pub owner: u8,
+    pub total_blocks: u64,
+    pub done_blocks: u64,
+    pub total_bytes: u64,
+    pub done_bytes: u64,
+}
+
 /// 一个文件（一次发送 / 接收）的进度：块位图 + 每块是哪条通道做的。
 ///
 /// 多文件并发时每个文件一份，互不干扰；段数由"相邻块的通道归属"还原。
@@ -325,29 +345,17 @@ impl FileProgress {
     const MAX_SEGMENTS: usize = 24;
     const MAX_RUNS: usize = 512;
 
-    /// 进度条上的分段：**和手机端 `BlockProgress.segments()` 是同一套算法**。
+    /// 步骤①（`segments()` 与 `owner_block_progress()` 共用的唯一实现）：
+    /// 按原始 `owners[]` 切 run，未知空档按左邻补全（无左邻时给右邻），
+    /// 再把补完后相邻的同 owner run 压回一段。返回 (块空间总数, 职责 runs)。
     ///
-    /// 这里曾经按文件位置均分成 10 截（`XFER_SLICES`），那只是为了让条子「看起来像 IDM」，
-    /// 段边界和手机端那条根本对不上 —— 用户要的是两边**同一条**进度条：手机怎么切，电脑就怎么切。
-    /// 所以下面的算法照抄 Java 版 `BlockProgress.segmentsLocked()`，一步一步对着来：
-    ///
-    /// ① 整条块空间按属主切区间，属主一变就是一条边界。未完成的块属主未知（`u8::MAX`），
-    ///    它们自己成段 —— 这一条很关键：只扫「已完成」的块会让最后一段一路吃到文件末尾，
-    ///    正在传的那几块没有自己的段，切分线就没了；
-    ///    随后再按左右邻居把「未知」的空档补上（见下面的 ①-补）：手机端连还没发的块都
-    ///    知道归谁，电脑端只有收到的才知道，不补就会把一条通道的区间拆成两截，两边条子对不上；
-    /// ② 相邻两段**都填满**才拼成一条（IDM 的「传完就拼成整条」）。左边满了就吞掉右边
-    ///    还在传的段，会出现「还剩几条通道在传、切分线却全没了」；
-    /// ③ 段数超过 {@link MAX_SEGMENTS} 时合并**最短**的那段，不是整条并成一根；
-    /// ④ 每段的填充 = 段内已完成块 / 段总块，只从左边填（和主进度条同一套口径）。
-    fn segments(&self) -> Vec<XferSeg> {
+    /// 这里**不做**步骤②的「相邻 full 不同 owner 合并成混合段」，也不做
+    /// MAX_SEGMENTS/MAX_RUNS 兜底；那些属于进度条的呈现策略，不是真实职责。
+    fn responsibility_runs(&self) -> Option<(usize, Vec<(usize, usize, u8)>)> {
         let total = self.blocks.blocks().max(self.owners.len());
         if total == 0 {
-            return Vec::new();
+            return None;
         }
-        let filled_in = |start: usize, end: usize| -> usize {
-            (start..end).filter(|&b| self.blocks.is_done(b)).count()
-        };
 
         // ① 属主 run
         let mut runs: Vec<(usize, usize, u8)> = Vec::new();
@@ -381,7 +389,11 @@ impl FileProgress {
                 filled_runs.push((s, e, own));
                 continue;
             }
-            let prev_known = runs[..idx].iter().rev().find(|r| r.2 != u8::MAX).map(|r| r.2);
+            let prev_known = runs[..idx]
+                .iter()
+                .rev()
+                .find(|r| r.2 != u8::MAX)
+                .map(|r| r.2);
             let next_known = runs[idx + 1..].iter().find(|r| r.2 != u8::MAX).map(|r| r.2);
             // 空档**整段给左边那条通道**，不是两边各一半。
             //
@@ -404,6 +416,31 @@ impl FileProgress {
                 _ => runs.push((s, e, own)),
             }
         }
+        Some((total, runs))
+    }
+
+    /// 进度条上的分段：**和手机端 `BlockProgress.segments()` 是同一套算法**。
+    ///
+    /// 这里曾经按文件位置均分成 10 截（`XFER_SLICES`），那只是为了让条子「看起来像 IDM」，
+    /// 段边界和手机端那条根本对不上 —— 用户要的是两边**同一条**进度条：手机怎么切，电脑就怎么切。
+    /// 所以下面的算法照抄 Java 版 `BlockProgress.segmentsLocked()`，一步一步对着来：
+    ///
+    /// ① 整条块空间按属主切区间，属主一变就是一条边界。未完成的块属主未知（`u8::MAX`），
+    ///    它们自己成段 —— 这一条很关键：只扫「已完成」的块会让最后一段一路吃到文件末尾，
+    ///    正在传的那几块没有自己的段，切分线就没了；
+    ///    随后再按左右邻居把「未知」的空档补上（见 `responsibility_runs`）：手机端连还没发的块都
+    ///    知道归谁，电脑端只有收到的才知道，不补就会把一条通道的区间拆成两截，两边条子对不上；
+    /// ② 相邻两段**都填满**才拼成一条（IDM 的「传完就拼成整条」）。左边满了就吞掉右边
+    ///    还在传的段，会出现「还剩几条通道在传、切分线却全没了」；
+    /// ③ 段数超过 {@link MAX_SEGMENTS} 时合并**最短**的那段，不是整条并成一根；
+    /// ④ 每段的填充 = 段内已完成块 / 段总块，只从左边填（和主进度条同一套口径）。
+    fn segments(&self) -> Vec<XferSeg> {
+        let Some((total, runs)) = self.responsibility_runs() else {
+            return Vec::new();
+        };
+        let filled_in = |start: usize, end: usize| -> usize {
+            (start..end).filter(|&b| self.blocks.is_done(b)).count()
+        };
         if runs.len() > Self::MAX_RUNS {
             // 每块都换通道（旧电脑端按块轮询）：画出来全是碎条，退回整条
             let done = self.blocks.count() as f32;
@@ -468,6 +505,62 @@ impl FileProgress {
                     owner: if owner < 0 { u8::MAX } else { owner as u8 },
                 }
             })
+            .collect()
+    }
+
+    /// 只读 additive：按**补全后的职责区间**逐真实 owner 累计（供明细统计）。
+    ///
+    /// 复用 `segments()` 的步骤①：原始 `owners[]` runs → 未知空档按邻居补全
+    /// → 压相邻同 owner；**在**步骤②把相邻已完成的不同 owner 合并成 `u8::MAX`
+    /// 混合段之前停下。因此通道完成后即使进度条已把它并进混合段，它真实负责
+    /// 的多个不相邻区间仍全部累计在自己的 owner 下；已分配未收的尾块算在职责
+    /// 容量里但不算完成。`OWNER_RESUMED`(254) 保留为独立属主；`u8::MAX`(255)
+    /// 只出现在完全无已知邻居的未归属区间，不计入任何真实 owner、不摊派。
+    ///
+    /// 每个职责块按它对文件实际贡献的字节计一次：普通块 `BLOCK_SIZE`，末块
+    /// 只计 `total - index * BLOCK_SIZE`。条目按 owner 数值升序；当没有任何
+    /// 真实 owner 的职责区间，或 `MAX_RUNS` 碎条兜底生效（此时没有可归属的
+    /// 逐通道职责）时返回空表。不修改任何状态，也不改变 `segments()` 输出。
+    pub fn owner_block_progress(&self) -> Vec<OwnerBlockProgress> {
+        let file_blocks = self.blocks.blocks();
+        if file_blocks == 0 || self.total == 0 {
+            return Vec::new();
+        }
+        let Some((_space, runs)) = self.responsibility_runs() else {
+            return Vec::new();
+        };
+        if runs.len() > Self::MAX_RUNS {
+            // 旧电脑端每块换通道：segments() 退回整条 255，明细也没有可信的
+            // 逐通道职责区间，诚实地留空而不是把碎块硬凑给某个 owner。
+            return Vec::new();
+        }
+        let mut per_owner: [OwnerBlockProgress; 256] =
+            std::array::from_fn(|owner| OwnerBlockProgress {
+                owner: owner as u8,
+                ..OwnerBlockProgress::default()
+            });
+        for &(start, end, owner) in &runs {
+            if owner == u8::MAX {
+                continue;
+            }
+            let slot = &mut per_owner[owner as usize];
+            for index in start..end.min(file_blocks) {
+                let block_bytes = if index + 1 == file_blocks {
+                    self.total.saturating_sub(index as u64 * BLOCK_SIZE)
+                } else {
+                    BLOCK_SIZE
+                };
+                slot.total_blocks = slot.total_blocks.saturating_add(1);
+                slot.total_bytes = slot.total_bytes.saturating_add(block_bytes);
+                if self.blocks.is_done(index) {
+                    slot.done_blocks = slot.done_blocks.saturating_add(1);
+                    slot.done_bytes = slot.done_bytes.saturating_add(block_bytes);
+                }
+            }
+        }
+        per_owner
+            .into_iter()
+            .filter(|entry| entry.owner != u8::MAX && entry.total_blocks > 0)
             .collect()
     }
 }
@@ -568,7 +661,10 @@ impl ProgressState {
         }
         // 每个文件已完成多少字节（没开始过的文件不在表里 = 0）
         let done: HashMap<String, u64> = match self.files.lock() {
-            Ok(files) => files.iter().map(|(k, v)| (k.clone(), v.done_bytes())).collect(),
+            Ok(files) => files
+                .iter()
+                .map(|(k, v)| (k.clone(), v.done_bytes()))
+                .collect(),
             Err(_) => HashMap::new(),
         };
         for (path, total) in &plan {
@@ -616,7 +712,12 @@ impl ProgressState {
                 entry.mark_resumed(total, bits);
                 let done = entry.done_bytes();
                 let total_now = entry.total.max(total);
-                (is_new, done.saturating_sub(before), done.min(total_now), total_now)
+                (
+                    is_new,
+                    done.saturating_sub(before),
+                    done.min(total_now),
+                    total_now,
+                )
             }
             Err(_) => return 0,
         };
@@ -721,7 +822,52 @@ impl ProgressState {
         if fallback.is_empty() || fallback == name {
             return Vec::new();
         }
-        files.get(&fallback).map(|f| f.segments()).unwrap_or_default()
+        files
+            .get(&fallback)
+            .map(|f| f.segments())
+            .unwrap_or_default()
+    }
+
+    /// 当前文件按补全后职责区间逐真实 owner 的累计（只读）：与 `segments()`
+    /// **同一主文件/回退口径**，但在相邻已完成段合并成 `u8::MAX` 之前按 owner 汇总。
+    ///
+    /// 先取 `primary_path()`（未登记清单时取 current）；主文件没有可用分段时按
+    /// `segments()` 相同的条件回退到 current 指向的最后有数据的文件。只读
+    /// `FileProgress::owner_block_progress()`，不修改位图、owners、通道名或任何计数。
+    /// 区间进度条仍用原来的 `segments()`；本接口只为明细提供真实逐通道职责总账。
+    pub fn owner_block_progress(&self) -> Vec<OwnerBlockProgress> {
+        let name = match self.primary_path() {
+            Some(p) => p,
+            None => match self.current.read() {
+                Ok(g) => g.clone(),
+                Err(_) => return Vec::new(),
+            },
+        };
+        if name.is_empty() {
+            return Vec::new();
+        }
+        let files = match self.files.lock() {
+            Ok(files) => files,
+            Err(_) => return Vec::new(),
+        };
+        if let Some(progress) = files.get(&name) {
+            // 必须沿用 segments() 的非空判定来选同一个文件：即使主文件的
+            // 真实 owner 职责累计为空（例如全是 255），也不能据此改去回退别的文件。
+            if !progress.segments().is_empty() {
+                return progress.owner_block_progress();
+            }
+        }
+        let fallback = match self.current.read() {
+            Ok(g) => g.clone(),
+            Err(_) => String::new(),
+        };
+        if fallback.is_empty() || fallback == name {
+            return Vec::new();
+        }
+        files
+            .get(&fallback)
+            .map(|f| f.owner_block_progress())
+            .unwrap_or_default()
     }
 
     /// (文件名, 当前文件已完成字节, 当前文件总字节, 本次会话字节（含续传基线）, 文件数)
@@ -733,11 +879,7 @@ impl ProgressState {
         // 后者多文件并行时一秒能换十几次名（用户截图：super.img / data.img 来回跳）。
         let name = match self.primary_path() {
             Some(p) => p,
-            None => self
-                .current
-                .read()
-                .map(|g| g.clone())
-                .unwrap_or_default(),
+            None => self.current.read().map(|g| g.clone()).unwrap_or_default(),
         };
         let session = self
             .session_bytes
@@ -827,12 +969,18 @@ pub fn set_failure(reason: &str) {
 
 /// 上一轮的失败原因；没有失败（或者已经被界面消费掉）就是 None。
 pub fn last_failure() -> Option<String> {
-    LAST_FAILURE.lock().ok().and_then(|slot| slot.as_ref().map(|f| f.0.clone()))
+    LAST_FAILURE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|f| f.0.clone()))
 }
 
 /// 失败那一刻的进度百分比（0..=99），界面直接用它，别再去读已经过期的 PROGRESS。
 pub fn failure_percent() -> Option<i32> {
-    LAST_FAILURE.lock().ok().and_then(|slot| slot.as_ref().map(|f| f.1))
+    LAST_FAILURE
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().map(|f| f.1))
 }
 
 /// 清掉失败提示：下一轮开始接收、或者用户把失败的窗口关掉时调用。
@@ -1141,7 +1289,10 @@ impl Receiver {
                 expected_len,
                 crate::i18n::tr("实际", "got"),
                 data.len(),
-                crate::i18n::tr("字节（继续写，收尾会按缺块报出来）", "bytes (kept, reported as a gap)")
+                crate::i18n::tr(
+                    "字节（继续写，收尾会按缺块报出来）",
+                    "bytes (kept, reported as a gap)"
+                )
             ));
         }
         let mut written = 0usize;
@@ -1207,7 +1358,12 @@ impl Receiver {
         Ok(())
     }
 
-    fn state_for(&self, target: &Path, total_size: u64, modified_ms: i64) -> io::Result<Arc<FileState>> {
+    fn state_for(
+        &self,
+        target: &Path,
+        total_size: u64,
+        modified_ms: i64,
+    ) -> io::Result<Arc<FileState>> {
         // 第二道防线（见 ensure_inside 的注释）：这里是所有「落盘」的唯一入口
         // （写块、续传登记都走它），所以检查放这里最省事也最难绕过。
         self.ensure_inside(target)?;
@@ -1230,8 +1386,15 @@ impl Receiver {
             .open(target)?;
         file.set_len(total_size)?;
         // 有匹配的续传日志就接着用（同一路径、同样大小、同样修改时间），否则新建一份
-        let journal = crate::journal::ReceiveJournal::load(target, total_size, modified_ms, BLOCK_SIZE)
-            .or_else(|| Some(crate::journal::ReceiveJournal::new(total_size, modified_ms, BLOCK_SIZE)));
+        let journal =
+            crate::journal::ReceiveJournal::load(target, total_size, modified_ms, BLOCK_SIZE)
+                .or_else(|| {
+                    Some(crate::journal::ReceiveJournal::new(
+                        total_size,
+                        modified_ms,
+                        BLOCK_SIZE,
+                    ))
+                });
         // 2026-11-17：账本也要把「盘上本来就有」的块补上，否则续传时收尾会把它们算成缺块
         let mut ledger = BlockLedger::new(total_size);
         if let Some(journal) = journal.as_ref() {
@@ -1239,7 +1402,10 @@ impl Receiver {
             if seeded > 0 {
                 crate::log::info(&format!(
                     "{} {} {} {}",
-                    crate::i18n::tr("续传：账本按盘上已有块补记", "resume: ledger seeded from disk"),
+                    crate::i18n::tr(
+                        "续传：账本按盘上已有块补记",
+                        "resume: ledger seeded from disk"
+                    ),
                     seeded,
                     crate::i18n::tr("块", "block(s)"),
                     target.display()
@@ -1258,12 +1424,10 @@ impl Receiver {
             .entries
             .lock()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "poisoned entry lock"))?;
-        let existing = entries
-            .entry(target.to_path_buf())
-            .or_insert_with(|| {
-                self.files.fetch_add(1, Ordering::Relaxed);
-                state
-            });
+        let existing = entries.entry(target.to_path_buf()).or_insert_with(|| {
+            self.files.fetch_add(1, Ordering::Relaxed);
+            state
+        });
         Ok(existing.clone())
     }
 
@@ -1382,7 +1546,10 @@ impl Receiver {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => crate::log::warn(&format!(
                     "{} {}: {}",
-                    crate::i18n::tr("删除未接收完的文件失败", "cannot remove the incomplete file"),
+                    crate::i18n::tr(
+                        "删除未接收完的文件失败",
+                        "cannot remove the incomplete file"
+                    ),
                     path.display(),
                     e
                 )),
@@ -1396,9 +1563,15 @@ impl Receiver {
     /// 2026-11-17：位图不再直接抄日志里的那份，而是由"块账本"生成 ——
     /// 账本只有长度对得上的块才算完成。这样即使日志被写坏 / 漏了标记，
     /// 也不会把一块"只写了一半"的区域告诉发送端"已经有了"。
-    pub fn resume_bitmap(&self, raw_path: &str, total_size: u64, modified_ms: i64) -> Option<Vec<u8>> {
+    pub fn resume_bitmap(
+        &self,
+        raw_path: &str,
+        total_size: u64,
+        modified_ms: i64,
+    ) -> Option<Vec<u8>> {
         let target = self.resolve(raw_path);
-        let journal = crate::journal::ReceiveJournal::load(&target, total_size, modified_ms, BLOCK_SIZE)?;
+        let journal =
+            crate::journal::ReceiveJournal::load(&target, total_size, modified_ms, BLOCK_SIZE)?;
         // 日志说收到过，但文件不见了 / 大小不对：别信它，从头传
         let metadata = fs::metadata(&target).ok()?;
         if metadata.len() != total_size {
@@ -1471,7 +1644,11 @@ fn describe_gaps(missing: &[u32], short: &[(u32, u32, u32)]) -> String {
             crate::i18n::tr("缺", "missing"),
             missing.len(),
             list.join(" #"),
-            if missing.len() > list.len() { " …" } else { "" }
+            if missing.len() > list.len() {
+                " …"
+            } else {
+                ""
+            }
         ));
     }
     if !short.is_empty() {
@@ -1527,10 +1704,19 @@ mod tests {
     #[test]
     fn only_suspicious_paths_are_worth_a_log_line() {
         assert_eq!(suspicious_raw_path(r"..\..\x.exe"), Some("含 .. 段"));
-        assert_eq!(suspicious_raw_path(r"C:\接收\..\..\x.exe"), Some("含 .. 段"));
+        assert_eq!(
+            suspicious_raw_path(r"C:\接收\..\..\x.exe"),
+            Some("含 .. 段")
+        );
         assert_eq!(suspicious_raw_path("../a/b"), Some("含 .. 段"));
-        assert_eq!(suspicious_raw_path(r"C:\Windows\x.dll"), Some("本地盘符绝对路径"));
-        assert_eq!(suspicious_raw_path(r"\\server\share\x.dll"), Some("UNC 路径"));
+        assert_eq!(
+            suspicious_raw_path(r"C:\Windows\x.dll"),
+            Some("本地盘符绝对路径")
+        );
+        assert_eq!(
+            suspicious_raw_path(r"\\server\share\x.dll"),
+            Some("UNC 路径")
+        );
         // 正常传输：手机自己的绝对路径、纯文件名、接收目录内的相对路径
         assert_eq!(suspicious_raw_path("/sdcard/Download/hfx-1g.bin"), None);
         assert_eq!(suspicious_raw_path("Download/sub/a.bin"), None);
@@ -1538,8 +1724,8 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir()
-            .join(format!("hfx-receiver-test-{}-{}", name, std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("hfx-receiver-test-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1607,7 +1793,14 @@ mod tests {
         let partial_str = partial.to_string_lossy().to_string();
         // 2 块的文件只写第一块：没接收完
         receiver
-            .write_block(0, &partial_str, 2_097_152, 0, 1_700_000_000_000, &[1u8; 1024])
+            .write_block(
+                0,
+                &partial_str,
+                2_097_152,
+                0,
+                1_700_000_000_000,
+                &[1u8; 1024],
+            )
             .unwrap();
         assert!(partial.exists());
         // 手机端取消时选了「不保留进度」：文件和续传日志都要删掉
@@ -1628,7 +1821,14 @@ mod tests {
         let partial = dir.join("keep.bin");
         let partial_str = partial.to_string_lossy().to_string();
         receiver
-            .write_block(0, &partial_str, 2_097_152, 0, 1_700_000_000_000, &[1u8; 1024])
+            .write_block(
+                0,
+                &partial_str,
+                2_097_152,
+                0,
+                1_700_000_000_000,
+                &[1u8; 1024],
+            )
             .unwrap();
         // 默认（保留）：文件和 <文件名>.hfxpart 都留着，下次同一个文件从这里续传
         let (kept, lost) = receiver.finish_with(true).unwrap();
@@ -1654,11 +1854,25 @@ mod tests {
         let partial_str = partial.to_string_lossy().to_string();
         // 一个文件收全（1 块 = 1MB，长度刚好对上）
         receiver
-            .write_block(0, &done_str, 1_048_576, 0, 1_700_000_000_000, &[9u8; 1_048_576])
+            .write_block(
+                0,
+                &done_str,
+                1_048_576,
+                0,
+                1_700_000_000_000,
+                &[9u8; 1_048_576],
+            )
             .unwrap();
         // 另一个只写了第一块
         receiver
-            .write_block(0, &partial_str, 2_097_152, 0, 1_700_000_000_000, &[1u8; 1024])
+            .write_block(
+                0,
+                &partial_str,
+                2_097_152,
+                0,
+                1_700_000_000_000,
+                &[1u8; 1024],
+            )
             .unwrap();
         let (kept, lost) = receiver.finish_with(false).unwrap();
         assert_eq!((kept, lost), (0, 0));
@@ -1715,7 +1929,11 @@ mod tests {
         assert_eq!(gaps.len(), 1, "有一个文件对不上账");
         assert_eq!(gaps[0].0, target);
         assert_eq!(gaps[0].1, Vec::<u32>::new(), "没有整块缺失");
-        assert_eq!(gaps[0].3, vec![(0u32, 1024u32, block as u32)], "第 0 块长度不足");
+        assert_eq!(
+            gaps[0].3,
+            vec![(0u32, 1024u32, block as u32)],
+            "第 0 块长度不足"
+        );
 
         // 盘上的样子：大小一模一样，第 0 块的尾巴是 0
         let data = fs::read(&target).unwrap();
@@ -1884,8 +2102,9 @@ mod tests {
         ];
         for raw in &cases {
             let target = receiver.resolve(raw);
-            let rest = util::relative_under(&target, &normalized)
-                .unwrap_or_else(|| panic!("解析结果跑到接收目录之外了：{raw} -> {}", target.display()));
+            let rest = util::relative_under(&target, &normalized).unwrap_or_else(|| {
+                panic!("解析结果跑到接收目录之外了：{raw} -> {}", target.display())
+            });
             for component in rest.components() {
                 assert!(
                     matches!(component, std::path::Component::Normal(_)),
@@ -1917,10 +2136,7 @@ mod tests {
         // 里除了我们自己创建的，不应出现 x.exe / x.dll 之类
         let parent = dir.parent().expect("temp 目录应该有父目录");
         for stray in ["x.exe", "x.dll", "c.bin", "b", "evildir"] {
-            assert!(
-                !parent.join(stray).exists(),
-                "接收目录之外被写进了 {stray}"
-            );
+            assert!(!parent.join(stray).exists(), "接收目录之外被写进了 {stray}");
         }
     }
 
@@ -1940,12 +2156,10 @@ mod tests {
         let real = normalized.join("real.bin");
         let empty_name = empty.to_string_lossy().to_string();
         let real_name = real.to_string_lossy().to_string();
-        receiver
-            .progress
-            .set_round_files(vec![
-                (empty_name.clone(), 0),
-                (real_name.clone(), 3 * BLOCK_SIZE),
-            ]);
+        receiver.progress.set_round_files(vec![
+            (empty_name.clone(), 0),
+            (real_name.clone(), 3 * BLOCK_SIZE),
+        ]);
 
         assert_eq!(
             receiver.progress.primary_path().as_deref(),
@@ -1978,7 +2192,10 @@ mod tests {
         let normalized = util::normalize_dir(&dir);
         let receiver = Receiver::with_device(SharedDir::new(normalized.clone()), "test-zero-total");
         receiver.progress.set_round_files(vec![(
-            normalized.join("only-empty.txt").to_string_lossy().to_string(),
+            normalized
+                .join("only-empty.txt")
+                .to_string_lossy()
+                .to_string(),
             0,
         )]);
         let (_name, _done, total, _session, _files) = receiver.progress.snapshot();
@@ -2004,5 +2221,310 @@ mod tests {
         );
         // 带盘符的合法路径也是这条分支
         assert!(resolved.to_string_lossy().contains("movie.mkv"));
+    }
+
+    fn owner_entry(owner: u8, total_blocks: u64, done_blocks: u64) -> OwnerBlockProgress {
+        assert!(done_blocks <= total_blocks);
+        OwnerBlockProgress {
+            owner,
+            total_blocks,
+            done_blocks,
+            total_bytes: total_blocks * BLOCK_SIZE,
+            done_bytes: done_blocks * BLOCK_SIZE,
+        }
+    }
+
+    /// r9 真机形态只用真实 mark_received 构造：前四个块连续由不同 owner 完成，
+    /// 步骤②会把它们合并成一个 255 混合段；之后每个 owner 还有一个「已收一块 +
+    /// 未知空档补给它」的未完成职责区间。新 API 在合并前按 owner 汇总：四个真实
+    /// owner 都出现、每个 done<total、完成量与总容量分别等于文件总账，且 segments()
+    /// 输出保持原样。
+    #[test]
+    fn owner_block_progress_aggregates_responsibility_before_mixed_merge_and_keeps_segments() {
+        let progress = ProgressState::default();
+        let path = "/recv/r9-core-real-marks.bin";
+        let total = 16 * BLOCK_SIZE;
+        // 连续四个不同 owner 的已完成块（将触发混合合并），随后是四组
+        // 「收到一块 → 空档」让每个 owner 都有一个未完成职责区间。
+        for (index, owner) in [
+            (0_u32, 0_u8),
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 0),
+            (6, 1),
+            (8, 2),
+            (10, 3),
+        ] {
+            progress.mark_received(owner, path, index, total, BLOCK_SIZE);
+        }
+        let expected_segments = vec![
+            XferSeg {
+                span: 4.0,
+                filled: 1.0,
+                owner: u8::MAX,
+            },
+            XferSeg {
+                span: 2.0,
+                filled: 0.5,
+                owner: 0,
+            },
+            XferSeg {
+                span: 2.0,
+                filled: 0.5,
+                owner: 1,
+            },
+            XferSeg {
+                span: 2.0,
+                filled: 0.5,
+                owner: 2,
+            },
+            XferSeg {
+                span: 6.0,
+                filled: 1.0_f32 / 6.0_f32,
+                owner: 3,
+            },
+        ];
+        assert_eq!(
+            progress.segments(),
+            expected_segments,
+            "existing segments() still merges the four adjacent full runs into 255"
+        );
+        let expected_entries = vec![
+            // owner0: full prefix block0 + partial responsibility [4,6)=block4 done.
+            owner_entry(0, 3, 2),
+            // owner1: full prefix block1 + partial [6,8)=block6 done.
+            owner_entry(1, 3, 2),
+            // owner2: full prefix block2 + partial [8,10)=block8 done.
+            owner_entry(2, 3, 2),
+            // owner3: full prefix block3 + partial [10,16)=block10 done.
+            owner_entry(3, 7, 2),
+        ];
+        let entries = progress.owner_block_progress();
+        assert_eq!(entries, expected_entries);
+        assert_eq!(
+            entries.len(),
+            4,
+            "one entry per real owner, never per run or 255"
+        );
+        assert!(entries.iter().all(|entry| {
+            entry.owner != u8::MAX
+                && entry.done_blocks < entry.total_blocks
+                && entry.done_bytes < entry.total_bytes
+                && entry.total_bytes == entry.total_blocks * BLOCK_SIZE
+        }));
+        assert_eq!(
+            entries.iter().map(|entry| entry.total_blocks).sum::<u64>(),
+            16
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.total_bytes).sum::<u64>(),
+            total
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.done_blocks).sum::<u64>(),
+            8
+        );
+        {
+            let files = progress.files.lock().unwrap();
+            let fp = files.get(path).expect("real ProgressState entry");
+            assert_eq!(fp.owner_block_progress(), expected_entries);
+            assert_eq!(
+                entries.iter().map(|entry| entry.done_bytes).sum::<u64>(),
+                fp.done_bytes(),
+                "aggregated responsibility completed bytes equal the real file ledger"
+            );
+            assert_eq!(fp.done_bytes(), 8 * BLOCK_SIZE);
+            assert_eq!(fp.segments(), expected_segments);
+        }
+        assert_eq!(
+            progress.segments(),
+            expected_segments,
+            "the additive read must not alter segments()"
+        );
+        assert_eq!(progress.snapshot().1, 8 * BLOCK_SIZE);
+    }
+
+    #[test]
+    fn owner_block_progress_preserves_resumed_owner_and_backfills_trailing_gap_to_it() {
+        let total = 8 * BLOCK_SIZE;
+        // Real mark_resumed via ProgressState: blocks 0,1 are pre-existing on disk.
+        let progress = ProgressState::default();
+        let path = "/recv/resumed-core-mixed.bin";
+        // ProgressState::mark_resumed returns the added resume baseline in BYTES
+        // (two 1 MiB pre-existing blocks), not a block count.
+        assert_eq!(
+            progress.mark_resumed(path, total, &[0b0000_0011]),
+            (2 * BLOCK_SIZE) as usize
+        );
+        // Block2 is received by physical owner0; unknown tail [3,8) goes to owner0.
+        progress.mark_received(0, path, 2, total, BLOCK_SIZE);
+        let expected_segments = vec![
+            XferSeg {
+                span: 2.0,
+                filled: 1.0,
+                owner: OWNER_RESUMED,
+            },
+            XferSeg {
+                span: 6.0,
+                filled: 1.0_f32 / 6.0_f32,
+                owner: 0,
+            },
+        ];
+        assert_eq!(progress.segments(), expected_segments);
+        let entries = progress.owner_block_progress();
+        assert_eq!(
+            entries,
+            vec![owner_entry(0, 6, 1), owner_entry(OWNER_RESUMED, 2, 2)],
+            "254 is a real independent owner; physical owner0 keeps its gap-filled tail"
+        );
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].done_blocks, 1);
+        assert!(entries[0].done_blocks < entries[0].total_blocks);
+        assert_eq!(entries[1].owner, OWNER_RESUMED);
+        assert_eq!(entries[1].done_blocks, entries[1].total_blocks);
+        assert_eq!(
+            entries.iter().map(|entry| entry.done_bytes).sum::<u64>(),
+            3 * BLOCK_SIZE
+        );
+        assert_eq!(progress.snapshot().1, 3 * BLOCK_SIZE);
+
+        // With no physical receive after resume, the trailing unknown gap [2,8)
+        // is backfilled to the last known owner 254 exactly as segments() does.
+        let only_resumed = ProgressState::default();
+        let only_path = "/recv/resumed-core-only.bin";
+        assert_eq!(
+            only_resumed.mark_resumed(only_path, total, &[0b0000_0011]),
+            (2 * BLOCK_SIZE) as usize
+        );
+        let only_segments = vec![XferSeg {
+            span: 8.0,
+            filled: 0.25,
+            owner: OWNER_RESUMED,
+        }];
+        assert_eq!(only_resumed.segments(), only_segments);
+        assert_eq!(
+            only_resumed.owner_block_progress(),
+            vec![owner_entry(OWNER_RESUMED, 8, 2)],
+            "resumed bookkeeping is kept, with its backfilled tail unfilled"
+        );
+        assert_eq!(
+            only_resumed.owner_block_progress()[0].done_bytes,
+            2 * BLOCK_SIZE
+        );
+    }
+
+    #[test]
+    fn owner_block_progress_is_empty_for_unowned_space_and_max_runs_fallback() {
+        // Nothing received: no known owner to backfill from.
+        let empty = ProgressState::default();
+        assert!(empty.owner_block_progress().is_empty());
+        assert!(empty.segments().is_empty());
+
+        // Every block alternates owner: more than MAX_RUNS raw runs, so the
+        // interval bar falls back to one whole 255 segment. There is no honest
+        // per-owner responsibility breakdown in this legacy shape; return empty.
+        let many = ProgressState::default();
+        let path = "/recv/max-runs-core.bin";
+        let blocks = (FileProgress::MAX_RUNS + 4) as u64;
+        let total = blocks * BLOCK_SIZE;
+        for index in 0..blocks as u32 {
+            let owner = (index % 2) as u8;
+            many.mark_received(owner, path, index, total, BLOCK_SIZE);
+        }
+        assert!(many.owner_block_progress().is_empty());
+        assert_eq!(
+            many.segments(),
+            vec![XferSeg {
+                span: blocks as f32,
+                filled: 1.0,
+                owner: u8::MAX,
+            }],
+            "MAX_RUNS fallback geometry stays unchanged"
+        );
+        assert_eq!(many.snapshot().1, total);
+    }
+
+    #[test]
+    fn owner_block_progress_uses_same_primary_fallback_file_as_segments() {
+        let progress = ProgressState::default();
+        let path_a = "/recv/round-primary-not-started.bin";
+        let path_b = "/recv/round-last-with-data.bin";
+        let total = 4 * BLOCK_SIZE;
+        progress.set_round_files(vec![(path_a.to_owned(), total), (path_b.to_owned(), total)]);
+        // Primary is A (planned, not started). Data only exists for B, so both
+        // segments() and owner_block_progress() must use the same fallback B.
+        progress.mark_received(0, path_b, 0, total, BLOCK_SIZE);
+        progress.mark_received(1, path_b, 1, total, BLOCK_SIZE);
+        assert_eq!(progress.primary_path().as_deref(), Some(path_a));
+        let b_segments = vec![
+            XferSeg {
+                span: 1.0,
+                filled: 1.0,
+                owner: 0,
+            },
+            XferSeg {
+                span: 3.0,
+                filled: 1.0_f32 / 3.0_f32,
+                owner: 1,
+            },
+        ];
+        assert_eq!(progress.segments(), b_segments);
+        let b_entries = vec![owner_entry(0, 1, 1), owner_entry(1, 3, 1)];
+        assert_eq!(progress.owner_block_progress(), b_entries);
+
+        // Once the primary A has real data, both APIs switch to A together.
+        progress.mark_received(2, path_a, 0, total, BLOCK_SIZE);
+        assert_eq!(progress.primary_path().as_deref(), Some(path_a));
+        let a_segments = vec![XferSeg {
+            span: 4.0,
+            filled: 0.25,
+            owner: 2,
+        }];
+        assert_eq!(progress.segments(), a_segments);
+        assert_eq!(progress.owner_block_progress(), vec![owner_entry(2, 4, 1)]);
+    }
+
+    #[test]
+    fn owner_block_progress_counts_partial_last_block_at_its_real_byte_length() {
+        let progress = ProgressState::default();
+        let path = "/recv/partial-last-core.bin";
+        let last_bytes = 12_345_u64;
+        let total = 2 * BLOCK_SIZE + last_bytes; // 3 blocks, last one partial
+        progress.mark_received(0, path, 0, total, BLOCK_SIZE);
+        progress.mark_received(1, path, 2, total, last_bytes);
+        // Raw: [0,255,1] -> gap block1 backfilled to owner0: [0,2) owner0 partial,
+        // [2,3) owner1 complete. The partial last block contributes only its
+        // real last_bytes, never a full BLOCK_SIZE of invented capacity.
+        let entries = progress.owner_block_progress();
+        assert_eq!(
+            entries,
+            vec![
+                OwnerBlockProgress {
+                    owner: 0,
+                    total_blocks: 2,
+                    done_blocks: 1,
+                    total_bytes: 2 * BLOCK_SIZE,
+                    done_bytes: BLOCK_SIZE,
+                },
+                OwnerBlockProgress {
+                    owner: 1,
+                    total_blocks: 1,
+                    done_blocks: 1,
+                    total_bytes: last_bytes,
+                    done_bytes: last_bytes,
+                },
+            ]
+        );
+        assert_eq!(
+            entries.iter().map(|entry| entry.total_bytes).sum::<u64>(),
+            total
+        );
+        let rows_done = entries.iter().map(|entry| entry.done_bytes).sum::<u64>();
+        assert_eq!(rows_done, BLOCK_SIZE + last_bytes);
+        assert!(
+            rows_done <= progress.snapshot().1,
+            "rows never exceed the core ledger done bytes"
+        );
     }
 }

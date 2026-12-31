@@ -165,6 +165,8 @@
     <string name="share_busy">正在传输，请稍候…</string>
     <string name="share_cancelled">已取消</string>
     <string name="share_peer_cancelled">已取消（未完成）：电脑端中断了传输，已传部分保留，重新分享即可续传</string>
+    <!-- 电脑取消接收并选择“不保留”：电脑本地已删除收到的不完整部分，手机源文件不动。勿复用上面“保留/可续传”文案。 -->
+    <string name="share_peer_cancelled_discarded">已取消（未完成）：电脑端取消且未保留已收到的部分，下次需重新发送；手机里的原文件不受影响</string>
     <string name="auto_connect">自动连接</string>
     <string name="auto_connect_enabled">已开启自动连接，手机会一直等待电脑连接</string>
     <string name="auto_connect_disabled">已关闭自动连接</string>

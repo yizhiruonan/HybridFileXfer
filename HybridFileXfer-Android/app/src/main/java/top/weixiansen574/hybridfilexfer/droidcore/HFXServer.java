@@ -120,6 +120,17 @@ public class HFXServer extends HFXService {
     private final Object channelProbeLock = new Object();
     private volatile boolean transferring;
     /**
+     * True only while the session thread itself is synchronously inside an automatic
+     * PC-push receive (pullPendingFiles). That thread is then blocked in receiveFiles
+     * and cannot run its normal 250ms pause-sync step, so the receive control pump
+     * writes PAUSE_STATE before draining PAUSE_REPLY. Manual receives run on another
+     * thread and keep using the ordinary session-loop writer (no duplicate heartbeat).
+     */
+    private volatile boolean receivePumpDrivesPauseSync;
+    /** Monotonic timestamp of the last pause heartbeat written by that pump. */
+    private long lastReceivePumpPauseNs;
+    private static final long RECEIVE_PUMP_PAUSE_INTERVAL_NS = 250_000_000L;
+    /**
      * 本会话的控制通道分类器（accept 线程持有）。
      *
      * <p>304：取消后要重建传输通道，而 accept 只能在 accept 线程做，
@@ -309,8 +320,38 @@ public class HFXServer extends HFXService {
         boolean success = false;
         try {
             //协议判断（协议头在分类阶段已经读掉）
+            //
+            // 两个合法的控制头，语义完全不同：
+            //   HFXC —— "按本机配对开关走"（pairing 非空就配对，null 就明文老路径）；
+            //   HFXQ —— "凭这次连接自带的二维码密钥认证"，**必须**有扫码凭据，没有就关。
+            // 判据只用这 4 个字节，所以不存在"先按 HFXC 试试"这种回退顺序。
             byte[] headerBytes = HFXServer.CLIENT_HEADER.getBytes(StandardCharsets.UTF_8);
-            if (!Arrays.equals(headerBytes, control.header)) {
+            boolean qrControl = PairHeader.isQrControlHeader(control.header);
+            if (!qrControl && !Arrays.equals(headerBytes, control.header)) {
+                ctChannel.writeBytes("protocol error\n");
+                return false;
+            }
+            if (qrControl) {
+                // ---- 扫码控制头：严格凭据 ----
+                //
+                // 走到这里只可能有三种情形：
+                //   1) 正常扫码轮，pairing 是为这次连接现建的扫码会话（isQr() == true）；
+                //   2) 分类阶段还挂着邀请、但到这一行时授权已经被别的连接消费/撤销/过期 ——
+                //      这条连接不该被接（否则就成了一条"凭一枚已经不存在的授权"的连接）；
+                //   3) 有人手工构造了 HFXQ（扫描器看到的端口探测都长这样）。
+                // 2 和 3 都必须**关掉连接**，而且绝不能退回普通配对：退回普通配对意味着
+                // 一条伪造的 HFXQ 能把手机拉进六位码流程（用户会看到一个他没发起过的配对码）。
+                if (pairing == null || !pairing.isQr()) {
+                    top.weixiansen574.hybridfilexfer.core.HFXLog.pair(
+                            "收到扫码控制头（HFXQ）但本机没有对应的扫码授权：拒绝这次连接");
+                    ctChannel.writeBytes("protocol error\n");
+                    return false;
+                }
+            } else if (pairing != null && pairing.isQr()) {
+                // 反过来也要挡：扫码会话只能配扫描码控制头。真出现这种组合说明装配错了，
+                // 按协议错误关掉，别让它"以扫码的身份"走普通头。
+                top.weixiansen574.hybridfilexfer.core.HFXLog.pair(
+                        "扫码会话收到了普通控制头（HFXC）：拒绝这次连接");
                 ctChannel.writeBytes("protocol error\n");
                 return false;
             }
@@ -775,7 +816,8 @@ public class HFXServer extends HFXService {
                     stashAckedRebuildName(rebuildName);
                     // REBUILD_REQ 本身也是「对端取消」的一种形态：这一单已经没意义了
                     // （电脑把旧通道都关了，它收完这条新通道后才会再处理我们的请求），
-                    // 和 drain 里保持一致，等通道重建回来再说。
+                    // 和 drain 里保持一致，等通道重建回来再说。它不是「不保留」通知。
+                    peerCancelledWithDiscard = false;
                     peerCancelled = true;
                     needsRebuild = true;
                     writeRebuildAckLocked(true);
@@ -1192,6 +1234,92 @@ public class HFXServer extends HFXService {
         applyPcPause(ctChannel.readBoolean());
     }
 
+    /**
+     * Enable/disable pause-sync ownership by the synchronous receive poll loop.
+     * Called only by ServerService.sessionLoop around pullPendingFiles; other
+     * threads never toggle it. Clearing it also resets the heartbeat throttle so
+     * the next synchronous receive starts with a fresh beacon.
+     */
+    public void setReceivePumpDrivesPauseSync(boolean owned) {
+        receivePumpDrivesPauseSync = owned;
+        lastReceivePumpPauseNs = 0L;
+    }
+
+    /**
+     * Drain control frames while this phone is receiving a PC-pushed file.
+     *
+     * <p>While receiving, this thread is the only reader and the session thread
+     * only writes PAUSE_STATE. Without this pump the PC's PAUSE_REPLY/SPEED_LIMIT/
+     * CANCEL frames stayed queued until RESULT: the PC could freeze the sender
+     * while the phone still showed a running transfer and its local pause/resume
+     * never reached the PC. readControlOpcode() already owns the controlLock
+     * around each complete frame and applies PAUSE_REPLY/SPEED_LIMIT inline, so
+     * it is safe to call here between short waits. Only the receive call invokes
+     * this hook; it returns as soon as no frame is immediately available.
+     */
+    @Override
+    protected void pollPeerControlWhileReceiving() {
+        if (receivePumpDrivesPauseSync) {
+            long now = System.nanoTime();
+            if (lastReceivePumpPauseNs == 0L
+                    || now - lastReceivePumpPauseNs >= RECEIVE_PUMP_PAUSE_INTERVAL_NS) {
+                lastReceivePumpPauseNs = now;
+                synchronized (controlLock) {
+                    if (ctChannel == null) {
+                        return;
+                    }
+                    try {
+                        // Phone gate is the only state reported; PC decides whether to
+                        // broadcast its own pause and replies on this same control channel.
+                        writePauseStateLocked(isTransferPaused());
+                    } catch (Throwable e) {
+                        HFXLog.d("receive control pump: pause beacon failed: " + e);
+                        return;
+                    }
+                }
+            }
+        }
+        for (int drained = 0; drained < 16; drained++) {
+            final short opcode;
+            try {
+                opcode = readControlOpcode(drained == 0 ? 20 : 1);
+            } catch (Throwable e) {
+                // The data threads will surface a broken link; never let the
+                // observer abort the receive wait ahead of their own error path.
+                HFXLog.d("receive control pump: read stopped: " + e);
+                return;
+            }
+            if (opcode == CONTROL_TIMEOUT) {
+                return;
+            }
+            switch (opcode) {
+                case ControllerIdentifiers.PING:
+                case ControllerIdentifiers.PAUSE_REPLY:
+                case ControllerIdentifiers.SPEED_LIMIT:
+                case ControllerIdentifiers.RESULT:
+                    // Payloads were consumed and PAUSE_REPLY/SPEED_LIMIT applied
+                    // inside readControlOpcode. Keep draining back-to-back frames.
+                    continue;
+                case ControllerIdentifiers.CANCEL:
+                    HFXLog.d("receive control pump: peer CANCEL");
+                    cancelByPeer("receive control pump: peer CANCEL");
+                    return;
+                case ControllerIdentifiers.CANCEL_DISCARD:
+                    HFXLog.d("receive control pump: peer CANCEL_DISCARD");
+                    cancelByPeerDiscard("receive control pump: peer CANCEL_DISCARD");
+                    return;
+                case ControllerIdentifiers.REBUILD_REQ:
+                    // readControlOpcode has already stashed the channel name.
+                    HFXLog.d("receive control pump: peer REBUILD_REQ");
+                    cancelByPeer("receive control pump: peer REBUILD_REQ");
+                    return;
+                default:
+                    HFXLog.d("receive control pump: unexpected opcode " + opcode);
+                    return;
+            }
+        }
+    }
+
     /** 读一帧 REBUILD_REQ 的通道名 */
     public String readRebuildName() throws IOException {
         return ctChannel.readUTF();
@@ -1340,6 +1468,9 @@ public class HFXServer extends HFXService {
                 // 这一轮要是真出错，会被这个残留的旗吞成「已取消」，用户永远看不到原因。
                 transferCancelled = false;
                 peerCancelled = false;
+                // 对端「未保留已收到的部分」通知也必须逐轮清零：上一轮发件端
+                // 收到过 CANCEL_DISCARD，本轮普通取消时不能继续显示不保留文案。
+                resetPeerDiscardNoticeForNewRound();
             }
         }
         top.weixiansen574.hybridfilexfer.core.HFXLog.d("beginTransfer: transferring=true, sendingFiles=" + sendingFiles);

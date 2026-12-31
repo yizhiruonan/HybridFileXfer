@@ -35,6 +35,15 @@ public final class PairRecordChannel implements ByteChannel {
         this.writeKey = writeKey;
     }
 
+    /** Read socket metadata without exposing the raw socket or bypassing the record layer. */
+    public java.net.InetSocketAddress getRemoteAddress() throws IOException {
+        if (inner instanceof java.nio.channels.SocketChannel) {
+            java.net.SocketAddress address = ((java.nio.channels.SocketChannel) inner).getRemoteAddress();
+            if (address instanceof java.net.InetSocketAddress) return (java.net.InetSocketAddress) address;
+        }
+        return null;
+    }
+
     public long recordsRead() {
         return readCounter - 1;
     }

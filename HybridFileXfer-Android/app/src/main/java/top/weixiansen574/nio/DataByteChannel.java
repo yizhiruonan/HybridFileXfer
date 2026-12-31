@@ -51,9 +51,12 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
                 .readNonBlocking(dst);
     }
 
-    /** 对端地址；不是 SocketChannel 时返回 null。 */
+    /** 对端地址；记录层只透传地址元数据，不把底层 socket 交给调用者。 */
     public java.net.InetSocketAddress getRemoteAddress() {
         try {
+            if (origin instanceof top.weixiansen574.hybridfilexfer.core.pairing.PairRecordChannel) {
+                return ((top.weixiansen574.hybridfilexfer.core.pairing.PairRecordChannel) origin).getRemoteAddress();
+            }
             if (origin instanceof java.nio.channels.SocketChannel) {
                 return (java.net.InetSocketAddress) ((java.nio.channels.SocketChannel) origin).getRemoteAddress();
             }

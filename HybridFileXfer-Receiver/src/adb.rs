@@ -2,9 +2,10 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -163,7 +164,11 @@ impl Adb {
             return Some(hit);
         }
         let mut cmd = self.command();
-        cmd.arg("-s").arg(serial).arg("shell").arg("getprop").arg("ro.serialno");
+        cmd.arg("-s")
+            .arg(serial)
+            .arg("shell")
+            .arg("getprop")
+            .arg("ro.serialno");
         let out = run(&mut cmd, Duration::from_secs(10)).ok()?;
         if !out.success {
             return None;
@@ -312,9 +317,57 @@ impl Adb {
         None
     }
 
+    /// Non-loopback IPv4/IPv6 addresses of this ADB device's network interfaces.
+    /// Used to recognize that a wireless ADB device and a LAN/QR session are the
+    /// same physical phone (otherwise the same phone gets two sessions and the
+    /// UI counts it as two computers). Read-only `ip -4 addr show`; empty when
+    /// unavailable (dedupe then conservatively stays off).
+    pub fn device_ips(&self, serial: &str) -> Vec<IpAddr> {
+        let mut cmd = self.command();
+        cmd.arg("-s")
+            .arg(serial)
+            .arg("shell")
+            .arg("ip")
+            .arg("-4")
+            .arg("addr")
+            .arg("show");
+        let Ok(out) = run(&mut cmd, Duration::from_secs(8)) else {
+            return Vec::new();
+        };
+        if !out.success {
+            return Vec::new();
+        }
+        parse_inet_ips(&out.stdout)
+    }
+
     fn command(&self) -> Command {
         Command::new(&self.path)
     }
+}
+
+/// Extract non-loopback addresses from `ip -4 addr show` output.
+fn parse_inet_ips(text: &str) -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("inet ") else {
+            continue;
+        };
+        let Some(addr) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let Some((ip, _prefix)) = addr.split_once('/') else {
+            continue;
+        };
+        let Ok(ip) = ip.parse::<IpAddr>() else {
+            continue;
+        };
+        if !ip.is_loopback() && !ip.is_unspecified() {
+            ips.push(ip);
+        }
+    }
+    ips.sort();
+    ips.dedup();
+    ips
 }
 
 /// getprop 的输出收拾成能直接上界面的样子：去掉首尾空白/回车，
@@ -494,14 +547,34 @@ mod dedupe_tests {
 
     /// 真机现场：无线调试时同一台手机两条通道，界面显示成两台。
     #[test]
+    fn parses_non_loopback_device_ips_for_lan_adb_dedupe() {
+        let text = "1: lo: <LOOPBACK> mtu 65536\n    inet 127.0.0.1/8 scope host lo\n2: wlan0: <BROADCAST>\n    inet 192.168.3.123/24 brd 192.168.3.255 scope global wlan0\n3: ccmni2: <POINTOPOINT>\n    inet 10.17.109.21/8 scope global ccmni2\n";
+        assert_eq!(
+            parse_inet_ips(text),
+            vec![
+                "10.17.109.21".parse::<IpAddr>().unwrap(),
+                "192.168.3.123".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert!(parse_inet_ips("").is_empty());
+        assert!(parse_inet_ips("inet broken/24\ninet 127.0.0.1/8\n").is_empty());
+    }
+
+    #[test]
     fn same_phone_two_transports_collapses_to_one() {
         let devices = vec![
             dev("192.168.3.119:41531", "device"),
-            dev("adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp", "device"),
+            dev(
+                "adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp",
+                "device",
+            ),
         ];
         let ids = ids(&[
             ("192.168.3.119:41531", "HUHES8F6TO5X69H6"),
-            ("adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp", "HUHES8F6TO5X69H6"),
+            (
+                "adb-HUHES8F6TO5X69H6-B3IqnS._adb-tls-connect._tcp",
+                "HUHES8F6TO5X69H6",
+            ),
         ]);
         let out = dedupe_by_identity(devices, &ids);
         assert_eq!(serials(&out), vec!["192.168.3.119:41531"]);
@@ -527,7 +600,10 @@ mod dedupe_tests {
     /// 两台**不同**的手机（序列号不同）不能被并掉。
     #[test]
     fn different_phones_are_kept() {
-        let devices = vec![dev("a6eb08a5", "device"), dev("192.168.3.119:41531", "device")];
+        let devices = vec![
+            dev("a6eb08a5", "device"),
+            dev("192.168.3.119:41531", "device"),
+        ];
         let ids = ids(&[("a6eb08a5", "PAD"), ("192.168.3.119:41531", "PHONE")]);
         let out = dedupe_by_identity(devices, &ids);
         assert_eq!(out.len(), 2);

@@ -333,6 +333,20 @@ public final class SendTask {
                 SendTasks.notifyQueueChanged();
                 return;
             }
+            if (state == STATE_SENDING && srv != null && srv.isTransferPaused()) {
+                // r11 follow-up: a pause requested by the PC arrives as PAUSE_REPLY
+                // and only closes the connection-level gate; this task stays in
+                // STATE_SENDING with pausedByUser=false. The panel already shows
+                // "已暂停" from the effective gate state, so its Continue button
+                // must release that gate here instead of treating SENDING as a
+                // no-op. The PC then observes our false PAUSE_STATE and gives up
+                // its pending pause through the normal arbitration. Local
+                // pausedByUser was already cleared above; no source file changes.
+                srv.resumeTransfer();
+                SendTasks.notifyQueueGate(srv.getId());
+                SendTasks.notifyQueueChanged();
+                return;
+            }
             if (state == STATE_SUSPENDED) {
                 state = STATE_WAITING;
                 statusText = queueNote();
@@ -920,11 +934,19 @@ public final class SendTask {
     }
 
     /**
-     * 电脑端点「取消 → 保留进度」后的收尾：状态记「已取消」，结果文案写「未完成，可续传」。
+     * 电脑端取消后的发件端收尾：状态记「已取消」，并按对端取消原因选择诚实文案。
      *
      * <p>和用户在本机点取消一样，<b>不是失败</b>：不弹「发送失败」、不出现「请返回重连」
-     * （电脑端取消后会把传输通道重建回来，会话根本不断）。电脑上已经收到的块和
-     * {@code .hfxpart} 都留着，用户重新分享同一个文件就是从断点接着传。
+     * （电脑端取消后会把传输通道重建回来，会话根本不断）。
+     * <ul>
+     *   <li>普通 {@code CANCEL}（电脑端保留进度）：{@code share_peer_cancelled}，
+     *       已传部分保留、重新分享同一个文件可续传；</li>
+     *   <li>{@code CANCEL_DISCARD}（电脑端取消接收并选择不保留）：
+     *       {@code share_peer_cancelled_discarded}，明确电脑端未保留已收到的部分、
+     *       下次需重新发送，手机里的原文件不受影响。</li>
+     * </ul>
+     * 该分支只读 {@link HFXServer#isPeerCancelledWithDiscard()} 选文案，<b>绝不删除手机
+     * 原始源文件</b>。
      */
     private void finishPeerCancelled() {
         synchronized (stateLock) {
@@ -936,14 +958,18 @@ public final class SendTask {
             statusText = "";
             pausedByUser = false;
         }
-        String text = appContext.getString(R.string.share_peer_cancelled);
+        HFXServer srv = server;
+        boolean peerDiscardedReceivedPart = srv != null && srv.isPeerCancelledWithDiscard();
+        String text = appContext.getString(peerDiscardedReceivedPart
+                ? R.string.share_peer_cancelled_discarded
+                : R.string.share_peer_cancelled);
         resultText = text;
         HFXLog.d("task " + taskId + ": " + text);
         try {
             main.post(() -> {
                 try {
                     // 电脑端取消不是用户在本机点的，面板 800ms 就自己收起来了，
-                    // 用长一点的 toast 保证用户能看清「已取消 / 可续传」
+                    // 用长一点的 toast 保证用户能看清「已取消」及保留/不保留原因
                     Toast.makeText(appContext, text, Toast.LENGTH_LONG).show();
                 } catch (Throwable ignored) {
                 }
@@ -1578,6 +1604,22 @@ public final class SendTask {
 
     public boolean isSuspended() {
         return state == STATE_SUSPENDED;
+    }
+
+    /**
+     * True while this task is actively sending but the shared connection gate
+     * is held by a pause command from the PC (PAUSE_REPLY / applyPcPause).
+     * Such a pause never changes the local task state, so UI and resume() must
+     * consult this effective state instead of pausedByUser alone.
+     */
+    public boolean isPausedByConnection() {
+        HFXServer srv = server;
+        return srv != null && state == STATE_SENDING && srv.isTransferPaused();
+    }
+
+    /** Effective pause for the share panel: local pause, hand-over, or PC pause. */
+    public boolean isEffectivelyPaused() {
+        return isPausedByUser() || isSuspended() || isPausedByConnection();
     }
 
     public boolean isWaiting() {

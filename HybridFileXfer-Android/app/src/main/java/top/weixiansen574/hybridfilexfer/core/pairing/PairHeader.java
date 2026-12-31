@@ -35,6 +35,21 @@ public final class PairHeader {
     public static final byte[] MAGIC = {'H', 'F', 'X', 'T'};
     /** 控制通道的协议头 "HFXC"；与控制通道无关，但分类器要能把它和 HFXT 分开。 */
     public static final byte[] MAGIC_CONTROL = {'H', 'F', 'X', 'C'};
+    /**
+     * 扫码配对的协议头 {@code "HFXQ"}：**仍然是控制通道**（4 字节 + 同一个 i32 版本号 319），
+     * 只多说明一件事 —— 这条控制连接要凭「扫到的二维码」里那 32 字节密钥走 PAIR。
+     *
+     * <p><b>为什么另开一个头而不是复用 HFXC</b>：HFXC 的语义是「按本机配对开关走」。
+     * 扫码这条路的前提恰恰是「手机可能压根没打开配对开关」（用户就扫个码，不该先被要求
+     * 去设置里开开关）。如果复用 HFXC，手机只能靠"HELLO 里有没有 bit1"反推，而那时
+     * 它**已经**按开关选好了 PairSession —— 要么白进一次配对（开关关着时是明文路径，
+     * 收到 PAIR 帧会把 HELLO 当前缀帧读错位），要么降级成明文。分开之后，
+     * 「这次连接要什么凭据」在**读第一个字段之前**就已经确定，没有反推、没有回退。
+     *
+     * <p>旧电脑端不认识 HFXQ（也永远不会发），所以这条头只可能来自新版电脑 —— 单纯是
+     * 加法，旧路径一个字节都不变。
+     */
+    public static final byte[] MAGIC_CONTROL_QR = {'H', 'F', 'X', 'Q'};
 
     public static final int CSALT_LEN = 16;
     public static final int KCOMMIT_LEN = 8;
@@ -140,6 +155,17 @@ public final class PairHeader {
                 && buf[2] == MAGIC_CONTROL[2] && buf[3] == MAGIC_CONTROL[3];
     }
 
+    /**
+     * 前 4 个字节是不是**扫码配对**的控制头 HFXQ。
+     *
+     * <p>和 {@link #isControl} 一样只做 4 字节比较：它同样是控制通道，后面的版本号（i32）
+     * 必须留在 socket 里给握手套接读 —— 这里多消费一个字节，握手就会读到错位的版本号。
+     */
+    public static boolean isControlQr(byte[] buf, int len) {
+        return len >= 4 && buf[0] == MAGIC_CONTROL_QR[0] && buf[1] == MAGIC_CONTROL_QR[1]
+                && buf[2] == MAGIC_CONTROL_QR[2] && buf[3] == MAGIC_CONTROL_QR[3];
+    }
+
     // ---- 分类器的一份"纯函数"版本（accept 线程的判断表就这一张） ----
 
     /** 说完了前 4 个字节：控制通道（HFXC）。 */
@@ -152,6 +178,15 @@ public final class PairHeader {
     public static final int VERDICT_SILENT = 4;
     /** 说话但说的不是这两种头，或者半截头。 */
     public static final int VERDICT_INVALID = 5;
+    /**
+     * 说完了前 4 个字节：**扫码配对的**控制通道（HFXQ）。
+     *
+     * <p>它单独有一个判据值（而不是和 HFXC 合并成"都是控制通道"），因为 accept 线程
+     * 要拿它来决定「这条控制通道该不该交出去」：没有有效邀请时，HFXQ 必须和乱码一样
+     * 被关掉（见 {@link #classify(byte[], int, boolean, boolean)}）。合并成一个值的话，
+     * 那段判定就只能落在调用方 —— 而调用方正是最难单测的那层。
+     */
+    public static final int VERDICT_CONTROL_QR = 6;
 
     /**
      * 拿"已经读到的字节"判下一步。
@@ -164,11 +199,31 @@ public final class PairHeader {
      *                    这正是"配对开关关着时行为与 3.7.1 逐字节一致"的落点。
      */
     public static int classify(byte[] buf, int len, boolean boundWanted) {
+        return classify(buf, len, boundWanted, true);
+    }
+
+    /**
+     * 同上，并额外说明「本机现在有没有一枚有效的扫码邀请」。
+     *
+     * <p><b>为什么 HFXQ 要受邀请约束</b>：HFXQ 的含义是「我要凭二维码里那把密钥认证」。
+     * 本机没有邀请时，这条连接无论握手成不成功都不该被接：接了也无从验证（没有密钥），
+     * 而不验证就接 = 把「扫码」变成「谁都能连」。所以没有邀请时它**与乱码同等对待**，
+     * 直接关掉（调用方看到的就是 {@link #VERDICT_INVALID}）。这与普通配对开关无关：
+     * 开关开着、PairSession 也在，也不改变这条 —— HFXQ 只认邀请。
+     *
+     * @param qrInviteLive 本机是否有一枚已挂上、未过期、未被用掉的扫码邀请
+     */
+    public static int classify(byte[] buf, int len, boolean boundWanted, boolean qrInviteLive) {
         if (len <= 0) {
             return VERDICT_SILENT;
         }
         if (len < 4) {
             return VERDICT_INVALID;
+        }
+        if (isControlQr(buf, len)) {
+            // 顺序要紧：先判 HFXQ 再判 HFXC。两者首字节不同，顺序其实无所谓，
+            // 但反过来写成"先 HFXC"会让后来读代码的人以为 HFXQ 是 HFXC 的一个子情况。
+            return qrInviteLive ? VERDICT_CONTROL_QR : VERDICT_INVALID;
         }
         if (isControl(buf, len)) {
             return VERDICT_CONTROL;
@@ -188,6 +243,22 @@ public final class PairHeader {
     /** "HFXC" 的 ASCII 字节（控制通道协议头，分类器用）。 */
     public static byte[] controlMagic() {
         return Arrays.copyOf(MAGIC_CONTROL, MAGIC_CONTROL.length);
+    }
+
+    /** "HFXQ" 的 ASCII 字节（扫码配对控制头）。 */
+    public static byte[] controlQrMagic() {
+        return Arrays.copyOf(MAGIC_CONTROL_QR, MAGIC_CONTROL_QR.length);
+    }
+
+    /**
+     * 这份 4 字节头是不是「凭二维码密钥走 PAIR」的那一种。
+     *
+     * <p>握手层用它代替「== HFXC」那条硬比较：两个头都合法，但语义不同 ——
+     * HFXC 走本机配对开关，HFXQ 走这次连接自己带的密钥（见
+     * {@code PairHandshake.respond} 的 qrSecret 参数）。
+     */
+    public static boolean isQrControlHeader(byte[] header) {
+        return header != null && header.length >= 4 && isControlQr(header, 4);
     }
 
     /** 魔术的 ASCII 形式（日志用）。 */

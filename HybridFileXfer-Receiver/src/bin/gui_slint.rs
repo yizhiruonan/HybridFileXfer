@@ -142,6 +142,12 @@ struct State {
     pin_since: Option<Instant>,
     pin_rx: Receiver<Vec<String>>,
     pin_tx: Sender<Vec<String>>,
+    /// 每台设备当前生效的限速（MB/s，0 = 不限速），按会话键（ADB 串号 / ip:port）索引。
+    ///
+    /// 这是「界面这一份」的缓存：tick 每转一圈拿 ratelimit::device_limit(key).configured_mb()
+    /// 和它比，变了才写回 model —— 否则每个 tick 都重建 device-rows，正在编辑的输入框会被
+    /// 反复重建、光标和草稿全丢。用户提交（device-limit-changed）也先写这里，再灌 ratelimit。
+    device_limits: std::collections::HashMap<String, i32>,
 }
 
 impl State {
@@ -167,6 +173,7 @@ impl State {
         // 用户得再点一次才真的停（线程这时才收完尾）。
         self.devices.clear();
         self.device_order.clear();
+        self.device_limits.clear();
         // 名字留着：同一台手机再连上来不用再问一遍（序列号不会变）
         self.name_pending.clear();
         self.state = EngineState::Stopped;
@@ -192,6 +199,12 @@ impl State {
             adb_search_dir: self.exe_dir.clone(),
             local_port: port,
             pinned: false,
+            #[cfg(feature = "cpui-pilot")]
+            receive_observer: None,
+            #[cfg(feature = "cpui-pilot")]
+            send_observer: None,
+            #[cfg(feature = "cpui-pilot")]
+            send_progress_observer: None,
         };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop);
@@ -1083,12 +1096,26 @@ fn sorted_serials(s: &State) -> Vec<String> {
     serials
 }
 
-/// 设备真名（手机自己报的）；还没解析出来就用序列号前 8 位顶着
+/// 名字还没解析出来时用的兜底显示名。
+///
+/// ADB 串号（如 "R5CT1234ABC"）取前 8 位足够区分；但**局域网 / 扫码 / 指定 IP** 的会话键
+/// 是 "ip:port"（如 "192.168.3.117:5740"），取前 8 位会得到 "192.168."，
+/// 两台 192.168.3.117 / 192.168.3.123 就分不出来了 —— 而「设备」页每张卡片要按这台
+/// 单独设限速，名字一样会改错设备。所以能解析成 SocketAddr 的直接显示 IP（端口固定
+/// 5740，不必占地方），解析不了再退回前 8 位。
+fn fallback_device_name(key: &str) -> String {
+    if let Ok(addr) = key.parse::<std::net::SocketAddr>() {
+        return addr.ip().to_string();
+    }
+    key.chars().take(8).collect()
+}
+
+/// 设备真名（手机自己报的）；还没解析出来就用兜底名（见 [fallback_device_name]）
 fn device_display_name(s: &State, serial: &str) -> String {
     s.device_names
         .get(serial)
         .cloned()
-        .unwrap_or_else(|| serial.chars().take(8).collect())
+        .unwrap_or_else(|| fallback_device_name(serial))
 }
 
 /// 推送小窗第 1 屏每台设备下面那行灰字
@@ -1101,6 +1128,31 @@ fn device_status_text(state: &EngineState) -> String {
         // 未配对：重试一万次也不会变，标签必须和「重试中」区分开
         EngineState::Blocked(_) => "未配对 · 不会自动重试".to_string(),
         EngineState::Stopped => "已断开".to_string(),
+    }
+}
+
+/// 把「设备」页某一张卡片上的限速框恢复成给定值（key 匹配那一行）。
+///
+/// 用在「用户输入了非法值被拒绝」时：把框刷回这台当前生效的值，别让框里留着
+/// 那串打错的字（否则用户以为已经改了）。只改 model 里对应那一行的 limit-text，
+/// 不动别的行 —— 重建整个 device-rows 会把别处正在编辑的草稿一起冲掉。
+fn restore_device_limit_text(ui: &AppWindow, key: &str, mb: i32) {
+    let pairs = ui.get_device_rows();
+    let text: slint::SharedString = mb.to_string().into();
+    for i in 0..pairs.row_count() {
+        let Some(mut pair) = pairs.row_data(i) else { continue };
+        let mut changed = false;
+        if pair.left.key.as_str() == key {
+            pair.left.limit_text = text.clone();
+            changed = true;
+        }
+        if pair.has_right && pair.right.key.as_str() == key {
+            pair.right.limit_text = text.clone();
+            changed = true;
+        }
+        if changed {
+            pairs.set_row_data(i, pair);
+        }
     }
 }
 
@@ -1417,7 +1469,7 @@ const CURVE_SAMPLE_MS: u128 = 40;
 /// 再密既看不出来，也让 commands 字符串白长。
 /// 注意：抽稀的步长是 CURVE_BINS / CURVE_DRAW_POINTS 的**常数比**，不随进度变化 ——
 /// 这正是「画过的曲线不会乱动」的关键（以前按当前点数算步长，每帧都在挪）。
-const CURVE_DRAW_POINTS: usize = 200;
+const CURVE_DRAW_POINTS: usize = 100;
 
 /// 流光那条亮带的几何参数（照抄 Windows 原生 WPF 默认模板，参见 app.slint 里 band 的注释）。
 ///
@@ -1456,10 +1508,12 @@ struct OpTrack {
     curve_last_at: Option<std::time::Instant>,
     curve_last_progress: f32,
     curve_max_speed: f32,
-    curve_peak_win: Vec<f32>,
     curve_win: Vec<(std::time::Instant, u64)>,
     curve_path_progress: f32,
-    curve_path_at: Option<std::time::Instant>,
+    curve_path_max_speed: f32,
+    curve_path_tip_y: f32,
+    chart_fill: Option<f32>,
+    chart_frame_at: Option<std::time::Instant>,
     /// 上次拼出来的 Path commands：这帧不用重建时原样写回去（字符串就不用动）
     curve_cmds: String,
     /// 黑线的显示位置：每帧朝目标值追 22%，不在 5Hz 的速率刷新上跳格子
@@ -1518,10 +1572,12 @@ impl OpTrack {
             curve_last_at: None,
             curve_last_progress: 0.0,
             curve_max_speed: 0.0,
-            curve_peak_win: Vec::new(),
             curve_win: Vec::new(),
             curve_path_progress: -1.0,
-            curve_path_at: None,
+            curve_path_max_speed: 0.0,
+            curve_path_tip_y: 76.0,
+            chart_fill: None,
+            chart_frame_at: None,
             curve_cmds: String::new(),
             guide_y_disp: None,
             flow_phase: 0.0,
@@ -1561,10 +1617,12 @@ impl OpTrack {
         self.curve_last_at = None;
         self.curve_last_progress = 0.0;
         self.curve_max_speed = 0.0;
-        self.curve_peak_win.clear();
         self.curve_win.clear();
         self.curve_path_progress = -1.0;
-        self.curve_path_at = None;
+        self.curve_path_max_speed = 0.0;
+        self.curve_path_tip_y = 76.0;
+        self.chart_fill = None;
+        self.chart_frame_at = None;
         self.curve_cmds.clear();
         self.guide_y_disp = None;
         self.rows_prev = None;
@@ -1886,8 +1944,13 @@ impl OpTrack {
             self.curve_cur_progress = 0.0;
             self.curve_last_at = None;
             self.curve_max_speed = 0.0;
-            self.curve_peak_win.clear();
             self.curve_win.clear();
+            self.curve_path_progress = -1.0;
+            self.curve_path_max_speed = 0.0;
+            self.curve_path_tip_y = 76.0;
+            self.chart_fill = None;
+            self.chart_frame_at = None;
+            self.guide_y_disp = None;
         }
         self.curve_last_progress = fill_frac;
         // ---- 曲线专用速率：300ms 滑窗 ----
@@ -1920,29 +1983,6 @@ impl OpTrack {
         } else {
             0.0
         };
-        // ---- 量程：最近 5 秒的 90 分位 × 1.1 ----
-        // 用**分位数**而不是最大值：偶发的突发（实测 66.8 MB/s，正常 21）会把「最大值」
-        // 顶到天上，量程跟着涨 3 倍，整条曲线被压成贴底。
-        self.curve_peak_win.push(curve_instant);
-        if self.curve_peak_win.len() > 125 {
-            self.curve_peak_win.remove(0);
-        }
-        let peak_now = {
-            let mut v: Vec<f32> = self.curve_peak_win.iter().copied().collect();
-            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let idx = ((v.len() as f32) * 0.9) as usize;
-            v.get(idx.min(v.len().saturating_sub(1))).copied().unwrap_or(0.0)
-        };
-        let want_max = chart_max_speed(peak_now);
-        if want_max > self.curve_max_speed {
-            // 涨：立刻跟上（不然曲线会冲出量程被削平）
-            self.curve_max_speed = want_max;
-        } else if self.curve_max_speed > want_max * 1.15 {
-            // 跌：只在水花明显偏大时收敛，每拍 0.2%
-            self.curve_max_speed = (self.curve_max_speed
-                - (self.curve_max_speed - want_max) * 0.002)
-                .max(want_max);
-        }
         let curve_due = self
             .curve_last_at
             .map(|t| curve_now.duration_since(t).as_millis() >= CURVE_SAMPLE_MS)
@@ -1964,8 +2004,8 @@ impl OpTrack {
             let ready_to_fill = from > 0.0 || v >= 1024.0;
             if std::env::var("HFX_DEBUG_CURVE").is_ok() {
                 log::info(&format!(
-                    "采样 fill={:.4} v={:.0} 量程={:.0} 峰值={:.0} from={:.4} upto={:.4}",
-                    fill_frac, v, self.curve_max_speed, peak_now, from, upto
+                    "采样 fill={:.4} v={:.0} 量程={:.0} from={:.4} upto={:.4}",
+                    fill_frac, v, self.curve_max_speed, from, upto
                 ));
             }
             if upto > from && ready_to_fill {
@@ -1989,46 +2029,48 @@ impl OpTrack {
                 }
                 self.curve_cur_progress = upto;
             }
+            if !finished {
+                // 用历史绘图序列的峰值，而不是拿当前瞬时读数驱动整张图缩放。
+                let peak = chart_local_peak(&self.curve_bins, self.curve_cur_progress);
+                self.curve_max_speed = decay_chart_scale(self.curve_max_speed, peak);
+            }
         }
-        // ---- 曲线 Path 降频重建 ----
-        // Path 每次换 commands 字符串，Slint 都要把 200 个点重新三角化 + 重绘，
-        // 这是整帧里最贵的一步。曲线右边界每涨 0.2%（600MB 文件约 1.2MB）才需要重画一次，
-        // 且最少间隔 150ms —— 视觉上完全看不出延迟，帧率却能提上去。
-        let path_due = self
-            .curve_path_at
-            .map(|t| t.elapsed().as_millis() >= 150)
-            .unwrap_or(true)
-            && (self.curve_cur_progress - self.curve_path_progress).abs() >= 0.002;
+        // 背景和曲线前沿共用一条进度。按实际帧间隔追赶，不超过真实进度。
+        let chart_dt = self.chart_frame_at.replace(curve_now)
+            .map_or(0.0, |prev| curve_now.duration_since(prev).as_secs_f32());
+        let target_fill = if bytes_full && !ctx.failed { 1.0 } else { fill_frac };
+        let chart_fill = animate_chart_fill(self.chart_fill, target_fill, chart_dt);
+        self.chart_fill = Some(chart_fill);
+
+        // 历史路径仍限频重绘；最后一小段单独绘制，逐帧把历史接到当前速度和进度。
+        // 留至少 1% 给前沿：即使进度暂时没变化，基准线和前沿也能一起上下移动。
+        let history_fill = (chart_fill - 0.01).max(0.0).min(self.curve_cur_progress);
+        let snapped_fill = (history_fill * 1000.0).floor() / 1000.0;
+        let path_due = self.curve_path_progress < 0.0 || (curve_due && !ctx.paused && !ctx.failed
+            && (snapped_fill != self.curve_path_progress
+                || self.curve_max_speed != self.curve_path_max_speed));
         if path_due {
-            self.curve_path_at = Some(std::time::Instant::now());
-            self.curve_path_progress = self.curve_cur_progress;
-            self.curve_cmds =
-                build_curve_path(&self.curve_bins, self.curve_cur_progress, self.curve_max_speed);
+            self.curve_path_progress = snapped_fill;
+            self.curve_path_max_speed = self.curve_max_speed;
+            (self.curve_cmds, self.curve_path_tip_y) = build_curve_path(
+                &self.curve_bins,
+                snapped_fill,
+                self.curve_path_max_speed,
+            );
         }
-        // 黑线：当前速度在刻度上的位置。暂停时钉在速度 0（贴底），
-        // 和「速度: 已暂停」那行字一致。
-        let guide_y = chart_guide_y(
-            if ctx.paused { 0.0 } else { speed as f32 },
-            self.curve_max_speed,
-        );
-        // 黑线：目标值是 0.1px 精度，但**每帧插值**逼近，所以线是连续滑动的。
+        let chart_bps = if ctx.paused { 0.0 } else { curve_instant };
+        let guide_y = chart_guide_y(chart_bps, self.curve_path_max_speed);
         let disp = match self.guide_y_disp {
-            // 第一帧 / 新一轮：直接落位，别从屏外滑进来
+            _ if ctx.paused => guide_y,
             None => guide_y,
-            Some(prev) => prev + (guide_y - prev) * 0.22,
+            Some(prev) => prev + (guide_y - prev) * (1.0 - (-chart_dt / 0.055).exp()),
         };
         self.guide_y_disp = Some(disp);
-        // 量化到整数像素再写属性：黑线是 1px 高的横线，亚像素位置没有意义（原生就是整数
-        // 像素）。而「速度: xx MB/秒」那行字的 y 绑在 guide-y 上，属性一变它就重排一次，
-        // 中文重排很贵 —— 60Hz 下每帧都重排，实测展开态吃 74% 单核。
         let quantized = disp.round();
-        // 参考图右上那行是「速度: 72.9 MB/秒」——单位沿用 human_speed 的量级切换
-        // （MB → KB → B），只把 "/s" 写成 "/秒"。暂停时写「已暂停」，别摆一个旧速率
-        // 和上面那行「已暂停」大字自相矛盾。
         let chart_speed = if ctx.paused {
             i18n::tr("已暂停", "paused").to_string()
         } else {
-            human_speed(speed).replace("/s", "/秒")
+            human_speed(chart_bps as f64).replace("/s", "/秒")
         };
         let speed_line = format!("{}: {}", i18n::tr("速度", "Speed"), chart_speed);
 
@@ -2079,6 +2121,9 @@ impl OpTrack {
             flow,
             flow_on,
             segs: self.segs_model.clone(),
+            chart_fill,
+            curve_history_end: self.curve_path_progress.max(0.0).min(chart_fill),
+            curve_history_y: self.curve_path_tip_y,
             curve_path: self.curve_cmds.clone().into(),
             guide_y: quantized,
             rows: self.rows_model.clone(),
@@ -2141,6 +2186,9 @@ fn waiting_op(device_name: &str, op_count: usize, item: &hfx_receiver::queue::Qu
         flow: 0.0,
         flow_on: false,
         segs: slint::ModelRc::new(slint::VecModel::from(Vec::<XferSeg>::new())),
+        chart_fill: 0.0,
+        curve_history_end: 0.0,
+        curve_history_y: 76.0,
         curve_path: "".into(),
         guide_y: 75.0,
         rows: slint::ModelRc::new(slint::VecModel::from(Vec::<XferRow>::new())),
@@ -2350,9 +2398,10 @@ fn fill_qr_window(win: &QrWindow) {
         return;
     };
     let token = hfx_receiver::qr::new_token();
-    let url = hfx_receiver::qr::pair_url(host, hfx_receiver::webserve::WEB_PORT, &token);
+    let secret = hfx_receiver::qr::new_pairing_secret();
+    let url = hfx_receiver::qr::secure_pair_url(host, hfx_receiver::webserve::WEB_PORT, &token, &secret);
     // 5 分钟：够用户拿起手机、对准屏幕、点确认；又不能长到让一枚被拍下的码长期有效
-    hfx_receiver::webserve::arm_invite(token.clone(), QR_TTL);
+    hfx_receiver::webserve::arm_invite(token, secret, QR_TTL);
     QR_DEADLINE.with(|slot| slot.set(Some(std::time::Instant::now() + QR_TTL)));
     // 重新出码要把上一枚的「过期」状态清掉，否则新码一出来就是灰的
     win.set_expired(false);
@@ -2369,16 +2418,15 @@ fn fill_qr_window(win: &QrWindow) {
             win.set_code(slint::Image::from_rgba8(pixels));
             // 窗口上只留一句话（用户要求精简）：令牌和连接串都不显示 ——
             // 手机端没有手输入口，写出来只会让人以为要输一遍。
-            // 令牌写进日志：真出问题时（比如"扫了没反应"）能一眼看到当时那枚码，
-            // 而不用让用户把屏幕拍下来。
             log::info(&format!(
-                "扫码连接：出码 {host}:{} 令牌 {token}（5 分钟内有效，一次性）",
+                "扫码连接：出码 {host}:{}（5 分钟内有效，一次性）",
                 hfx_receiver::webserve::WEB_PORT
             ));
-            win.set_status_text("用手机扫这个码".into());
+            win.set_status_text("请用手机 App 内的扫一扫扫码连接".into());
             win.set_expired(false);
         }
         Err(e) => {
+            hfx_receiver::webserve::disarm_invite();
             log::warn(&format!("扫码连接：二维码生成失败（{e}）"));
             win.set_status_text("二维码生成失败，看日志".into());
             win.set_expired(true);
@@ -2455,16 +2503,16 @@ fn paint_qr_frame() {
 }
 
 fn paint_window_frame(title: &str, dark: bool, color: (u8, u8, u8)) {
-    let Some(hwnd) = tray_win::find_window_titled(title) else {
+    let Some(hwnd) = tray_win::find_own_visible_window_titled(title) else {
         return;
     };
     tray_win::set_titlebar_dark(hwnd, dark);
-    tray_win::set_caption_color(hwnd, color.0, color.1, color.2);
+    tray_win::set_caption_color(hwnd, color.0, color.1, color.2, dark);
     // 外沿单独上色（= HfxTheme.border-strong-2）：Slint 那边不再画自己的边框，
     // 否则会在标题栏下面露出一道 1px 接缝（用户 12-05 要求消除）。
-    // set_caption_color 里已经把 34 号属性设成了标题栏色，所以这行必须在它之后。
     let border = if dark { (0x3A, 0x3A, 0x3A) } else { (0xE4, 0xE4, 0xE4) };
     tray_win::set_border_color(hwnd, border.0, border.1, border.2);
+    tray_win::redraw_window_frame(hwnd);
 }
 
 fn main() -> Result<(), slint::PlatformError> {
@@ -2474,10 +2522,19 @@ fn main() -> Result<(), slint::PlatformError> {
         .unwrap_or_else(|| PathBuf::from("."));
     let config_path = config::config_path(&exe_dir);
     let config = Config::load(&config_path);
-    // 307：把本机限速灌进限速器。握手时会把它报给手机，两边取非零最小值。
-    // 放在这里（而不是第一次传输时）是因为**握手**就要用到它 ——
+    // 307：把本机**聚合**限速灌进限速器（本机全部设备合计上限，不同步给手机）。
+    // 放在这里（而不是第一次传输时）是因为握手 / 发送路径就要用到它 ——
     // 而且进程启动时决定一次就够，之后改设置走 speed-limit-changed 回调再灌一次。
     hfx_receiver::ratelimit::set_configured_mb(config.speed_limit_mb as i64);
+    // 每设备限速：把 config.device_speed_limits 里持久化的值在引擎启动前灌进
+    // ratelimit::device_limit(key)。必须在 run_multi 起线程**之前**灌好 —— 会话线程
+    // 握手时按 device_limit(key).handshake_value() 报值，晚了就会先报 0（不限速）。
+    // 键就是会话键（ADB 串号 / ip:port），和界面提交、config 里存的是同一个。
+    for (key, mb) in &config.device_speed_limits {
+        if !key.trim().is_empty() {
+            hfx_receiver::ratelimit::device_limit(key).set_configured_mb(*mb as i64);
+        }
+    }
     let lang = config.lang.unwrap_or_else(detect_lang);
     i18n::set_lang(lang);
 
@@ -2575,6 +2632,7 @@ fn main() -> Result<(), slint::PlatformError> {
         pin_since: None,
         pin_rx,
         pin_tx,
+        device_limits: std::collections::HashMap::new(),
         state_rx,
         state_tx,
     }));
@@ -2605,18 +2663,19 @@ fn main() -> Result<(), slint::PlatformError> {
     let pair_win = PairWindow::new()?;
     // ---- 扫码连接（3.9）：电脑出码，手机扫 ----
     //
-    // 原理：二维码里装的是 hfx://pair?h=<电脑IP>&p=5742&t=<一次性令牌>。手机扫到之后
-    // 拿令牌 POST…严格说是 GET 到 http://<电脑IP>:5742/qr?t=…&pp=<手机的5740端口> 报到；
-    // 电脑按这次 HTTP 连接的**来源 IP** 认出是哪台手机，然后反向去连它的 5740。
-    // 协议里手机始终是服务端，所以「扫码」省掉的不是连接方向，而是「找 IP」这一步 ——
-    // 公司/学校的无线网经常把 UDP 广播掐掉（AP 隔离、多 VLAN），这时候广播发现永远
-    // 找不到手机，扫码却能连上。
+    // 二维码分别携带一次性报到令牌和绑定加密握手的密钥。
+    // /qr-v2 只传报到令牌；电脑依据 HTTP 来源地址反连手机并执行安全握手。
     let qr_win = QrWindow::new()?;
     // /qr 的回调跑在 webserve 的线程里：只往引擎的直连队列塞一条，不碰界面对象
     // （Slint 的窗口对象不是 Send，跨线程碰它直接编译不过）。
-    hfx_receiver::webserve::set_qr_hook(Box::new(|ip, port| {
-        engine::push_manual_peer(ip, port);
+    hfx_receiver::webserve::set_qr_hook(Box::new(|ip, port, secret, expires| {
+        engine::push_manual_peer(ip, port, secret, expires);
     }));
+    qr_win.window().on_close_requested(|| {
+        hfx_receiver::webserve::disarm_invite();
+        QR_DEADLINE.with(|slot| slot.set(None));
+        slint::CloseRequestResponse::HideWindow
+    });
     qr_win.on_close_clicked({
         let qr_weak = qr_win.as_weak();
         move || {
@@ -3540,10 +3599,12 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Err(e) = config.save(&path) {
                 log::warn(&format!("保存外观设置失败: {e}"));
             }
-            // 用户换了明暗：标题栏跟着一起变（DWM 画的那一条不归 Slint 管）
-            TITLEBAR_APPLY.with(|slot| {
-                if let Some(f) = slot.borrow().as_ref() {
-                    f();
+            // Let Slint finish the dropdown event and repaint its theme first. Read
+            // the current mode when the callback runs so rapid changes cannot apply a stale color.
+            slint::Timer::single_shot(std::time::Duration::from_millis(0), || {
+                let apply = TITLEBAR_APPLY.with(|slot| slot.borrow().clone());
+                if let Some(apply) = apply {
+                    apply();
                 }
             });
         });
@@ -3580,32 +3641,118 @@ fn main() -> Result<(), slint::PlatformError> {
         let st = Arc::clone(&state);
         let weak = ui.as_weak();
         ui.on_speed_limit_changed(move |text| {
-            // 宽容解析：空串 / 半截输入 / 乱字符一律当 0（不限速），并且**把输入框改回来**。
-            //
-            // 为什么不报错拦住：限速是个随手调的设置，为了一个打错的字符把人卡在
-            // 「设置不合法」前面不值得；回写成 0 至少语义明确（不限速），
-            // 用户看到框里变成 0 就知道自己没填成。
-            let mb = text.trim().parse::<u32>().unwrap_or(0).min(1000);
-            {
+            let trimmed = text.trim();
+            let parsed = if trimmed.is_empty() { Some(0) } else { trimmed.parse::<u32>().ok() };
+            let (effective, save) = {
                 let mut s = st.lock().unwrap();
-                if s.config.speed_limit_mb == mb {
+                match parsed.map(|value| value.min(1000)) {
+                    Some(mb) if s.config.speed_limit_mb != mb => {
+                        s.config.speed_limit_mb = mb;
+                        (mb, Some((s.config_path.clone(), s.config.clone())))
+                    }
+                    _ => (s.config.speed_limit_mb, None),
+                }
+            };
+            if let Some((path, config)) = save {
+                // 聚合上限只在电脑本机生效。
+                hfx_receiver::ratelimit::set_configured_mb(effective as i64);
+                if let Err(e) = config.save(&path) {
+                    log::warn(&format!("保存聚合限速失败: {e}"));
+                }
+            }
+            if let Some(ui) = weak.upgrade() {
+                ui.set_speed_limit_text(effective.to_string().into());
+            }
+        });
+    }
+    {
+        // 「设备」页每张卡片上那个限速框：回车 / 失焦提交。
+        //
+        // key 是这台设备的会话键（ADB 串号 / 局域网或扫码的 ip:port / 指定 IP 的 ip:port），
+        // 和 config.device_speed_limits 的键、ratelimit::device_limit 的键是同一个。
+        //
+        // 只处理**已连接**的设备：没连上的卡片上那个框是只读的（Slint 侧 enabled: false），
+        // 正常不会走到这里；万一走到，也按「不认识这台」忽略，别把占位卡片的空键写进配置。
+        let st = Arc::clone(&state);
+        let weak = ui.as_weak();
+        ui.on_device_limit_changed(move |key, text| {
+            // A focus-loss callback can fire while the timer is rebuilding the row model.
+            // Apply the edit on the next event-loop turn, after the timer has dropped State.
+            let st = Arc::clone(&st);
+            let weak = weak.clone();
+            let _ = slint::invoke_from_event_loop(move || {
+                let key = key.to_string();
+                if key.trim().is_empty() {
                     return;
                 }
-                s.config.speed_limit_mb = mb;
-                let path = s.config_path.clone();
-                let config = s.config.clone();
-                drop(s);
-                if let Err(e) = config.save(&path) {
-                    log::warn(&format!("保存限速设置失败: {e}"));
+                // 解析：**空串 = 0（不限速）**；非空但解析不了（打错字 / 半截数字 / 乱字符）→
+                // **拒绝**，不落盘、不生效，并把输入框恢复成这台当前生效的值 ——
+                // 不能把一个手滑的字符悄悄当成「不限速」，那样用户以为限了其实没限。
+                // 显式输入 0 是合法的（0 = 不限速，是用户明确的选择）。
+                let trimmed = text.trim();
+                let mb = if trimmed.is_empty() {
+                    0u32
+                } else {
+                    match trimmed.parse::<u32>() {
+                        Ok(v) => v.min(1000),
+                        Err(_) => {
+                            log::warn(&format!(
+                                "单设备限速输入无效（{trimmed:?}），已忽略并恢复原值"
+                            ));
+                            // 把框恢复成当前生效值：直接写回 model 里这一行的 limit_text
+                            // （不能递归 invoke 回调 —— 会无限循环）。找得到这一行就改它。
+                            let cur = st
+                                .lock()
+                                .unwrap()
+                                .device_limits
+                                .get(&key)
+                                .copied()
+                                .unwrap_or(0);
+                            if let Some(ui) = weak.upgrade() {
+                                restore_device_limit_text(&ui, &key, cur);
+                            }
+                            return;
+                        }
+                    }
+                };
+                // 在锁内只做「判断 + 改内存 + 决定要不要落盘」，不在持锁时碰 UI、不递归回调。
+                let (need_save, path, config) = {
+                    let mut s = st.lock().unwrap();
+                    // 只认**当前确实已连接**的那台：等待 / 重试 / 未配对 / 已停止 / 占位卡片
+                    // 都不接受（Slint 侧那个框是只读的，正常走不到，这里再兜一层）。
+                    if !matches!(s.devices.get(&key), Some(EngineState::Connected(_))) {
+                        return;
+                    }
+                    // 是否要落盘：看 config 里**有没有**这个键、值是否不同 ——
+                    // 不能只看 device_limits 缓存。缓存里可能是「生效值」（比如启动时从配置灌的、
+                    // 或对端握手定下来的），而用户这次是**显式**提交 0，配置里原本没有这个键，
+                    // 那就得把显式 0 写进去（0 = 不限速，是用户的选择，不能当成「没配置」）。
+                    let stored = s.config.device_speed_limits.get(&key).copied();
+                    let need_save = stored != Some(mb);
+                    if need_save {
+                        s.config.device_speed_limits.insert(key.clone(), mb);
+                    }
+                    // 缓存更新成这次的生效值（下一步灌进 ratelimit）。
+                    s.device_limits.insert(key.clone(), mb as i32);
+                    (
+                        need_save,
+                        s.config_path.clone(),
+                        s.config.clone(),
+                    )
+                };
+                if need_save {
+                    if let Err(e) = config.save(&path) {
+                        log::warn(&format!("保存单设备限速失败: {e}"));
+                    }
                 }
-            }
-            // 立即生效，并且**连着的手机也跟着变**（308 起两端共用一个值）：
-            // set_configured_mb 会提升代次，会话线程发现后发一帧 SPEED_LIMIT，
-            // 手机那边改自己的 SpeedLimiter 并把它的设置页也刷成这个数。
-            hfx_receiver::ratelimit::set_configured_mb(mb as i64);
-            if let Some(ui) = weak.upgrade() {
-                ui.set_speed_limit_text(mb.to_string().into());
-            }
+                hfx_receiver::ratelimit::device_limit(&key).set_configured_mb(mb as i64);
+                // 把框**规范化**成真正生效的值：输入 1200 会被钳到 1000，框里不能还留着 1200
+                // （否则用户以为限了 1200，实际 1000）。空串提交后也刷成 "0"。
+                // 只改这一行的 limit-text，不重建整个 model —— 别处正在编辑的草稿不受影响。
+                if let Some(ui) = weak.upgrade() {
+                    restore_device_limit_text(&ui, &key, mb as i32);
+                }
+            });
         });
     }
     {
@@ -3687,7 +3834,6 @@ fn main() -> Result<(), slint::PlatformError> {
         let mut boot_hidden = false;
         // 上一次刷进输入框的限速值，用来判断「需要不要再刷一次」。
         // 手机推来新值时（含握手定下来的共用值）就把它写进配置和输入框。
-        let mut limit_shown = hfx_receiver::ratelimit::configured_mb();
 
         // ---- 「发送到手机」小窗 ----
         let push_weak = push_win.as_weak();
@@ -3820,8 +3966,22 @@ fn main() -> Result<(), slint::PlatformError> {
                 // 已经点了停止：引擎线程收尾时还会推几条消息过来，别再让界面跳回「已连接」
                 if !engine_running || matches!(next, EngineState::Stopped) {
                     s.devices.remove(&device);
+                    s.device_limits.remove(&device);
                 } else {
                     s.devices.insert(device, next);
+                }
+            }
+            // A phone can change this value without changing connection state.
+            // Refresh just its row; never write into the PC aggregate setting.
+            let remote_limits: Vec<_> = s.devices.iter().filter_map(|(key, status)| {
+                if !matches!(status, EngineState::Connected(_)) { return None; }
+                let value = hfx_receiver::ratelimit::device_limit(key).configured_mb();
+                (s.device_limits.get(key) != Some(&value)).then(|| (key.clone(), value))
+            }).collect();
+            for (key, value) in remote_limits {
+                s.device_limits.insert(key.clone(), value);
+                if !changed && !s.expanded_dirty {
+                    restore_device_limit_text(&ui, &key, value);
                 }
             }
             // 后台查回来的「当前 adb 里有哪几台」：给「钉的串号对不上」那句提示用
@@ -3999,7 +4159,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 serials.sort();
                 s.device_order = serials.clone();
                 let mut rows: Vec<DeviceRow> = Vec::with_capacity(count);
-                for serial in &s.device_order {
+                // 遍历克隆出来的 serials（不是 &s.device_order）：循环体里要改 s.device_limits，
+                // 借 &s.device_order 的同时再可变借 s 会 E0502。
+                for serial in &serials {
                     let state = &s.devices[serial];
                     let (label, detail) = match state {
                         EngineState::Connected(names) => (
@@ -4011,6 +4173,18 @@ fn main() -> Result<(), slint::PlatformError> {
                         EngineState::Blocked(reason) => ("未配对", reason.clone()),
                         EngineState::Stopped => ("已停止", String::new()),
                     };
+                    // 只有**已连接**的设备才允许改它的单设备限速：等待 / 重试 / 未配对 / 已停止
+                    // 的卡片上那个框只读（Slint 侧 enabled: false），显示「—」。
+                    let editable = matches!(state, EngineState::Connected(_));
+                    // 生效值以 ratelimit 里那份为准（用户改的、启动时从配置灌的、对端握手定下来的
+                    // 都在这份里）。缓存到 s.device_limits，变了才写回 model —— 见 State 字段注释。
+                    let limit_now = hfx_receiver::ratelimit::device_limit(serial).configured_mb();
+                    s.device_limits.insert(serial.clone(), limit_now);
+                    let limit_text = if editable {
+                        limit_now.to_string()
+                    } else {
+                        String::new()
+                    };
                     let progress = hfx_receiver::receiver::progress_for(serial);
                     let (path, done, total, session_bytes, files) = progress.snapshot();
                     let detail = if detail.is_empty() {
@@ -4019,19 +4193,23 @@ fn main() -> Result<(), slint::PlatformError> {
                         format!("{}\n已接收 {} · {} 个文件", detail, human(session_bytes), files)
                     };
                     let _ = (path, done, total);
-                    // 名字用手机自己报的（「Xiaomi Pad 7 Pro」）；还没解析出来就先顶序列号前 8 位，
-                    // 一秒钟后自然会被换成真名
+                    // 名字用手机自己报的（「Xiaomi Pad 7 Pro」）；还没解析出来就用兜底名
+                    // （ADB 串号取前 8 位；ip:port 会话键显示 IP —— 见 fallback_device_name）。
+                    // 一秒钟后自然会被换成真名。
                     let shown_name = s
                         .device_names
                         .get(serial)
                         .cloned()
-                        .unwrap_or_else(|| serial.chars().take(8).collect::<String>());
+                        .unwrap_or_else(|| fallback_device_name(serial));
                     rows.push(DeviceRow {
                         name: shown_name.into(),
                         state: label.into(),
                         rate: human(session_bytes).into(),
                         detail: detail.into(),
                         expanded: s.expanded.contains(serial),
+                        limit_text: limit_text.into(),
+                        limit_editable: editable,
+                        key: serial.clone().into(),
                     });
                 }
                 // 平板模型给"选择接收设备"卡片用；配对模型给一行两个的设备卡片用
@@ -4050,6 +4228,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             rate: "".into(),
                             detail: "".into(),
                             expanded: false,
+                            limit_text: "".into(),
+                            limit_editable: false,
+                            key: "".into(),
                         }),
                         left,
                     });
@@ -4555,39 +4736,6 @@ fn main() -> Result<(), slint::PlatformError> {
             if launch_at_boot && !boot_hidden && ui.get_tray() {
                 boot_hidden = true;
                 tray_win::hide_main_window(WINDOW_TITLE);
-            }
-
-            // ---- 限速：手机那边改了要反映到本机 ----------------
-            //
-            // 308 起两端共用一个值，谁改都推给对方。手机推来的值由会话线程写进
-            // ratelimit（adopt_configured_mb），这里发现和界面上显示的不一样就更新
-            // 配置 + 输入框，并落盘 —— 否则用户下次开程序，框里又是旧数。
-            // 配置文件无论如何都要跟着写 —— 那是真正生效的值，和光标在哪无关。
-            //
-            // 注意：这里**不能**再 st.lock() 一次 —— tick 开头（1756 行）已经拿到那把锁
-            // 并一直持有到最后，同线程重复 lock 就是自己把自己锁死（界面直接定住，
-            // 配置也一直存不下去）。所以直接改手里这份 s。
-            let limit_now = hfx_receiver::ratelimit::configured_mb();
-            if limit_now != limit_shown {
-                limit_shown = limit_now;
-                if s.config.speed_limit_mb != limit_now as u32 {
-                    s.config.speed_limit_mb = limit_now as u32;
-                    let path = s.config_path.clone();
-                    let config = s.config.clone();
-                    if let Err(e) = config.save(&path) {
-                        log::warn(&format!("保存同步来的限速值失败: {e}"));
-                    }
-                }
-                // 共用值就是真值：**每次都写进框**，不看用户有没有在打字。
-                //
-                // 之前这里加了个「用户手上有没提交的字就跳过刷新」的闸门，本意是别抢
-                // 他的光标。但那个闸门两头坏事：手机刚改完、电脑这边框里还留着半截旧
-                // 字，界面就一直显示旧值（用户说的「没有及时刷新出来」）；等他一点别处
-                // 失焦，那行旧字又会被当成「用户改的」推回手机，把手机刚设的值顶回去。
-                // 共用值只有一份，对端改了就以对端为准，框跟着变。
-                // 顺手把「手里有未提交输入」的标志清掉，失焦时就不会再提交一遍。
-                ui.set_speed_limit_text(limit_now.to_string().into());
-                ui.set_limit_typed(false);
             }
 
             // ---- 传输进度 ----
@@ -5236,6 +5384,9 @@ fn main() -> Result<(), slint::PlatformError> {
                             flow: 0.0,
                             flow_on: false,
                             segs: slint::ModelRc::new(slint::VecModel::from(Vec::<XferSeg>::new())),
+                            chart_fill: 0.0,
+                            curve_history_end: 0.0,
+                            curve_history_y: 76.0,
                             curve_path: "".into(),
                             guide_y: 75.0,
                             rows: slint::ModelRc::new(slint::VecModel::from(Vec::<XferRow>::new())),
@@ -5476,9 +5627,9 @@ fn main() -> Result<(), slint::PlatformError> {
             // 三页一样高，所以**切标签页窗口高度不变**（不会跳）——
             // 只有内容真的变多才长高，下面每一项都能在 app.slint 里对着算出来：
             //
-            //   · 设备页：一行两台 46 高的卡片，行距 6；
+            //   · 设备页：一行两台 68 高的卡片（多了一行「限速」22px），行距 6；
             //     卡片 = 上下内边距 20 + 标题行 22 + 间距 6 + 分隔线 1 + 间距 6 = 55，
-            //     列表 = rows*46 + (rows-1)*6 + 间距 6 + 通道行 15 = rows*46 + (rows-1)*6 + 21。
+            //     列表 = rows*68 + (rows-1)*6 + 间距 6 + 通道行 15 = rows*68 + (rows-1)*6 + 21。
             //   · 设置页第二层标签（12-05 起）：卡片内边距 20 + 标签栏 26 + 间距 4
             //     + 内容 94 = 144，<= PAGE_H 146（余 2px 给取整误差）。94 是「连接」
             //     那一栏的上限：限速行 32 + 间距 5 + 端口行 32 + 间距 5 + 开机启动 20；
@@ -5506,7 +5657,7 @@ fn main() -> Result<(), slint::PlatformError> {
             let dev_grow = if s.devices.is_empty() {
                 0.0
             } else {
-                (55.0 + dev_rows * 46.0 + (dev_rows - 1.0) * 6.0 + 21.0 - PAGE_H).max(0.0)
+                (55.0 + dev_rows * 68.0 + (dev_rows - 1.0) * 6.0 + 21.0 - PAGE_H).max(0.0)
             };
             // ---- 「设备」页的「已信任的设备」卡 ----
             //
@@ -5873,36 +6024,53 @@ fn human_speed(bps: f64) -> String {
 ///     纵向 1:1 的像素，y=76 正好落在主体底沿 —— 面积的下沿就在那里。
 ///   * 横向 1000 由 viewbox 拉成条内宽，所以 Rust 不需要知道条子到底多宽。
 ///
-/// 纵轴量程（`max_speed`）不是「历史最大值」，而是由 [[chart_max_speed]] 算出来的
-/// 一个「整齐刻度」：原生实测 25 帧，曲线峰值稳定落在量程 55%~60% 的高度，
-/// 即 maxSpeed ≈ 峰值 × 1.65 再取整到 1/1.5/2/2.5/3/4/5/6/8 × 10^k。
-/// 用整齐刻度而不是峰值本身，黑线（当前速度）和曲线才共用同一把尺子，
-/// 两者不会因为归一化口径不同而互相打架。
-///
-fn build_curve_path(bins: &[f32], progress: f32, max_speed: f32) -> String {
-    // 纵向坐标仍然用 0..76（= 图表主体高度，1:1 像素），但曲线的**振幅只有 35px**：
-    // 原生实测（naive-00 逐列量「条底 - 深绿顶边」）稳定落在 12..35px，
-    // 满高 76px 是「自己想的撑满好看」，真机一比就露馅（深绿成了一大块高墙）。
+/// 历史面积和当前速度指示线共用量程与纵坐标映射。
+fn build_curve_path(bins: &[f32], progress: f32, max_speed: f32) -> (String, f32) {
     const VW: f32 = 1000.0;
     const BODY_H: f32 = 76.0;
-    const AMP: f32 = 35.0;
     let upto = progress.clamp(0.0, 1.0);
-    if upto <= 0.0 {
+    if upto <= 0.0 || bins.is_empty() {
         // 还没有采样（刚打开 / 还没开始）：给空串，Slint 那边 Path 什么都不画，
         // 剩下的网格就是这个状态该有的样子。
-        return String::new();
+        return (String::new(), BODY_H);
     }
-    let max_v = max_speed.max(1.0);
     let x_of = |p: f32| (p.clamp(0.0, 1.0) * VW).round();
-    let y_of = |v: f32| (BODY_H - (v / max_v).clamp(0.0, 1.0) * AMP).round();
-    let ends = ((upto * bins.len() as f32).ceil() as usize).min(bins.len());
-    // ---- 平滑：两遍 ±2 滑动平均（等价于三角核）----
-    // 原生那条是**规整的三角齿**（naive-00 逐列量：35,35,35,19,20,16,12,13,17,20,18,13,12），
-    // 齿距很均匀。我们这边源数据更碎（40ms 采样 + 块计数的量化），
-    // 直接用会画成一把毛刷。两遍 ±2 之后碎噪声被压下去、周期性的起伏留下来。
-    //
-    // 只影响绘制，不改写进格子的值（所以画过的部分依然一个像素都不动）。
-    // 预先把整段平滑好：平滑是逐点独立算的，不存在「这一帧多算几格就变样」的问题。
+    let y_of = |v: f32| chart_speed_y(v, max_speed).round();
+    let sm = chart_smoothed_bins(bins, upto);
+    let ends = sm.len();
+    let smooth = |i: usize| -> f32 { sm[i] };
+
+    // ---- 抽稀：按**固定步长**取至多 CURVE_DRAW_POINTS 个点 ----
+    // 步长只由 CURVE_BINS/CURVE_DRAW_POINTS 决定，和已画了多少无关 ——
+    // 所以同一格每一帧抽到的永远是自己，曲线不会因为抽稀而左右挪。
+    let mut out = String::with_capacity(CURVE_DRAW_POINTS * 22 + 32);
+    out.push_str(&format!("M 0 {}", BODY_H));
+    if bins.len() <= CURVE_DRAW_POINTS {
+        for i in 0..ends {
+            let x = x_of(((i as f32 + 0.5) / bins.len() as f32).min(upto));
+            out.push_str(&format!(" L {} {}", x, y_of(smooth(i))));
+        }
+    } else {
+        let step = bins.len() as f32 / CURVE_DRAW_POINTS as f32;
+        for k in 0..CURVE_DRAW_POINTS {
+            let i = ((k as f32 + 0.5) * step) as usize;
+            if i >= ends {
+                break;
+            }
+            let x = x_of(((i as f32 + 0.5) / bins.len() as f32).min(upto));
+            out.push_str(&format!(" L {} {}", x, y_of(smooth(i))));
+        }
+    }
+    // 右边界 = 当前进度：面积只铺到已完成的地方，未完成区间里没有面积。
+    let last_x = x_of(upto);
+    let last_y = y_of(smooth(ends.saturating_sub(1)));
+    out.push_str(&format!(" L {} {}", last_x, last_y));
+    out.push_str(&format!(" L {} {} Z", last_x, BODY_H));
+    (out, last_y)
+}
+
+fn chart_smoothed_bins(bins: &[f32], progress: f32) -> Vec<f32> {
+    let ends = ((progress.clamp(0.0, 1.0) * bins.len() as f32).ceil() as usize).min(bins.len());
     let mut sm: Vec<f32> = bins[..ends].to_vec();
     for _ in 0..2 {
         let prev = sm.clone();
@@ -5916,85 +6084,111 @@ fn build_curve_path(bins: &[f32], progress: f32, max_speed: f32) -> String {
             sm[i] = sum / (hi - lo + 1) as f32;
         }
     }
-    let smooth = |i: usize| -> f32 { sm.get(i).copied().unwrap_or(0.0) };
+    sm
+}
 
-    // ---- 抽稀：按**固定步长**取至多 CURVE_DRAW_POINTS 个点 ----
-    // 步长只由 CURVE_BINS/CURVE_DRAW_POINTS 决定，和已画了多少无关 ——
-    // 所以同一格每一帧抽到的永远是自己，曲线不会因为抽稀而左右挪。
-    let mut out = String::with_capacity(CURVE_DRAW_POINTS * 22 + 32);
-    out.push_str(&format!("M 0 {}", BODY_H));
-    if ends <= CURVE_DRAW_POINTS {
-        for i in 0..ends {
-            let x = x_of((i as f32 + 0.5) / bins.len() as f32);
-            out.push_str(&format!(" L {} {}", x, y_of(smooth(i))));
-        }
+fn chart_local_peak(bins: &[f32], progress: f32) -> f32 {
+    let samples = chart_smoothed_bins(bins, progress);
+    // 上游 ignoreTrailingSpeedSample 默认开启：未稳定的最后一点不参与取峰。
+    let count = if samples.len() > 1 { samples.len() - 1 } else { samples.len() };
+    samples[..count].iter().copied().filter(|v| v.is_finite()).fold(0.0, f32::max)
+}
+
+/// transfer-speed-graph core/frame.js：先剥掉旧余量，再衰减，再补回余量。
+/// 使用 core/model.js 的默认参数；保留上一帧量程，实际启用衰减。
+fn decay_chart_scale(previous: f32, local_max: f32) -> f32 {
+    const DECAY: f32 = 0.5;
+    const HEADROOM: f32 = 1.06;
+    if !local_max.is_finite() || local_max <= 0.0 {
+        return previous;
+    }
+    let previous_base = if previous.is_finite() && previous > 0.0 {
+        previous / HEADROOM
     } else {
-        let step = bins.len() as f32 / CURVE_DRAW_POINTS as f32;
-        for k in 0..CURVE_DRAW_POINTS {
-            let i = ((k as f32 + 0.5) * step) as usize;
-            if i >= ends {
-                break;
-            }
-            let x = x_of((i as f32 + 0.5) / bins.len() as f32);
-            out.push_str(&format!(" L {} {}", x, y_of(smooth(i))));
+        0.0
+    };
+    local_max.max(previous_base * DECAY) * HEADROOM
+}
+
+/// 逐帧趋近真实进度，不外推；低帧率下也按经过的时间而非固定步长推进。
+fn animate_chart_fill(previous: Option<f32>, target: f32, dt: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let Some(previous) = previous else { return target; };
+    if target <= previous || target - previous <= 0.0005 {
+        return target;
+    }
+    previous + (target - previous) * (1.0 - (-dt / 0.055).exp())
+}
+
+/// 76px 图表主体：底部为零，顶部留 24px 给速度标签。
+fn chart_speed_y(speed: f32, max_speed: f32) -> f32 {
+    let frac = (speed / max_speed.max(1.0)).clamp(0.0, 1.0);
+    76.0 - frac * 52.0
+}
+
+fn chart_guide_y(speed: f32, max_speed: f32) -> f32 {
+    chart_speed_y(speed, max_speed).min(75.0)
+}
+
+#[cfg(test)]
+mod speed_chart_tests {
+    use super::{animate_chart_fill, build_curve_path, chart_guide_y, chart_local_peak, decay_chart_scale};
+
+    #[test]
+    fn scale_matches_upstream_decay_headroom_and_history_floor() {
+        let close = |actual: f32, expected: f32| assert!((actual - expected).abs() < 0.0001);
+        let first = decay_chart_scale(0.0, 100.0);
+        close(first, 106.0);
+        // 当前速度降低，但只要历史里仍有同一个峰值，量程就不收缩。
+        close(decay_chart_scale(first, 100.0), first);
+        let decayed = decay_chart_scale(first, 20.0);
+        close(decayed, 53.0);
+        close(decay_chart_scale(decayed, 20.0), 26.5);
+        close(decay_chart_scale(26.5, 20.0), 21.2);
+        close(decay_chart_scale(first, 200.0), 212.0);
+        close(decay_chart_scale(first, 0.0), first);
+        close(chart_local_peak(&[60.0; 10], 0.6), 60.0);
+        close(chart_local_peak(&[], 0.6), 0.0);
+    }
+
+    #[test]
+    fn speed_guide_rises_and_falls_through_the_chart() {
+        let ys = [0.0, 30.0, 60.0, 95.0, 60.0, 30.0, 0.0]
+            .map(|speed| chart_guide_y(speed, 100.0).round());
+        assert_eq!(ys, [75.0, 60.0, 45.0, 27.0, 45.0, 60.0, 75.0]);
+        assert_eq!(chart_guide_y(200.0, 100.0), 24.0);
+    }
+
+    #[test]
+    fn chart_fill_advances_without_overshooting_actual_progress() {
+        let first = animate_chart_fill(Some(0.35), 0.70, 0.016);
+        let second = animate_chart_fill(Some(first), 0.70, 0.016);
+        assert!(0.35 < first && first < second && second < 0.70);
+        assert!((second - animate_chart_fill(Some(0.35), 0.70, 0.032)).abs() < 1e-6);
+        assert_eq!(animate_chart_fill(Some(0.6999), 0.70, 0.016), 0.70);
+        assert_eq!(animate_chart_fill(None, 0.05, 0.016), 0.05);
+    }
+
+    #[test]
+    fn chart_background_and_live_edge_use_the_same_coordinates() {
+        let ui = include_str!("../../ui/app.slint");
+        let (_, chart) = ui.split_once("// ---- 图表主体 76px").expect("chart body");
+        let chart = chart.split("// ---- 「速度:").next().unwrap();
+        assert!(!chart.contains("root.op.fill"));
+        assert!(chart.contains("width: body.width * root.op.chart-fill;"));
+        assert!(chart.contains("LineTo { x: root.op.chart-fill * 1000; y: root.op.guide-y; }"));
+        assert!(chart.contains("y: root.op.guide-y * 1px;"));
+    }
+
+    #[test]
+    fn speed_guide_and_curve_share_the_vertical_scale() {
+        for max_speed in [80.0, 100.0, 150.0] {
+            let y = chart_guide_y(60.0, max_speed).round();
+            let (path, tip_y) = build_curve_path(&[60.0; 10], 0.6, max_speed);
+            assert_eq!(tip_y, y);
+            assert!(path.ends_with(&format!(" L 600 {y} L 600 76 Z")), "{path}");
         }
     }
-    // 右边界 = 当前进度：面积只铺到已完成的地方，未完成区间里没有面积。
-    let last_x = x_of(upto);
-    let last_y = y_of(smooth(ends.saturating_sub(1)));
-    out.push_str(&format!(" L {} {}", last_x, last_y));
-    out.push_str(&format!(" L {} {} Z", last_x, BODY_H));
-    out
-}
-
-/// 纵轴量程：把峰值放大 1.1 倍后取到一个「整齐刻度」。
-///
-/// 这个系数是拿原生帧逐列量出来的：naive-00 的深绿最高点正好 35px = 满振幅，
-/// 也就是说**原生让峰值顶到满幅**（余量只在整齐刻度上多出来那一点）。
-/// 最早写 1.65、后来 1.35，真机上和原生并排一比，我们的曲线只有人家一半高 ——
-/// 系数越小峰值越高，1.1 时峰值落在 91% 的位置，和原生一致。
-///
-/// 取整齐刻度（1/1.5/2/2.5/3/4/5/6/8 × 10^k）而不是精确值，是为了让量程在一段传输里
-/// 只跳少数几次 —— 每帧都跟着峰值缩放，整条曲线会像呼吸一样上下漂。
-fn chart_max_speed(peak: f32) -> f32 {
-    let want = (peak * 1.1).max(1.0);
-    let mag = 10f32.powf(want.log10().floor());
-    let norm = want / mag;
-    let snapped = if norm <= 1.0 {
-        1.0
-    } else if norm <= 1.5 {
-        1.5
-    } else if norm <= 2.0 {
-        2.0
-    } else if norm <= 2.5 {
-        2.5
-    } else if norm <= 3.0 {
-        3.0
-    } else if norm <= 4.0 {
-        4.0
-    } else if norm <= 5.0 {
-        5.0
-    } else if norm <= 6.0 {
-        6.0
-    } else if norm <= 8.0 {
-        8.0
-    } else {
-        10.0
-    };
-    snapped * mag
-}
-
-/// 黑线（速度基准线）在图表主体里的 y 坐标，0 = 顶、76 = 底。
-///
-/// 和曲线共用同一把尺子（振幅 35px），所以黑线就是「当前这一刻速度」在图上的高度：
-/// 速度 0 → 贴底 75，速度 = 量程 → 抬到 76-35 = 41。
-/// 原生实测 25 帧，黑线的相对高度在 7..35px 之间来回跳（速度 84.7→78.1→54.3→…），
-/// 严格跟着速度走 —— 这正是用户说的「黑线要会跳」。
-/// 下限 41 而不是 0：曲线和黑线都只占底部 35px，上面那 41px 是留给
-/// 「速度: xx MB/秒」那行字的位置（那行字恒在黑线上方 6px）。
-fn chart_guide_y(speed: f32, max_speed: f32) -> f32 {
-    let frac = (speed / max_speed.max(1.0)).clamp(0.0, 1.0);
-    (76.0 - frac * 35.0).round().clamp(41.0, 75.0)
 }
 
 fn detect_lang() -> Lang {
@@ -6328,6 +6522,27 @@ fn pick_folder() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+mod device_name_tests {
+    use super::fallback_device_name;
+
+    #[test]
+    fn lan_endpoint_fallback_shows_ip_not_first_eight_chars() {
+        // ip:port 会话键：两台 192.168.3.117 / 192.168.3.123 取前 8 位都是 "192.168."，
+        // 分不出来 —— 必须显示 IP 才能区分（「设备」页按台设限速要用）。
+        assert_eq!(fallback_device_name("192.168.3.117:5740"), "192.168.3.117");
+        assert_eq!(fallback_device_name("192.168.3.123:5740"), "192.168.3.123");
+        assert_ne!(
+            fallback_device_name("192.168.3.117:5740"),
+            fallback_device_name("192.168.3.123:5740")
+        );
+        // IPv6 端点也要能解析出 IP
+        assert_eq!(fallback_device_name("[fe80::1]:5740"), "fe80::1");
+        // ADB 串号：不是 SocketAddr，退回前 8 位（足够区分）
+        assert_eq!(fallback_device_name("R5CT1234ABC"), "R5CT1234");
+    }
+}
+
+#[cfg(test)]
 mod ui_guard {
     //! 设置页第二层标签的结构钉子（2026-12-05）。
     //!
@@ -6400,7 +6615,7 @@ mod ui_guard {
         assert_has("text: \"在右键「发送到」菜单里显示「发送到手机」\"");
         assert_has("checked <=> root.sendto");
         // 连接页：限速 / 端口 / 连接方式 / 指定 IP / 开机启动
-        assert_has("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"");
+        assert_has("text: \"MB/s（0 不限速，仅本机）\"");
         assert_has("text <=> root.speed-limit-text");
         assert_has("text: \"端口\"");
         assert_has("text <=> root.port-text");
@@ -6424,6 +6639,24 @@ mod ui_guard {
     }
 
     #[test]
+    fn device_cards_have_independent_limit_editor() {
+        // 设备页每张卡片上那个「限速」框：只有已连接的设备能编辑，提交走 device-limit-changed。
+        // 少了这段，用户就没法给单台设备单独限速（设置页那个是聚合上限，不是一回事）。
+        assert_has("callback device-limit-changed(string, string);");
+        assert_has("text: p.left.limit-text;");
+        assert_has("text: p.right.limit-text;");
+        assert_has("enabled: p.left.limit-editable;");
+        assert_has("enabled: p.right.limit-editable;");
+        assert_has("root.device-limit-changed(p.left.key, left-limit.text)");
+        assert_has("root.device-limit-changed(p.right.key, right-limit.text)");
+        // DeviceRow 必须带 key（提交时定位是哪一台）和 limit-editable（能不能改）
+        assert_has("key: string,");
+        assert_has("limit-editable: bool,");
+        // 卡片高度 68（多一行限速 22），和 gui_slint.rs 的 PAGE_H 算式一致
+        assert_has("height: 68px;");
+    }
+
+    #[test]
     fn controls_sit_in_the_right_group() {
         // 分类本身也钉一下：托盘 / 发送到在「常规」，端口 / 开机启动在「连接」。
         // 顺序变了不要紧（下面用的是位置比较），跨组搬家才是要人看一眼的事。
@@ -6434,7 +6667,7 @@ mod ui_guard {
         assert!(idx("text: \"在右键「发送到」菜单里显示「发送到手机」\"") < conn_start);
         assert!(idx("text: \"端口\"") > conn_start);
         assert!(idx("text: \"开机自动启动（登录后最小化运行）\"") > conn_start);
-        assert!(idx("text: \"MB/s（0 = 不限速；这里改了，手机端也跟着改）\"") > conn_start);
+        assert!(idx("text: \"MB/s（0 不限速，仅本机）\"") > conn_start);
         // 限速框切标签时的那次补提交还在（不然用户打完字切页就丢值）
         assert!(UI.contains("changed settings-tab => {"));
     }

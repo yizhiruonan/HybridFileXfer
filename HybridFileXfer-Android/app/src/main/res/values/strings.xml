@@ -164,6 +164,8 @@
     <string name="share_busy">A transfer is running, please wait…</string>
     <string name="share_cancelled">Cancelled</string>
     <string name="share_peer_cancelled">Cancelled (incomplete): the computer stopped this transfer. The part already sent is kept — share the same file again to resume.</string>
+    <!-- The computer cancelled receiving and chose not to keep the partial data. Source files on the phone are untouched. -->
+    <string name="share_peer_cancelled_discarded">Cancelled (incomplete): the computer cancelled and did not keep the part it had received. The file needs to be sent again from the start; the original file on the phone is not affected.</string>
     <string name="auto_connect">Auto connect</string>
     <string name="auto_connect_enabled">Auto connect is on: the phone keeps waiting for the computer</string>
     <string name="auto_connect_disabled">Auto connect is off</string>

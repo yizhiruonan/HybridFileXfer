@@ -20,6 +20,11 @@ path = "src/bin/gui_slint.rs"
 name = "HybridFileXfer-Receiver-cli"
 path = "src/main.rs"
 
+[[bin]]
+name = "HybridFileXfer-Receiver-cpui-pilot"
+path = "src/bin/cpui_pilot.rs"
+required-features = ["cpui-pilot"]
+
 [dependencies]
 slint = "1.18"
 # 传输完整性校验：每块 CRC32（随路计算，零额外 IO）、收尾整文件 SHA-256 复算
@@ -31,7 +36,17 @@ serde_json = "1"
 # 二维码连接：纯 Rust 实现，不引 C 依赖（能直接编成静态 exe）
 qrcodegen = "1"
 
+[features]
+# CPUI 接收器代码；加 formal-release 后构建正式版入口（build.bat 使用）。
+# 不带 formal-release 时仍是隔离试用构建，不替代任何正式入口。
+cpui-pilot = ["dep:cpui", "windows-sys/Win32_Security", "windows-sys/Win32_Storage_FileSystem", "windows-sys/Win32_System_Threading", "windows-sys/Win32_System_Com", "windows-sys/Win32_System_Pipes", "windows-sys/Win32_System_IO"]
+# Turns the CPUI receiver into the official release entry: normal portable
+# config.ini/receiver.log layout, no trial sample prefix/marker gate, and the
+# formal Run/SendTo names. Trial builds stay unchanged without this feature.
+formal-release = ["cpui-pilot"]
+
 [target.'cfg(windows)'.dependencies]
+cpui = { version = "=0.4.0", optional = true }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_System_LibraryLoader",

@@ -135,12 +135,21 @@ public abstract class HFXService {
      */
     protected volatile boolean peerCancelled;
     /**
-     * 这一次对端取消还额外要求「把已经收到的那半截也删掉」({@link ControllerIdentifiers#CANCEL_DISCARD})。
+     * 发件端专用的取消原因通知：这次对端取消带的是 {@link ControllerIdentifiers#CANCEL_DISCARD}，
+     * 即对端没有保留它已收到的部分，发件端应显示「不保留、下次需重新发送」的诚实文案。
      *
-     * <p>只有<b>发件方</b>会发这一帧：它在取消确认框里选了「不保留」，语义是让收件方把这轮
-     * 写出去的文件连 {@code <文件名>.hfxpart} 续传日志一起删掉，下次同一个文件从头传。
-     * 手机当发件方时是电脑端删（{@code HFXServer.abortTransfer} 读 discard 选 opcode），
-     * 这里是反过来 —— 电脑当发件方，手机当收件方。
+     * <p>只用于提示，和接收方向删除本机半成品的 {@link #discardOnCancel} 严格分开：
+     * 手机作为发件方时绝不能因为本标记删除手机上的原始源文件。读取前先看
+     * {@link #isPeerCancelled()}；普通 CANCEL 会清成 false，每个新的发送/接收轮次也会重置。
+     */
+    protected volatile boolean peerCancelledWithDiscard;
+    /**
+     * 这一次对端取消还额外要求「接收方把已经收到的那半截删掉」({@link ControllerIdentifiers#CANCEL_DISCARD})。
+     *
+     * <p>{@code CANCEL_DISCARD} 现在两个方向都可能出现：电脑取消发送且不保留时，手机作为
+     * 接收方据此删除本轮写出的文件和 {@code <文件名>.hfxpart} 续传日志；电脑取消接收且
+     * 不保留时，本机作为发件方只把 {@link #peerCancelledWithDiscard} 当作提示，绝不删除
+     * 手机源文件。手机本地用户取消时 {@code HFXServer.abortTransfer} 也会按选择发它。
      *
      * <p>默认（{@link ControllerIdentifiers#CANCEL}，或本机取消、通道出错）<b>仍然保留</b>
      * 半截文件和续传日志，下次接着传 —— 那是 305 起的既有功能，不能因为收尾走了同一个
@@ -151,6 +160,23 @@ public abstract class HFXService {
      * 开头清零，不会串到下一轮。
      */
     protected volatile boolean discardOnCancel;
+    /**
+     * 用户在通知栏点了连接级「取消（删除）」：本轮接收收尾时只清理写盘侧权威判定为
+     * <b>未写完</b>的文件（{@link WriteFileCall#unfinishedPaths()} 及其 .hfxpart）。
+     *
+     * <p>和 {@link #discardOnCancel}（对端 CANCEL_DISCARD：整批本轮写出的文件都不保留）
+     * 分开：这里绝不删除已经写完的文件，只由 {@link #requestDiscardUnfinishedOnCancel()}
+     * 置位、每轮 {@link #receiveFiles} 开头清零。
+     */
+    protected volatile boolean discardUnfinishedOnCancel;
+
+    /**
+     * 通知栏「取消（删除）」请求本机接收收尾时清理未完成的半成品。只清权威清单里的文件，
+     * 已完成的文件日志已摘、不会入选；不改变对端 CANCEL_DISCARD 的既有语义。
+     */
+    public void requestDiscardUnfinishedOnCancel() {
+        discardUnfinishedOnCancel = true;
+    }
     /**
      * 304：在别的读循环里顺手读到的、还没处理的控制帧头。
      *
@@ -318,6 +344,25 @@ public abstract class HFXService {
     }
 
     /**
+     * 本次对端取消是否明确携带「对端未保留已收到的部分」({@code CANCEL_DISCARD})。
+     *
+     * <p>只读提示，供发件端（{@code SendTask}）选择取消文案；不参与任何删除动作。
+     * 普通 {@code CANCEL}/重建请求下恒为 false；新轮次开始时由
+     * {@link #resetPeerDiscardNoticeForNewRound()} 清零。
+     */
+    public boolean isPeerCancelledWithDiscard() {
+        return peerCancelled && peerCancelledWithDiscard;
+    }
+
+    /**
+     * 新一轮发送/接收开始前清掉上一轮的对端「不保留」通知，避免旧文案串到下一轮。
+     * 只重置提示来源，不碰文件、不删源文件，也不替代各轮自己的接收丢弃标志重置。
+     */
+    protected void resetPeerDiscardNoticeForNewRound() {
+        peerCancelledWithDiscard = false;
+    }
+
+    /**
      * 本次传输是不是已经作废（本端取消 / 对端取消 / 等电脑重建通道）。
      *
      * <p>异常分类的统一判据：传输线程的 ClosedChannelException / AsynchronousCloseException
@@ -405,6 +450,40 @@ public abstract class HFXService {
      * receiveFiles 的收尾里是持锁调的），这里只碰通道和闸门。
      */
     protected void cancelByPeer(String reason) {
+        // 普通 CANCEL / REBUILD_REQ：不是「不保留」通知，先清通知再立 peerCancelled 旗，
+        // 保证发件端一旦看到对端取消，读到的提示来源已经一致。
+        peerCancelledWithDiscard = false;
+        cancelByPeerInternal(reason);
+    }
+
+    /**
+     * 对端取消并带上 {@code CANCEL_DISCARD}：既可能是电脑发件方要求手机接收端别留半成品，
+     * 也可能是电脑接收方选了「不保留」后通知手机发件端。
+     *
+     * <p>取消动作与 {@link #cancelByPeer} 完全一样（置标志 + 放开暂停闸门 + 关传输通道 +
+     * 等重建），并置两个互相独立的提示/清理来源：
+     * <ul>
+     *   <li>{@link #peerCancelledWithDiscard}：给发件端的只读提示，{@code SendTask} 据此选
+     *       「电脑端未保留已收到部分」的新文案；<b>绝不据此删除手机原始源文件</b>；</li>
+     *   <li>{@link #discardOnCancel}：只供本机作为接收方的 {@code receiveFiles} 收尾删本机
+     *       半成品，绝不用于发件路径。</li>
+     * </ul>
+     * 两个标记都必须在 {@code cancelByPeerInternal} 公开 {@code peerCancelled} 之前写好。
+     * 两帧都不带载荷，帧流不会因此错位。
+     *
+     * <p>可能被会话线程和传输线程同时碰到（谁先读到这一帧就谁处理），重复调用无害。
+     */
+    protected void cancelByPeerDiscard(String reason) {
+        discardOnCancel = true;
+        peerCancelledWithDiscard = true;
+        cancelByPeerInternal(reason);
+    }
+
+    /**
+     * 对端取消的公共收尾：先立「对端取消」旗，再放开暂停闸门并关闭传输通道。
+     * 不直接改任何提示来源，调用方必须先设好 {@link #peerCancelledWithDiscard}。
+     */
+    private void cancelByPeerInternal(String reason) {
         // 第一件事就是立「对端取消」的旗：它必须早于下面任何一次关通道的动作。
         // 关通道会让发块线程立刻抛写异常，那个 catch 只看这个标志（见 SendFileCall），
         // 标志晚一步，用户看到的就还是「传输时发生异常，请返回重连」。
@@ -432,20 +511,6 @@ public abstract class HFXService {
         } catch (Throwable ignored) {
         }
         shutdownTransferChannels(reason);
-    }
-
-    /**
-     * 对端取消，而且明确要求「已经收到的那半截也别留」(CANCEL_DISCARD)。
-     *
-     * <p>取消本身和 {@link #cancelByPeer} 一模一样（置标志 + 放开暂停闸门 + 关传输通道 +
-     * 等重建），只多记一个 {@link #discardOnCancel}：接收方向的收尾据此决定删不删本轮的
-     * 文件和续传日志。两帧都不带载荷，帧流不会因此错位。
-     *
-     * <p>可能被会话线程和传输线程同时碰到（谁先读到这一帧就谁处理），重复调用无害。
-     */
-    protected void cancelByPeerDiscard(String reason) {
-        discardOnCancel = true;
-        cancelByPeer(reason);
     }
 
     /**
@@ -558,6 +623,12 @@ public abstract class HFXService {
         SpeedLimiter.resetWindow();
         pauseGate = new TransferPause();
         lastPcPaused = false;
+        // 新一轮发送：清掉上一轮对端取消留下的「不保留」通知，避免旧文案串轮。
+        // 若本轮 queryResume 阶段已经先收到 PC 的取消通知（peerCancelled 已置位），
+        // 必须保留该通知，不能在这里清掉。
+        if (!peerCancelled) {
+            resetPeerDiscardNoticeForNewRound();
+        }
         // 通道名按 connections 的顺序给"分段计划"用（进度条上的 owner 就是它）
         String[] channelNames = new String[connections.size()];
         for (int i = 0; i < connections.size(); i++) {
@@ -718,6 +789,13 @@ public abstract class HFXService {
         lastPcPaused = false;
         // 新一轮接收开始：上一轮"取消要不要删半截文件"的结论不能带进来
         discardOnCancel = false;
+        // 通知里的「取消（删除）」只对置位后的这一轮生效
+        discardUnfinishedOnCancel = false;
+        // 发件端专用的「对端未保留」提示同样按轮次清理；若本轮请求阶段已收到
+        // 取消通知则保留。它只影响文案，绝不影响任何源文件。
+        if (!peerCancelled) {
+            resetPeerDiscardNoticeForNewRound();
+        }
         WriteFileCall writeFileCall = createWriteFileCall(buffers, connections.size(), resumeBits);
         long startTime = System.currentTimeMillis();
         // 分块进度换成本次传输的新账本（和发送方向同一套口径，见 blockProgress 的注释）
@@ -760,7 +838,21 @@ public abstract class HFXService {
         thread.setName("FileWrite");
         thread.start();
         try {
-            writeFileTask.get();
+            // Receive (PC -> phone) used to wait for the whole download without ever
+            // reading the control channel. PAUSE_REPLY frames from the PC therefore sat
+            // unread until RESULT, so a PC pause never reached this gate and the
+            // receiver could not report/apply the phone's own pause while it was
+            // blocked here. Keep the receiving thread as the one reader and poll
+            // control frames between short waits for the writer. Subclasses which own
+            // the framed control protocol override the hook; the default is a no-op.
+            while (true) {
+                try {
+                    writeFileTask.get(20, TimeUnit.MILLISECONDS);
+                    break;
+                } catch (java.util.concurrent.TimeoutException waiting) {
+                    pollPeerControlWhileReceiving();
+                }
+            }
         } catch (InterruptedException | ExecutionException e) {
             speedMonitorThread.cancel();
             Throwable cause = e.getCause();
@@ -889,7 +981,27 @@ public abstract class HFXService {
     private void settleCancelledReceive(WriteFileCall writeFileCall, FutureTask<Void> writeFileTask) {
         if (!discardOnCancel) {
             // 305/306 的既有行为：留半截文件 + 续传日志，下次续传
-            writeFileCall.saveJournals();
+            if (discardUnfinishedOnCancel) {
+                // 用户在通知里明确选了「取消（删除）」：先等写盘线程（有界）把已完成文件的
+                // closeJournal 跑完，再取权威未完成清单；只删这些文件和它们的续传日志。
+                discardUnfinishedOnCancel = false;
+                if (writeFileTask != null) {
+                    try {
+                        writeFileTask.get(1500, TimeUnit.MILLISECONDS);
+                    } catch (Throwable ignored) {
+                        // 退不完也按当前权威清单清理：还在 journals 里的就是没写完的
+                    }
+                }
+                writeFileCall.saveJournals();
+                java.util.List<String> unfinished = writeFileCall.unfinishedPaths();
+                // 先摘日志再删文件（和 discardOnCancel 的顺序一致：反了会留下孤儿日志）
+                for (String path : unfinished) {
+                    ResumeJournal.remove(path);
+                }
+                removeIncompleteFiles(unfinished);
+            } else {
+                writeFileCall.saveJournals();
+            }
             return;
         }
         if (writeFileTask != null) {
@@ -912,6 +1024,16 @@ public abstract class HFXService {
     /** 手机是否正在发送文件（发送线程独占控制通道的读取） */
     public boolean isSendingFiles() {
         return sendingFiles;
+    }
+
+    /**
+     * Called repeatedly by {@link #receiveFiles} while the download is still active.
+     * The receive call is the only control-channel reader at this point; subclasses
+     * may drain non-blocking PAUSE_REPLY / SPEED_LIMIT / cancellation frames so a PC
+     * pause or cancel takes effect while data channels are blocked. Must return
+     * promptly and must not block waiting for a frame indefinitely.
+     */
+    protected void pollPeerControlWhileReceiving() {
     }
 
     /**
@@ -1455,23 +1577,28 @@ public abstract class HFXService {
                         // 重建握手那边会记一条 refused 日志 —— 但 ACK 已经发出去了，改不了，
                         // 宁可这样也不能让电脑端死等。
                         stashAckedRebuildName(name);
-                        // 电脑端已经在重建传输通道：这就是「对端取消」的另一种形态
+                        // 电脑端已经在重建传输通道：这就是「对端取消」的另一种形态（非不保留通知）
+                        peerCancelledWithDiscard = false;
                         peerCancelled = true;
                         needsRebuild = true;
                         writeRebuildAckLocked(true);
                         return;
                     }
                     case ControllerIdentifiers.CANCEL:
+                        // 普通取消：清掉任何旧的「不保留」通知，发件端显示保留/可续传文案。
+                        peerCancelledWithDiscard = false;
                         peerCancelled = true;
                         transferCancelled = true;
                         needsRebuild = true;
                         return;
                     case ControllerIdentifiers.CANCEL_DISCARD:
-                        // 和 CANCEL 一样是对端取消，另外记下「这轮收到的半截要删掉」。
-                        // 走到这里说明收尾已经过去了（残留帧），没有 WriteFileCall 可删 ——
-                        // 但绝不能当成不认识的帧塞进 pendingOpcode，那样下一个读循环
-                        // （readResultFrameOrNull）会抛 "BAD opcode=31" 把会话打掉。
+                        // 和 CANCEL 一样是对端取消，另外记下对端未保留已收到的部分：
+                        // 接收方向 discardOnCancel 供本机删半成品；发件端只读 peerCancelledWithDiscard
+                        // 用于文案，绝不删手机源文件。走到这里说明收尾已经过去了（残留帧），
+                        // 没有 WriteFileCall 可删 —— 但绝不能当成不认识的帧塞进 pendingOpcode，
+                        // 那样下一个读循环（readResultFrameOrNull）会抛 "BAD opcode=31" 把会话打掉。
                         discardOnCancel = true;
+                        peerCancelledWithDiscard = true;
                         peerCancelled = true;
                         transferCancelled = true;
                         needsRebuild = true;
@@ -1535,19 +1662,24 @@ public abstract class HFXService {
                     case ControllerIdentifiers.REBUILD_REQ:
                         ctChannel.consumePushback(2);
                         stashRebuildName(ctChannel.readUTF());
+                        peerCancelledWithDiscard = false;
                         peerCancelled = true;
                         needsRebuild = true;
                         break;
                     case ControllerIdentifiers.CANCEL:
                         ctChannel.consumePushback(2);
+                        // 普通取消清掉旧的「不保留」通知。
+                        peerCancelledWithDiscard = false;
                         peerCancelled = true;
                         transferCancelled = true;
                         needsRebuild = true;
                         break;
                     case ControllerIdentifiers.CANCEL_DISCARD:
-                        // 同 CANCEL，只多一条「这轮收到的半截要删」（提示词见 discardOnCancel）
+                        // 同 CANCEL，另外接收方向记 discardOnCancel 删本机半成品；
+                        // 发件端只读 peerCancelledWithDiscard 选文案，绝不删源文件。
                         ctChannel.consumePushback(2);
                         discardOnCancel = true;
+                        peerCancelledWithDiscard = true;
                         peerCancelled = true;
                         transferCancelled = true;
                         needsRebuild = true;

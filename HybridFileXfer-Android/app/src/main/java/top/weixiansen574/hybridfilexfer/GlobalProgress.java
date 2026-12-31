@@ -19,9 +19,10 @@ import android.widget.TextView;
 import top.weixiansen574.hybridfilexfer.droidcore.HFXServer;
 
 /**
- * 全局接收进度：系统悬浮窗（在别的应用上面也看得到）+ 通知栏进度。
+ * 全局悬浮窗进度：应用外的 Compose 进度窗（在别的应用上面也看得到）。
  *
- * <p>悬浮窗需要"显示在其他应用上层"权限；没有权限就只更新通知栏，不影响接收。
+ * <p>悬浮窗需要"显示在其他应用上层"权限；没有权限就静默不显示，不影响接收。
+ * 通知栏的传输进度/操作按钮不在这里驱动 —— 见 ServerService 的 notificationTicker。
  */
 final class GlobalProgress {
     private final ServerService service;
@@ -76,9 +77,9 @@ final class GlobalProgress {
     private void tick() {
         // 应用外：用 ComposeView 渲染和应用内完全一样的接收/发送弹窗
         top.weixiansen574.hybridfilexfer.compose.GlobalTransferOverlay.INSTANCE.refresh(service);
-        // 通知栏进度：发送和接收都跟（以前只跟接收，发送方向在通知栏上完全看不到进度）。
-        // 这里每 50ms 调一次，服务内部自己限速成 500ms 一帧；传输结束/停止后它会换回常驻文案。
-        service.refreshProgressNotification();
+        // 这里只负责悬浮窗。通知栏进度已经搬到 ServerService 自己的 notificationTicker
+        // （onCreate 起、onDestroy/停止止，500ms 一帧 + 内容去重），不再搭悬浮窗这条链：
+        // 悬浮窗没显示 / 组件异常 / 应用内弹窗被点空白收起，都不该影响通知栏的进度与按钮。
     }
 
     private boolean ensureView() {
@@ -221,27 +222,10 @@ final class GlobalProgress {
     }
 
     static String formatSize(long bytes) {
-        if (bytes <= 0) {
-            return "0 B";
-        }
-        double kb = 1024.0;
-        double b = bytes;
-        if (b >= kb * kb * kb) {
-            return String.format(java.util.Locale.US, "%.2f GB", b / (kb * kb * kb));
-        }
-        if (b >= kb * kb) {
-            return String.format(java.util.Locale.US, "%.1f MB", b / (kb * kb));
-        }
-        if (b >= kb) {
-            return String.format(java.util.Locale.US, "%.0f KB", b / kb);
-        }
-        return bytes + " B";
+        return TransferNotification.formatSize(bytes);
     }
 
     static String formatSpeed(double bytesPerSecond) {
-        if (bytesPerSecond <= 0) {
-            return "0 B/s";
-        }
-        return formatSize((long) bytesPerSecond) + "/s";
+        return TransferNotification.formatSpeed(bytesPerSecond);
     }
 }

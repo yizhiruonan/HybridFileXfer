@@ -58,6 +58,21 @@ impl TrustStore {
         TrustStore { devices: Vec::new(), path: None }
     }
 
+    /// Display-only snapshot. Authentication still uses `load` and retains
+    /// its existing corrupt-file recovery. Merely opening a device list must
+    /// not move a file or attach it as a future save destination.
+    pub fn read_for_display(path: &Path) -> std::io::Result<TrustStore> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::empty()),
+            Err(e) => return Err(e),
+        };
+        let devices = parse(&text).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "信任表格式无效，文件未移动")
+        })?;
+        Ok(TrustStore { devices, path: None })
+    }
+
     /// 从文件读；文件不存在 = 空表（首次运行是正常状态，不是错误）。
     pub fn load(path: &Path) -> TrustStore {
         let text = match fs::read_to_string(path) {

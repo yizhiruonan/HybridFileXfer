@@ -92,17 +92,11 @@ fn run() -> i32 {
         cfg.speed_limit_mb = mb.min(1000);
         must_save = true;
     }
-
-    // 307：命令行版本同样要参与限速协商 —— 握手时把自己的上限报给手机。不灌的话
-    // configured_mb() 永远是 0，CLI 跑起来就变成「本机不限速」，电脑自己那条发送
-    // 路径完全不限，和图形版行为不一致。
-    //
-    // 位置很关键：必须在命令行参数**覆盖完 cfg 之后**才灌。以前这一句紧跟
-    // Config::load，而 --speed-limit 是后面才写进 cfg 的，于是首次运行（配置文件
-    // 还不存在、load 出来是默认 0 = 不限速）灌进去的就是 0：命令行那个值只进了
-    // cfg 和配置文件，运行期一直不限速，要等第二次运行从文件里读到才生效。
-    // 用户报的「--speed-limit 首次不生效、第二次才生效」就是这个顺序问题。
+    // The CLI override is local to this PC, just like the GUI aggregate setting.
     hfx_receiver::ratelimit::set_configured_mb(cfg.speed_limit_mb as i64);
+    for (key, &mb) in &cfg.device_speed_limits {
+        hfx_receiver::ratelimit::device_limit(key).set_configured_mb(mb as i64);
+    }
     // 限速「以为设了其实没设」是这个参数最容易踩的坑，来源要跟着值一起打出去
     let limit_from_cli = args.speed_limit_mb.is_some();
 
@@ -256,7 +250,7 @@ fn print_banner(
     };
     let limit_line = format!(
         "{}{}（{}）",
-        i18n::tr("限速：", "speed limit: "),
+        i18n::tr("电脑聚合限速：", "PC aggregate speed limit: "),
         limit_text,
         if limit_from_cli {
             i18n::tr("来自命令行", "from command line")
@@ -360,7 +354,7 @@ fn print_usage() {
             "  -c, --ip <ip|adb|discover>  直接连接 IP / adb（默认自动）/ 只用局域网发现\n",
             "      --component <name>    手机上要启动的组件\n",
             "      --lang <zh|en>        日志语言\n",
-            "      --speed-limit <mbps>  限速（MB/s，0 = 不限速），与手机端取较小值\n",
+            "      --speed-limit <mbps>  电脑聚合限速（MB/s，0 = 不限速），不发给手机\n",
             "      --pair                允许配对新手机：手机显示 6 位码，本程序也显示同样的 6 位码\n",
             "      --print-config        打印配置后退出\n",
             "  -v, --verbose             输出调试信息\n",

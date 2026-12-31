@@ -1,5 +1,7 @@
 //! Persistent configuration stored next to the executable (`config.ini`).
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -29,12 +31,10 @@ pub struct Config {
     pub max_devices: usize,
     /// 是否在右键「发送到」菜单里放一个「发送到手机」快捷方式
     pub sendto: bool,
-    /// 本机限速（MB/s），0 = 不限速。
-    ///
-    /// 308 起两端是**共用一个值**：谁改了都推给对方，两边界面显示同一个数
-    /// （本机非 0 用本机的，本机 0 才用对端的，见 `ratelimit::shared_value`）。
-    /// 语义要点：0 是「不限速」，不是「限速到 0」。
+    /// 电脑全部会话的聚合限速（MB/s），0 = 不限速；不发给手机。
     pub speed_limit_mb: u32,
+    /// 各设备单独同步的限速（MB/s）。显式 0 与未配置不同。
+    pub device_speed_limits: BTreeMap<String, u32>,
     /// 安全配对（PAIR）总开关，默认**关闭**。
     ///
     /// 关闭时（默认）握手与**同为 319** 的对端逐字节一致：不插 PAIR 消息、不加密。
@@ -74,6 +74,7 @@ impl Default for Config {
             max_devices: 3,
             sendto: false,
             speed_limit_mb: 0,
+            device_speed_limits: BTreeMap::new(),
             // 默认关闭：这个开关是新协议的"安全绳"，不许默认打开。
             secure_pairing: false,
             xfer_win_pos: None,
@@ -174,6 +175,16 @@ impl Config {
                         cfg.speed_limit_mb = mb.min(1000);
                     }
                 }
+                "device_speed_limit" => {
+                    if let Some((device, mb)) = value.rsplit_once(',') {
+                        let device = device.trim();
+                        if !device.is_empty() {
+                            if let Ok(mb) = mb.trim().parse::<u32>() {
+                                cfg.device_speed_limits.insert(device.to_owned(), mb.min(1000));
+                            }
+                        }
+                    }
+                }
                 // 1 = 打开（默认关闭）。写法与 minimize_to_tray / sendto 一致，
                 // 免得同一份文件里出现两种布尔解析规则。
                 "secure_pairing" | "pairing" => {
@@ -206,7 +217,7 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        let text = format!(
+        let mut text = format!(
             "# HybridFileXfer 接收器配置 / receiver settings\n\
              # 接收文件保存的文件夹（也是手机上显示的电脑主目录）\n\
              receive_dir = {}\n\
@@ -226,8 +237,7 @@ impl Config {
              max_devices = {}\n\
              # 右键「发送到」菜单里显示「发送到手机」（1 显示 / 0 不显示）\n\
              sendto = {}\n\
-             # 限速（MB/s，0 = 不限速）。与手机端的限速设置互相协商，取非零里较小的一个。\n\
-             # 电脑推文件给手机时由本机限速；手机发文件时由手机限速，上限是同一个值。\n\
+             # 电脑聚合限速（MB/s，0 = 不限速）；不发给手机。\n\
              speed_limit = {}\n\
              # 独立传输窗口上次的位置（物理像素，窗口左上角；留空 = 自动贴工作区右下角）\n\
              # 用户拖过就记住；拔掉副屏 / 改分辨率后位置落到屏幕外会自动回落右下角\n\
@@ -276,6 +286,14 @@ impl Config {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        if !self.device_speed_limits.is_empty() {
+            text.push_str("# 单设备同步限速：设备键,MB/s（0 = 不限速）\n");
+            for (key, mb) in &self.device_speed_limits {
+                if !key.is_empty() && !key.contains(['\r', '\n']) {
+                    let _ = writeln!(text, "device_speed_limit = {key},{}", (*mb).min(1000));
+                }
+            }
+        }
         fs::write(path, text)
     }
 
@@ -291,5 +309,31 @@ impl Config {
             self.device.clone().unwrap_or_else(|| "(any)".to_string()),
             self.service_component
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_and_per_device_limits_round_trip_separately() {
+        let dir = std::env::temp_dir().join(format!("hfx-device-limits-{}", std::process::id()));
+        let path = dir.join("config.ini");
+        let cfg = Config {
+            speed_limit_mb: 25,
+            device_speed_limits: [
+                ("ADB-Serial".to_string(), 0),
+                ("192.168.3.123:5740".to_string(), 15),
+            ]
+            .into(),
+            ..Config::default()
+        };
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path);
+        assert_eq!(loaded.speed_limit_mb, 25);
+        assert_eq!(loaded.device_speed_limits, cfg.device_speed_limits);
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
     }
 }

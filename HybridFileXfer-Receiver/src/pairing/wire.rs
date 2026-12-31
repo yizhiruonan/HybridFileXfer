@@ -532,6 +532,21 @@ pub fn intercept_control_handshake<H: Handshaker>(
     intercept_at(io, device, gate(), peer_version, restore, &pairing_dir())
 }
 
+/// 扫码连接有自己的授权，不读取全局开关，也绝不走明文回退。
+pub(crate) fn intercept_qr_handshake<H: Handshaker>(
+    io: &mut H, device: &str, restore: Duration, secret: &[u8; 32],
+) -> io::Result<DerivedKeys> {
+    let (identity, mut trust) = load_state(&pairing_dir()).map_err(to_io_error)?;
+    let done = handshake::pc_qr_handshake(
+        io, device, &identity, &trust, &Timeouts::default(), &SystemRandom::new(), secret,
+    ).map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied,
+        format!("扫码认证未通过，请重新出码扫码：{}", e.msg_zh())))?;
+    io.set_rw_timeout(restore)?;
+    persist(io, &mut trust, &done).map_err(to_io_error)?;
+    crate::log::info(&format!("扫码安全配对：{}", done.summary()));
+    Ok(done.keys)
+}
+
 /// 这一次连接**跳过配对、直接明文**（配对开关开着也照样跳过）。
 ///
 /// 只给一个场景用：`session::connect_with_local_port` 在上一条连接判定「对端没进配对」

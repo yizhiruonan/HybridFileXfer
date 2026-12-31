@@ -425,9 +425,13 @@ public class TransferActivity extends AppCompatActivity {
             // 走 ServerService（多台电脑时取第一台，这里本来就是单连接的老界面）
             HFXServer currentServer = ServerService.getServer();
             boolean peerCancelled = currentServer != null && currentServer.isPeerCancelled();
+            // 电脑端带 CANCEL_DISCARD 通知（未保留已收到部分）时不能用旧的
+            // 「已传部分保留」提示；普通 CANCEL 仍保留旧文案。
+            boolean peerDiscarded = currentServer != null && currentServer.isPeerCancelledWithDiscard();
+            int cancelText = peerDiscarded ? R.string.share_peer_cancelled_discarded
+                    : R.string.chuan_shu_bei_dian_nao_qu_xiao;
             Toast.makeText(context,
-                    peerCancelled ? R.string.chuan_shu_bei_dian_nao_qu_xiao
-                            : R.string.chuan_shu_shi_fa_sheng_yi_chang,
+                    peerCancelled ? cancelText : R.string.chuan_shu_shi_fa_sheng_yi_chang,
                     Toast.LENGTH_LONG).show();
             transferDialog.setCloseBtnEnable(true);
             transferDialog.setButton(context.getString(R.string.exit), v -> context.finish());

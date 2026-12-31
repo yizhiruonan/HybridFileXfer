@@ -7,6 +7,7 @@ import java.nio.channels.SocketChannel;
 import java.util.ArrayDeque;
 
 import top.weixiansen574.hybridfilexfer.core.pairing.PairHeader;
+import top.weixiansen574.hybridfilexfer.core.pairing.QrAuthorizationStore;
 
 /**
  * 共享监听套接字上的"连接分类器"。
@@ -88,9 +89,26 @@ public class ServerListener implements AutoCloseable {
             this.socket = socket;
             this.header = header;
         }
+
+        /**
+         * 这条控制通道是不是**扫码配对**（HFXQ）。
+         *
+         * <p>判据只有一处：4 字节头本身。上面 {link #header} 就是它的原文，所以
+         * "这条连接走哪条认证路"在分类阶段就已经定死 —— 不存在"先按普通配对试一试"。
+         */
+        public boolean isQrControl() {
+            return PairHeader.isQrControlHeader(header);
+        }
+    }
+
+    /** 本机现在有没有一枚有效的扫码邀请（HFXQ 只认它，与配对开关无关）。 */
+    public interface QrInviteGate {
+        boolean isLive();
     }
 
     private final ServerSocketChannel shared;
+    /** 本机现在有没有一枚有效的扫码邀请（决定 HFXQ 算控制通道还是算坏连接）。 */
+    private final QrInviteGate qrGate;
     private final ArrayDeque<PendingControl> stashed = new ArrayDeque<>();
     /**
      * 观察第一批字节用的缓冲。
@@ -135,7 +153,25 @@ public class ServerListener implements AutoCloseable {
      * 排查时会一路怀疑网络。以前这是个隐式约定（靠调用方记得设），现在是构造的一部分。
      */
     public ServerListener(ServerSocketChannel shared) throws IOException {
+        this(shared, new QrInviteGate() {
+            @Override
+            public boolean isLive() {
+                // 产品路径：进程级的扫码授权表（界面挂、accept 线程查）。
+                return QrAuthorizationStore.get().hasLiveGrant(System.currentTimeMillis());
+            }
+        });
+    }
+
+    /**
+     * 同上，但由调用方决定"现在有没有扫码邀请"。
+     *
+     * <p>为什么要留这个口：分类器的判据表（包括"没有邀请时 HFXQ 与乱码同等对待"）是
+     * 安全边界上最容易写错的一段，而产品路径那个判据要碰进程级状态。留一个注入点之后，
+     * 判据表可以整张在 JVM 用例里跑（见 {@code PairHeaderTest} / {@code ServerListener} 的用例）。
+     */
+    public ServerListener(ServerSocketChannel shared, QrInviteGate qrGate) throws IOException {
         this.shared = shared;
+        this.qrGate = qrGate;
         if (shared.isBlocking()) {
             shared.configureBlocking(false);
         }
@@ -545,13 +581,20 @@ public class ServerListener implements AutoCloseable {
         long headerDeadline = start + HEADER_COMPLETE_MS;
         long[] lastRead = {start};
         boolean closed = false;
+        // 这里要同时拿到两个判据：
+        //   * boundWanted   —— 有人在等加密传输通道（HFXT 才认）；
+        //   * qrInviteLive  —— 本机有一枚有效的扫码邀请（HFXQ 才认）。
+        // 两个都要，而且**都不能少**：只认 boundWanted 的话，扫码（此时没有会话在等
+        // 传输通道）的连接会被当成残留关掉；只认 qrInviteLive 的话，HFXT 会在配对
+        // 关着的时候被收下 —— 那是 3.7.1 的兼容点，动了就是旧电脑端看到"连上了没人说话"。
         boolean boundWanted = boundTransfersWanted() > 0;
+        boolean qrInviteLive = qrGate != null && qrGate.isLive();
         socket.configureBlocking(false);
         try {
             // 阶段 1：先凑齐 4 字节，看清是谁先说话（HFXC / HFXT / 别的）。
             closed = fill(socket, 4, quietDeadline, headerDeadline, lastRead);
-            if (!closed && PairHeader.classify(headerBuffer.array(), headerBuffer.position(), boundWanted)
-                    == PairHeader.VERDICT_HFXT_PARTIAL) {
+            if (!closed && PairHeader.classify(headerBuffer.array(), headerBuffer.position(),
+                    boundWanted, qrInviteLive) == PairHeader.VERDICT_HFXT_PARTIAL) {
                 // 阶段 2：HFXT 的报头是 33 字节，必须一次读齐再交给会话层。
                 // 只读 4 字节就返回，等于把后面 29 字节留在 socket 里，
                 // 上层会从"报头的第 5 个字节"开始按记录层解析 —— 整条连接错位。
@@ -571,9 +614,12 @@ public class ServerListener implements AutoCloseable {
         if (got == 0) {
             return closed ? KIND_CLOSED : KIND_TRANSFER;
         }
-        switch (PairHeader.classify(headerBuffer.array(), got, boundWanted)) {
+        switch (PairHeader.classify(headerBuffer.array(), got, boundWanted, qrInviteLive)) {
             case PairHeader.VERDICT_CONTROL:
-                // HFXC 只消费前 4 字节：版本号（i32）要留在 socket 里给握手套接读。
+            case PairHeader.VERDICT_CONTROL_QR:
+                // 两个控制头都只消费前 4 字节：版本号（i32）要留在 socket 里给握手套接读。
+                // 具体走哪条认证路由 PendingControl.isQrControl() 从这 4 个字节看出来 ——
+                // 分类器只负责"它是控制通道"，不替握手层决定信任。
                 return KIND_CONTROL;
             case PairHeader.VERDICT_TRANSFER_BOUND:
                 return KIND_TRANSFER_BOUND;

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    连接级传输通知点进来的紧凑进度窗：整个界面只有一张进度卡片。
+    卡片由 TransferProgressActivity 用 ComposeView 塞进这个 WRAP_CONTENT 的占位容器，
+    复用 ReceiveProgressPanel（bare=true）。窗口本身透明 + WRAP_CONTENT + Dialog 浮动主题，
+    不铺整页、不画主页；点卡片外面只关这张窗（见 Activity.dispatchTouchEvent）。
+-->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/progress_panel_host"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content" />

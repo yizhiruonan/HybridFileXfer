@@ -41,6 +41,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -369,6 +371,12 @@ internal fun ReceiveProgressPanel(
     /** 全局悬浮窗用：不铺黑色遮罩，只画卡片本身，窗口是 WRAP_CONTENT */
     bare: Boolean = false,
     /**
+     * 全局悬浮窗用：卡片右上角画一颗「×」关闭控件（走 onDismiss，只关窗不打断传输）。
+     * 悬浮窗是 TYPE_APPLICATION_OVERLAY，没有 Activity 的遮罩/返回栈，不能指望返回键或点外面；
+     * 默认关闭，应用内弹窗、通知紧凑窗与分享面板外观保持不变。
+     */
+    showWindowClose: Boolean = false,
+    /**
      * 底部按钮区（关闭 / 暂停 / 取消）。
      * 分享发送页的取消按钮在 Activity 自己的布局里，面板只要进度，这里传 false 整块不画。
      */
@@ -532,15 +540,42 @@ internal fun ReceiveProgressPanel(
                 .padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text(
-                when {
-                    sending -> "正在发送文件"
-                    state.xferCount > 1 -> "正在接收 " + state.xferCount + " 台电脑的文件"
-                    else -> "正在接收文件"
-                },
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-            )
+            val title = when {
+                sending -> "正在发送文件"
+                state.xferCount > 1 -> "正在接收 " + state.xferCount + " 台电脑的文件"
+                else -> "正在接收文件"
+            }
+            if (showWindowClose) {
+                Box(Modifier.fillMaxWidth()) {
+                    Text(
+                        title,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.Bold,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                onDismiss()
+                            }
+                            .semantics { contentDescription = "关闭进度窗口" },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("×", fontSize = 22.sp, color = colorScheme.onSurfaceVariantSummary)
+                    }
+                }
+            } else {
+                Text(
+                    title,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
             Spacer(Modifier.height(10.dp))
             Text(
                 (if (state.xferLabel.isNotEmpty()) state.xferLabel + " · " else "") + name.ifEmpty { "…" },
@@ -972,7 +1007,7 @@ internal fun PcChooserDialog(
                         Column(Modifier.weight(1f)) {
                             Text(pc.label, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                             Text(
-                                pc.ip ?: "USB / ADB",
+                                pc.connectionLabel(),
                                 fontSize = 12.sp,
                                 color = colorScheme.onSurfaceVariantSummary,
                                 modifier = Modifier.padding(top = 2.dp),

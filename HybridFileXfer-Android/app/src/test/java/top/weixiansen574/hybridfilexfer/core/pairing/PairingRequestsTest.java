@@ -49,6 +49,21 @@ public class PairingRequestsTest {
         }
     };
 
+    private static final class RecordingNotifier implements UiPairingConfirmer.Notifier {
+        final List<PairingRequests.Request> pending = Collections.synchronizedList(new ArrayList<>());
+        final List<PairingRequests.Request> resolved = Collections.synchronizedList(new ArrayList<>());
+
+        @Override
+        public void onPending(PairingRequests.Request request) {
+            pending.add(request);
+        }
+
+        @Override
+        public void onResolved(PairingRequests.Request request) {
+            resolved.add(request);
+        }
+    }
+
     /** 第二个请求必须被拒，而且**第一个不受影响**（码、截止时间都不能被动过）。 */
     @Test
     public void secondOfferIsRefusedAndFirstUnaffected() {
@@ -150,6 +165,39 @@ public class PairingRequestsTest {
         assertEquals(PairingRequests.logText(PairingRequests.Reason.NOT_FOREGROUND, "电脑-A"),
                 logger.lines.get(0));
         assertNull("拒绝之后槽不许被占着", requests.current());
+    }
+
+    /** 后台有通知呈现时不能立刻拒绝：挂起请求、通知显示并等待确认，结束后清除通知。 */
+    @Test
+    public void backgroundRequestIsNotifiedAndWaitsForApproval() throws Exception {
+        PairingRequests requests = new PairingRequests(new FakeClock());
+        RecordingLogger logger = new RecordingLogger();
+        RecordingNotifier notifier = new RecordingNotifier();
+        UiPairingConfirmer confirmer = new UiPairingConfirmer(requests, new PairingForeground() {
+            @Override
+            public boolean isForeground() {
+                return false;
+            }
+        }, logger, notifier);
+
+        final int[] result = {Integer.MIN_VALUE};
+        Thread worker = new Thread(() -> result[0] = confirmer.confirm("654321", "电脑-B", 5_000));
+        worker.start();
+
+        PairingRequests.Request pending = waitForRequest(requests);
+        assertEquals("654321", pending.sasCode);
+        assertEquals(1, notifier.pending.size());
+        assertSame(pending, notifier.pending.get(0));
+        assertTrue(logger.lines.get(0).contains("已发通知"));
+        assertTrue(logger.lines.get(0).contains("电脑-B"));
+
+        assertTrue(requests.approve(pending));
+        worker.join(5_000);
+        assertEquals(PairWire.ERR_NONE, result[0]);
+        assertNull(requests.current());
+        assertEquals(1, notifier.resolved.size());
+        assertSame(pending, notifier.resolved.get(0));
+        assertEquals(PairingRequests.approvedText("电脑-B"), logger.lines.get(1));
     }
 
     /** 已有一条在等：后来者立刻拿 PE_BUSY，且**不打扰**正在确认的那条。 */

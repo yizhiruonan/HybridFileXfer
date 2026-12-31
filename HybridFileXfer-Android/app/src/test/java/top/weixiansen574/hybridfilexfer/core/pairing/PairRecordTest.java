@@ -52,6 +52,23 @@ public class PairRecordTest {
         return sb.toString();
     }
 
+    @Test
+    public void encryptedChannelPreservesPeerAddressWithoutExposingSocket() throws Exception {
+        java.net.InetSocketAddress loopback = new java.net.InetSocketAddress("127.0.0.1", 0);
+        try (java.nio.channels.ServerSocketChannel listener = java.nio.channels.ServerSocketChannel.open()) {
+            listener.bind(loopback);
+            try (java.nio.channels.SocketChannel client = java.nio.channels.SocketChannel.open(listener.getLocalAddress());
+                 java.nio.channels.SocketChannel server = listener.accept()) {
+                PairRecordKey key = PairRecordKey.of(hex(CHANNEL_KEY), hex(NPREFIX_C2S), 5, 1, PairRecordKey.DIR_C2S);
+                top.weixiansen574.nio.DataByteChannel encrypted = new top.weixiansen574.nio.DataByteChannel(
+                        new PairRecordChannel(server, key, key));
+                assertTrue(encrypted.hasRecordLayer());
+                assertEquals(client.getLocalAddress(), encrypted.getRemoteAddress());
+                assertEquals(null, encrypted.getSocketChannel());
+            }
+        }
+    }
+
     /** 附录 A.5：通道密钥与 kcommit 必须与电脑侧逐字节相同。 */
     @Test
     public void appendixA5ChannelKeyAndKcommit() throws Exception {
